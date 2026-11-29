@@ -50,6 +50,18 @@ jobs:
 By default, the workflow validates RuleSpec YAML under `statutes/`,
 `regulations/`, and `policies/`.
 
+On every event other than a pull request, and on full-toolchain-bump pull
+requests, the whole-repository oracle coverage step runs the pinned encoder's
+`oracle-coverage` over the checkout with `--fail-on-unmapped` and
+`--fail-on-untested-comparable`. A report with no executable outputs passes
+that step unless the caller sets `oracle-coverage-fail-on-empty: true`, which
+adds `--fail-on-empty`. Turn it on once a repository has RuleSpec content, so
+that a routing fault that hides every module fails the step instead of passing
+on zero outputs
+([TheAxiomFoundation/axiom-oracles#712](https://github.com/TheAxiomFoundation/axiom-oracles/issues/712)).
+The pinned encoder must accept the flag. A bootstrap repository with no
+content yet leaves it off.
+
 Pin the reusable workflow itself by commit SHA. The workflow accepts no mutable
 dependency refs: each dependency input must be a full commit SHA, and the
 checked-out commit must be an ancestor of that repository's remotely advertised
