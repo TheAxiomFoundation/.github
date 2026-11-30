@@ -8638,6 +8638,63 @@ def test_workflow_expression_templates_fit_github_limit() -> None:
     print(f"workflow expression templates: {checked} within GitHub's length limit")
 
 
+def test_whole_repo_oracle_coverage_fails_on_empty_only_on_opt_in() -> None:
+    import shutil
+
+    import yaml
+
+    workflow = yaml.safe_load(WORKFLOW.read_text())
+    inputs = workflow.get("on", workflow.get(True))["workflow_call"]["inputs"]
+    flag = inputs["oracle-coverage-fail-on-empty"]
+    assert flag["type"] == "boolean", flag
+    assert flag["required"] is False and flag["default"] is False, flag
+    steps = {step.get("name"): step for step in workflow["jobs"]["validate"]["steps"]}
+    step = steps["Validate PolicyEngine oracle coverage classification"]
+    assert step["env"] == {
+        "ORACLE_COVERAGE_FAIL_ON_EMPTY": "${{ inputs.oracle-coverage-fail-on-empty }}"
+    }, step["env"]
+    assert "${{" not in step["run"]
+    bash = shutil.which("bash")
+    assert bash, "bash is required"
+    with tempfile.TemporaryDirectory() as raw:
+        temp = Path(raw)
+        stubs = temp / "bin"
+        stubs.mkdir()
+        argv_log = temp / "argv"
+        (stubs / "python").write_text("#!/bin/sh\nexit 0\n")
+        (stubs / "axiom-encode").write_text(
+            f'#!/bin/sh\nprintf \'%s\\n\' "$@" > {shlex.quote(str(argv_log))}\n'
+        )
+        for stub in stubs.iterdir():
+            stub.chmod(0o755)
+        for value, opted_in in (("true", True), ("false", False), ("", False)):
+            argv_log.unlink(missing_ok=True)
+            env = {
+                "PATH": f"{stubs}:/usr/bin:/bin",
+                "GITHUB_WORKSPACE": str(temp),
+                "ORACLE_COVERAGE_FAIL_ON_EMPTY": value,
+            }
+            subprocess.run([bash, "-c", step["run"]], env=env, check=True, timeout=60)
+            # Compare the whole ordered argument list. The stub writes one
+            # argument per line, so an extra empty argument shows up as an
+            # extra empty line and an unexpected option as an extra line.
+            expected = [
+                "oracle-coverage",
+                "--root",
+                str(temp),
+                "--fail-on-unmapped",
+                "--fail-on-untested-comparable",
+                *(["--fail-on-empty"] if opted_in else []),
+                "--limit",
+                "50",
+            ]
+            text = argv_log.read_text()
+            assert text.endswith("\n"), (value, text)
+            argv = text[:-1].split("\n")
+            assert argv == expected, (value, argv, expected)
+    print("whole-repo oracle coverage: --fail-on-empty only on opt-in")
+
+
 def main() -> None:
     if any(argument != "--selectors-only" for argument in sys.argv[1:]):
         raise SystemExit("usage: test_validate_rulespec_workflow.py [--selectors-only]")
@@ -8693,6 +8750,7 @@ def main() -> None:
     run_rollback_rewind_tests()
     test_generated_guard_resolves_scheduled_base_to_exact_commit()
     test_unmanifested_precheck_guards_programs_only_on_opt_in()
+    test_whole_repo_oracle_coverage_fails_on_empty_only_on_opt_in()
     test_unmanifested_precheck_requires_a_manifest_record()
     test_unmanifested_precheck_leaves_restored_trees_to_the_supervised_guard()
     test_parallel_validation_workers_are_bounded_and_fail_closed()

@@ -170,6 +170,22 @@ on:
         required: false
         type: boolean
         default: true
+      oracle-coverage-fail-on-empty:
+        description: >-
+          Whether the whole-repository oracle coverage step also fails when
+          the classifier finds no executable outputs to gate (`axiom-encode
+          oracle-coverage --fail-on-empty`). Turn it on once a correctly
+          routed checkout is expected to produce at least one executable
+          output in the coverage report, so a routing fault that hides every
+          module fails the step instead of passing on zero outputs. A
+          checkout with no executable output in any module or ProgramSpec
+          (for example, every module defines only source relations and no
+          ProgramSpec declares an output) reports zero and fails with it on.
+          Leave it off for a bootstrap repository with no content yet. The
+          pinned encoder must accept the flag.
+        required: false
+        type: boolean
+        default: false
 
 # Inherit the caller's token ceiling: existing contents-only callers must keep
 # running when the optional PR-landing lookup is denied. To enable rewind,
@@ -7165,14 +7181,24 @@ jobs:
       - name: Validate PolicyEngine oracle coverage classification
         if: ${{ github.event_name != 'pull_request' || steps.validation_targets.outputs.mode == 'full-toolchain-bump' }}
         shell: bash
+        env:
+          ORACLE_COVERAGE_FAIL_ON_EMPTY: ${{ inputs.oracle-coverage-fail-on-empty }}
         run: |
           set -euo pipefail
           unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
           python -I /opt/axiom-dependency-integrity/check.py verify
+          # An empty report passes unless the caller opts in
+          # (TheAxiomFoundation/axiom-oracles#712).
+          if [ "$ORACLE_COVERAGE_FAIL_ON_EMPTY" = "true" ]; then
+            set -- --fail-on-empty
+          else
+            set --
+          fi
           axiom-encode oracle-coverage \
             --root "$GITHUB_WORKSPACE" \
             --fail-on-unmapped \
             --fail-on-untested-comparable \
+            "$@" \
             --limit 50
 
       # The startup stage was released before validation. Reserve a fresh one
