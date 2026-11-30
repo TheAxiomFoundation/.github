@@ -174,11 +174,14 @@ on:
         description: >-
           Whether the whole-repository oracle coverage step also fails when
           the classifier finds no executable outputs to gate (`axiom-encode
-          oracle-coverage --fail-on-empty`). Turn it on once the repository
-          has RuleSpec content, so a routing fault that hides every module
-          fails the step instead of passing on zero outputs. Leave it off
-          for a bootstrap repository with no content yet. The pinned encoder
-          must accept the flag.
+          oracle-coverage --fail-on-empty`). Turn it on once a correctly
+          routed checkout is expected to produce at least one executable
+          output in the coverage report, so a routing fault that hides every
+          module fails the step instead of passing on zero outputs. A
+          checkout whose modules all define no executable output (only
+          source relations, for example) reports zero and fails with it on.
+          Leave it off for a bootstrap repository with no content yet. The
+          pinned encoder must accept the flag.
         required: false
         type: boolean
         default: false

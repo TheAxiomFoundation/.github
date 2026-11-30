@@ -8667,7 +8667,7 @@ def test_whole_repo_oracle_coverage_fails_on_empty_only_on_opt_in() -> None:
         )
         for stub in stubs.iterdir():
             stub.chmod(0o755)
-        for value, expected in (("true", True), ("false", False), ("", False)):
+        for value, opted_in in (("true", True), ("false", False), ("", False)):
             argv_log.unlink(missing_ok=True)
             env = {
                 "PATH": f"{stubs}:/usr/bin:/bin",
@@ -8675,14 +8675,23 @@ def test_whole_repo_oracle_coverage_fails_on_empty_only_on_opt_in() -> None:
                 "ORACLE_COVERAGE_FAIL_ON_EMPTY": value,
             }
             subprocess.run([bash, "-c", step["run"]], env=env, check=True, timeout=60)
-            argv = argv_log.read_text().splitlines()
-            assert argv[0] == "oracle-coverage", argv
-            assert ("--fail-on-empty" in argv) is expected, (value, argv)
-            assert argv.count("--fail-on-empty") <= 1, argv
-            assert argv.count("--fail-on-unmapped") == 1, argv
-            assert argv.count("--fail-on-untested-comparable") == 1, argv
-            assert argv[argv.index("--root") + 1] == str(temp), argv
-            assert argv[argv.index("--limit") + 1] == "50", argv
+            # Compare the whole ordered argument list. The stub writes one
+            # argument per line, so an extra empty argument shows up as an
+            # extra empty line and an unexpected option as an extra line.
+            expected = [
+                "oracle-coverage",
+                "--root",
+                str(temp),
+                "--fail-on-unmapped",
+                "--fail-on-untested-comparable",
+                *(["--fail-on-empty"] if opted_in else []),
+                "--limit",
+                "50",
+            ]
+            text = argv_log.read_text()
+            assert text.endswith("\n"), (value, text)
+            argv = text[:-1].split("\n")
+            assert argv == expected, (value, argv, expected)
     print("whole-repo oracle coverage: --fail-on-empty only on opt-in")
 
 
