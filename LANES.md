@@ -4,11 +4,11 @@
 
 | Lane | Last main commit | Open PRs | Corpus release | Encoder ref | Repository Checks |
 | --- | --- | ---: | --- | --- | --- |
-| [nz](https://github.com/TheAxiomFoundation/rulespec-nz) | 2026-11-30 — Merge pull request #164 from TheAxiomFoundation/move-crate-out-of-rulespec-name | 1 | nz-rulespec-2026-10-23-amendment-markers | fa0da5e834214052cc8d9d381e25ff409dd1062f | success |
+| [nz](https://github.com/TheAxiomFoundation/rulespec-nz) | 2026-12-01 — Merge pull request #209 from TheAxiomFoundation/ci/oracle-coverage-fail-on-empty | 1 | nz-rulespec-2026-10-23-amendment-markers | fa0da5e834214052cc8d9d381e25ff409dd1062f | in_progress |
 | [de](https://github.com/TheAxiomFoundation/rulespec-de) | 2026-11-30 — Merge pull request #111 from TheAxiomFoundation/hub/oracle-claims-match-comparisons | 2 | de-rulespec-2026-09-15-kindergeld-priority-followup | 549458579b0b1868fc84ce3494bb150d89061b7c | success |
 | [dk](https://github.com/TheAxiomFoundation/rulespec-dk) | 2026-11-30 — Merge pull request #230 from TheAxiomFoundation/hub/euromod-dk-comparisons-readme | 180 | dk-rulespec-2026-08-07 | a4599841fa86d608236923c759558d1f21be9d09 | success |
 | [be](https://github.com/TheAxiomFoundation/rulespec-be) | 2026-11-30 — Merge pull request #149 from TheAxiomFoundation/hub/euromod-coverage-snapshot | 3 | be-rulespec-2026-07-10 | b9d376684cfb5e86202daa3451b8fc716703ed19 | success |
-| [us](https://github.com/TheAxiomFoundation/rulespec-us) | 2026-11-28 — Merge pull request #2667 from TheAxiomFoundation/train/2026-11-28-reviewed | 155 | us-rulespec-2026-10-29-ecfr-section-text | ${{ | success |
+| [us](https://github.com/TheAxiomFoundation/rulespec-us) | 2026-11-28 — Merge pull request #2667 from TheAxiomFoundation/train/2026-11-28-reviewed | 156 | us-rulespec-2026-10-29-ecfr-section-text | ${{ | success |
 | [ca](https://github.com/TheAxiomFoundation/rulespec-ca) | 2026-11-25 — Merge pull request #33 from TheAxiomFoundation/relicense-cc0 | 7 | ca-rulespec-2026-07-21-oracle-complete-v2 | b9d376684cfb5e86202daa3451b8fc716703ed19 | success |
 | [uk](https://github.com/TheAxiomFoundation/rulespec-uk) | 2026-11-25 — Relicense encodings under CC0 1.0 (#547) | 39 | uk-rulespec-2026-11-02-uc-retirement-pension-income | fa0da5e834214052cc8d9d381e25ff409dd1062f | success |
 | [tz](https://github.com/TheAxiomFoundation/rulespec-tz) | 2026-11-25 — Relicense encodings under CC0 1.0 (#34) | 2 | tz-rulespec-2026-07-21 | ffa8f3f1d7fef9e26a3d4d2ab0ebe78a40b546cb | success |
