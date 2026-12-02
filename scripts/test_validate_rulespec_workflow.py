@@ -1710,6 +1710,8 @@ def run_import_aware_selection(
     fail_git: str = "",
     shape_programs: tuple[str, ...] = (),
     dependency_pins_changed: bool = False,
+    bind_workflow_inputs: bool = False,
+    verifier_scope_add: tuple[str, ...] = (),
     base_symlinks: dict[str, str] | None = None,
     symlink_changes: dict[str, str] | None = None,
     git_only_changes: dict[str, str] | None = None,
@@ -1799,6 +1801,20 @@ def run_import_aware_selection(
             "HEAD_SHA": head,
             "DEPENDENCY_PINS_CHANGED": str(dependency_pins_changed).lower(),
         }
+        if verifier_scope_add:
+            env["VERIFIER_SCOPE_ADD"] = json.dumps(verifier_scope_add)
+        workflow_inputs = {}
+        if bind_workflow_inputs:
+            import tomllib
+
+            pins = tomllib.loads(baseline[WORKFLOW_TOOLCHAIN])["workflow_toolchain"]
+            output = runner_temp / "workflow-inputs-output"
+            binding = run_workflow_inputs(root, base, pins={**pins, "axiom_compose_ref": ""},
+                                          event=event, head=head, output=output)
+            assert binding.returncode == 0, binding.stdout + binding.stderr
+            workflow_inputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+            env["DEPENDENCY_PINS_CHANGED"] = workflow_inputs["dependency_pins_changed"]
+            env["CALLER_INPUTS_CHANGED"] = workflow_inputs.get("caller_inputs_changed", "false")
         # Absence models a caller that does not supply the new workflow input.
         env.pop("IMPORT_AWARE_SELECTION", None)
         if enabled is not None:
@@ -1865,7 +1881,8 @@ def run_import_aware_selection(
             for filename in ("rulespec-files.txt", "rulespec-test-files.txt"):
                 raw_outputs[f"targets-{shard}/{filename}"] = (runner_temp / filename).read_bytes()
         return {**outputs, "matrix": matrix, "revalidate": revalidate, "targets": selected_targets,
-                "scope-diagnostics": diagnostics["compute"], "raw-outputs": raw_outputs}
+                "scope-diagnostics": diagnostics["compute"], "raw-outputs": raw_outputs,
+                "workflow-inputs": workflow_inputs}
 
 
 def assert_selection(
@@ -5106,6 +5123,16 @@ def run_selector_tests() -> None:
     tests = [
         test_validation_targets_workflow_toolchain_pin_only_requires_full_validation,
         test_validation_targets_preserve_other_path_classifications,
+        test_caller_input_change_runs_full_validation_and_whole_repository_oracle_coverage,
+        test_caller_input_change_with_content_keeps_protected_pins,
+        test_added_caller_input_triggers_full_validation,
+        test_removed_caller_input_triggers_full_validation,
+        test_changed_block_scalar_caller_input_triggers_full_validation,
+        test_reordered_commented_or_reformatted_caller_inputs_keep_changed_selection,
+        test_unchanged_caller_inputs_keep_changed_selection,
+        test_dependency_pin_change_keeps_full_toolchain_precedence,
+        test_caller_input_change_promotes_corpus_metadata_and_waiver_scope,
+        test_caller_input_change_leaves_manifest_and_proposed_pin_audits_off,
         test_import_selection_local_modules_and_companions,
         test_import_selection_transitive_graph_and_cycles,
         test_import_selection_dependencies_at_any_depth_and_in_companions,
@@ -5235,6 +5262,177 @@ def literal_pin_caller(pins: dict[str, str]) -> str:
         + "a" * 40 + "\n    with:\n"
         + "".join(f"      {key.replace('_', '-')}: '{value}'\n" for key, value in pins.items())
     )
+
+
+CALLER_INPUTS_BASELINE = literal_pin_caller(WORKFLOW_INPUT_PINS) + (
+    "      oracle-coverage-fail-on-empty: false\n"
+    "      validation-workers: 2\n"
+)
+CALLER_INPUTS_CHANGED = CALLER_INPUTS_BASELINE.replace("false", "true")
+
+
+def run_caller_input_selection(
+    caller: str | None, *, changes: dict[str, str] | None = None,
+    base_caller: str = CALLER_INPUTS_BASELINE, enabled: bool | None = None,
+    verifier_scope_add: tuple[str, ...] = (),
+) -> tuple[dict, dict[str, str]]:
+    files = {**selection_files(["us-ca", "us-fl"]), VALIDATION_CALLER: base_caller}
+    changed = dict(changes or {})
+    if caller is not None:
+        changed[VALIDATION_CALLER] = caller
+    return run_import_aware_selection(changed, files=files, enabled=enabled, bind_workflow_inputs=True,
+                                      verifier_scope_add=verifier_scope_add), files
+
+
+def assert_full_caller_input_selection(result: dict, files: dict[str, str]) -> None:
+    assert result["matrix"] == ["us-ca", "us-fl"], result["matrix"]
+    for shard in result["matrix"]:
+        assert_full_leg(result, shard, files, "full-caller-inputs")
+    assert result["workflow-inputs"].get("caller_inputs_changed") == "true", result["workflow-inputs"]
+    assert result["workflow-inputs"]["dependency_pins_changed"] == "false", result["workflow-inputs"]
+
+
+def test_caller_input_change_runs_full_validation_and_whole_repository_oracle_coverage() -> None:
+    for enabled in (None, True):
+        result, files = run_caller_input_selection(CALLER_INPUTS_CHANGED, enabled=enabled)
+        assert_full_caller_input_selection(result, files)
+
+    jobs = selection_workflow(WORKFLOW.read_text())["jobs"]
+    assert jobs["shards"]["outputs"]["caller_inputs_changed"] == "${{ steps.dependency_inputs.outputs.caller_inputs_changed }}"
+    steps = {step.get("name"): step for step in jobs["validate"]["steps"]}
+    selector = steps["Select RuleSpec validation targets"]
+    assert selector["env"]["CALLER_INPUTS_CHANGED"] == "${{ needs.shards.outputs.caller_inputs_changed }}"
+    mode = result["targets"]["us-ca"][0]
+    assert steps["Validate PolicyEngine oracle coverage classification"]["if"] == (
+        "${{ github.event_name != 'pull_request' "
+        "|| steps.validation_targets.outputs.mode == 'full-toolchain-bump' "
+        f"|| steps.validation_targets.outputs.mode == '{mode}' " + "}}"
+    )
+    changed_condition = (
+        "${{ github.event_name == 'pull_request' "
+        "&& steps.validation_targets.outputs.mode != 'full-toolchain-bump' "
+        f"&& steps.validation_targets.outputs.mode != '{mode}' " + "}}"
+    )
+    for name in (
+        "Reserve oracle coverage staging directory",
+        "Checkout changed-file oracle coverage classifier",
+        "Relocate dependency axiom-encode-oracle-coverage",
+        "Release oracle coverage staging directory",
+        "Install changed-file oracle coverage classifier",
+        "Validate changed PolicyEngine oracle coverage classification",
+    ):
+        assert steps[name]["if"] == changed_condition, name
+
+
+def test_caller_input_change_with_content_keeps_protected_pins() -> None:
+    result, files = run_caller_input_selection(CALLER_INPUTS_CHANGED, changes={
+        "README.md": "after\n",
+        "us-fl/statutes/local.yaml": selection_module() + "# changed\n",
+    })
+    assert_full_caller_input_selection(result, files)
+    bound = result["workflow-inputs"]
+    assert bound["axiom_encode_ref"] == bound["base_axiom_encode_ref"] == "a" * 40
+    assert bound["axiom_corpus_ref"] == bound["base_axiom_corpus_ref"] == "d" * 40
+
+
+def test_added_caller_input_triggers_full_validation() -> None:
+    result, files = run_caller_input_selection(CALLER_INPUTS_BASELINE + "      run-pytest: true\n")
+    assert_full_caller_input_selection(result, files)
+
+
+def test_removed_caller_input_triggers_full_validation() -> None:
+    result, files = run_caller_input_selection(CALLER_INPUTS_BASELINE.replace("      validation-workers: 2\n", ""))
+    assert_full_caller_input_selection(result, files)
+
+
+def test_changed_block_scalar_caller_input_triggers_full_validation() -> None:
+    # The leading # is part of the literal path inside the block scalar.
+    before = CALLER_INPUTS_BASELINE + "      migration-authorization-path: |-\n        #old.json\n"
+    result, files = run_caller_input_selection(before.replace("#old.json", "#new.json"), base_caller=before)
+    assert_full_caller_input_selection(result, files)
+
+
+def test_reordered_commented_or_reformatted_caller_inputs_keep_changed_selection() -> None:
+    head, first, second, _ = CALLER_INPUTS_BASELINE.rsplit("\n", 3)
+    cases = {
+        "reordered": "\n".join((head, second, first, "")),
+        "comments": CALLER_INPUTS_BASELINE.replace("false", "false # retained policy") + "# end of caller\n",
+        "whitespace": CALLER_INPUTS_BASELINE.replace("workers: 2", "workers:    2") + "\n",
+    }
+    observed = {}
+    for label, caller in cases.items():
+        result, _ = run_caller_input_selection(caller)
+        assert all(leg == ("changed", [], []) for leg in result["targets"].values()), (label, result["targets"])
+        observed[label] = result["workflow-inputs"].get("caller_inputs_changed")
+    assert observed == dict.fromkeys(cases, "false"), observed
+
+
+def test_unchanged_caller_inputs_keep_changed_selection() -> None:
+    module = "us-fl/statutes/local.yaml"
+    result, _ = run_caller_input_selection(None, changes={module: selection_module() + "# changed\n"})
+    assert result["matrix"] == ["us-fl"], result["matrix"]
+    assert result["targets"]["us-fl"] == ("changed", [module], ["us-fl/statutes/local.test.yaml"])
+    assert result["workflow-inputs"].get("caller_inputs_changed") == "false", result["workflow-inputs"]
+
+
+def test_dependency_pin_change_keeps_full_toolchain_precedence() -> None:
+    cases = (
+        (None, {WORKFLOW_TOOLCHAIN: SELECTOR_WORKFLOW_TOOLCHAIN.replace("a" * 40, "f" * 40)}, "false"),
+        (CALLER_INPUTS_BASELINE.replace("@" + "a" * 40, "@" + "f" * 40), {}, "false"),
+        (CALLER_INPUTS_CHANGED.replace("@" + "a" * 40, "@" + "f" * 40), {}, "true"),
+    )
+    observed = []
+    for caller, changes, _ in cases:
+        result, files = run_caller_input_selection(caller, changes=changes)
+        assert result["matrix"] == ["us-ca", "us-fl"], result["matrix"]
+        for shard in result["matrix"]:
+            assert_full_leg(result, shard, files, "full-toolchain-bump")
+        assert result["workflow-inputs"]["dependency_pins_changed"] == "true", result["workflow-inputs"]
+        observed.append(result["workflow-inputs"].get("caller_inputs_changed"))
+    assert observed == [expected for _, _, expected in cases], observed
+
+
+def test_caller_input_change_promotes_corpus_metadata_and_waiver_scope() -> None:
+    corpus_change = {".axiom/toolchain.toml": SELECTOR_TOOLCHAIN.replace('"before"', '"after"')}
+    corpus_only, corpus_files = run_caller_input_selection(CALLER_INPUTS_CHANGED, changes=corpus_change)
+    waiver_scope, waiver_files = run_caller_input_selection(
+        CALLER_INPUTS_CHANGED, verifier_scope_add=("us-fl/statutes/local.yaml",),
+    )
+    assert_full_caller_input_selection(corpus_only, corpus_files)
+    assert_full_caller_input_selection(waiver_scope, waiver_files)
+
+
+def test_caller_input_change_leaves_manifest_and_proposed_pin_audits_off() -> None:
+    result, _ = run_caller_input_selection(CALLER_INPUTS_CHANGED)
+    bound = result["workflow-inputs"]
+    assert bound.get("caller_inputs_changed") == "true", bound
+    assert bound["dependency_pins_changed"] == "false", bound
+    steps = {step.get("name"): step for step in selection_workflow(WORKFLOW.read_text())["jobs"]["validate"]["steps"]}
+    prepare = steps[BASE_CORPUS_PREPARATION_STEP]
+    assert prepare["if"] == (
+        "${{ needs.shards.outputs.dependency_pins_changed == 'true' && matrix.shard == needs.shards.outputs.first }}"
+    )
+    guard = steps["Reject manual RuleSpec changes"]
+    assert guard["env"]["DEPENDENCY_PINS_CHANGED"] == "${{ needs.shards.outputs.dependency_pins_changed }}"
+    assert guard["env"]["ENCODER_FLOOR_ONLY"] == "${{ needs.shards.outputs.encoder_floor_only }}"
+    guard_branch = guard["run"].split(_shell_function(guard["run"], "run_generated_guard"), 1)[1].split(
+        "# encoder-floor-ratchet-start", 1
+    )[0]
+    probe = subprocess.run(["bash", "-c", (
+        'set -euo pipefail\nrun_generated_guard() { printf "%s\\n" "$@"; }\n'
+        + guard_branch + "\nexit 1\n"
+    )], env={
+        "DEPENDENCY_PINS_CHANGED": bound["dependency_pins_changed"],
+        "ENCODER_FLOOR_ONLY": bound["encoder_floor_only"],
+        "CALLER_INPUTS_CHANGED": bound["caller_inputs_changed"],
+        "GITHUB_WORKSPACE": "/fixture/workspace",
+        "AXIOM_DEPENDENCY_ROOT": "/fixture/dependencies",
+        "GITHUB_SHA": "a" * 40,
+    }, capture_output=True, text=True, timeout=10)
+    assert probe.returncode == 0, probe.stdout + probe.stderr
+    assert probe.stdout.splitlines() == [
+        "/opt/axiom-verification", "/fixture/workspace", "/fixture/dependencies", "a" * 40,
+    ]
 
 
 def pin_only_binding_and_selection(*, literal: bool) -> None:
@@ -6817,11 +7015,13 @@ def test_merge_group_runs_the_full_gate_and_reports_the_required_check() -> None
     strict = steps["Validate PolicyEngine oracle coverage classification"]
     strict_if = (
         "${{ github.event_name != 'pull_request' "
-        "|| steps.validation_targets.outputs.mode == 'full-toolchain-bump' }}"
+        "|| steps.validation_targets.outputs.mode == 'full-toolchain-bump' "
+        "|| steps.validation_targets.outputs.mode == 'full-caller-inputs' }}"
     )
     changed_if = (
         "${{ github.event_name == 'pull_request' "
-        "&& steps.validation_targets.outputs.mode != 'full-toolchain-bump' }}"
+        "&& steps.validation_targets.outputs.mode != 'full-toolchain-bump' "
+        "&& steps.validation_targets.outputs.mode != 'full-caller-inputs' }}"
     )
     assert strict["if"] == strict_if
     assert "--fail-on-unmapped" in strict["run"] and "--fail-on-untested-comparable" in strict["run"]

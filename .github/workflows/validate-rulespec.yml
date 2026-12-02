@@ -578,6 +578,7 @@ jobs:
       base_axiom_encode_ref: ${{ steps.dependency_inputs.outputs.base_axiom_encode_ref }}
       base_axiom_corpus_ref: ${{ steps.dependency_inputs.outputs.base_axiom_corpus_ref }}
       dependency_pins_changed: ${{ steps.dependency_inputs.outputs.dependency_pins_changed }}
+      caller_inputs_changed: ${{ steps.dependency_inputs.outputs.caller_inputs_changed }}
       encoder_floor_only: ${{ steps.dependency_inputs.outputs.encoder_floor_only }}
       encoder_floor_changed: ${{ steps.dependency_inputs.outputs.encoder_floor_changed }}
       encoder_verifier: ${{ steps.dependency_inputs.outputs.encoder_verifier }}
@@ -854,19 +855,17 @@ jobs:
 
               VALIDATOR = re.compile(r"TheAxiomFoundation/\.github/\.github/workflows/validate-rulespec\.ya?ml@[0-9a-f]{40}")
 
-              def workflow_jobs(raw, path):
-                  workflow = caller_document(raw)
-                  jobs = caller_block(workflow.get("jobs"))
-                  return [caller_block(job) for job in jobs.values()]
-
               caller_values = {}
+              caller_inputs = {}
               direct_caller = False
               opaque_caller = False
               for path in CALLER_PATHS:
                   caller = protected_blob(path, revision)
                   if caller is None:
                       continue
-                  for job in workflow_jobs(caller, path):
+                  jobs = caller_block(caller_document(caller).get("jobs"))
+                  for name, job_field in jobs.items():
+                      job = caller_block(job_field)
                       uses = caller_scalar(job["uses"]) if "uses" in job else ""
                       if not VALIDATOR.fullmatch(uses):
                           opaque_caller |= bool(uses)
@@ -877,6 +876,17 @@ jobs:
                           normalized = key.replace("-", "_")
                           if normalized in {*INPUTS, "axiom_compose_ref"}:
                               caller_values.setdefault(normalized, []).append(caller_scalar(field))
+                          elif normalized != "shared_workflow_ref":
+                              try:
+                                  # Keep quoted scalars distinct from plain
+                                  # ones, which can represent numbers or booleans.
+                                  value = (field[0].startswith(("'", '"')), caller_scalar(field))
+                              except SystemExit:
+                                  # An unsupported value (e.g. a block scalar)
+                                  # should not break existing callers. Compare
+                                  # the blob so meaningful lines are not lost.
+                                  value = caller
+                              caller_inputs.setdefault((path, name), {})[key] = value
 
               def protected_pin(key):
                   if key in pins:
@@ -888,9 +898,9 @@ jobs:
                       fail(f"{key} requires a protected table pin or canonical literal input")
                   return values[0]
 
-              return protected_pin, pins, caller_values, direct_caller, opaque_caller
+              return protected_pin, pins, caller_values, direct_caller, opaque_caller, caller_inputs
 
-          protected_pin, pins, caller_values, direct_caller, opaque_caller = configuration_pins(base)
+          protected_pin, pins, caller_values, direct_caller, opaque_caller, base_caller_inputs = configuration_pins(base)
           base_table = dict(pins)
 
           def verifier_mode(table):
@@ -947,6 +957,7 @@ jobs:
               return changed
 
           configuration = base
+          candidate_caller_inputs = base_caller_inputs
           # Evidence integrity for the waiver shadow: a pull request that
           # changes a workflow controls its caller and can upload forged
           # waiver-shadow artifacts. Computed from the event's own Git diff
@@ -981,7 +992,7 @@ jobs:
                       and changed <= configuration_paths | {ledger}
                   ):
                       return False
-                  candidate_pin, candidate_pins, _, _, _ = configuration_pins(candidate)
+                  candidate_pin, candidate_pins, *_ = configuration_pins(candidate)
                   candidate_mode = verifier_mode(candidate_pins)
                   if candidate_mode == verifier_mode(base_table):
                       return False
@@ -995,11 +1006,11 @@ jobs:
               if changed and (changed <= configuration_paths or verifier_restate_candidate()):
                   git("merge-base", "--is-ancestor", base, candidate)
                   configuration = candidate
-                  protected_pin, pins, caller_values, direct_caller, opaque_caller = configuration_pins(configuration)
+                  protected_pin, pins, caller_values, direct_caller, opaque_caller, candidate_caller_inputs = configuration_pins(configuration)
               elif changed & {TABLE_PATH, *CALLER_PATHS}:
                   # Base inputs cannot hide a pin bump accompanied by helpers,
                   # docs or content and skip proposed-pin audit/revalidation.
-                  candidate_pin, candidate_pins, _, _, _ = configuration_pins(candidate)
+                  candidate_pin, candidate_pins, _, _, _, candidate_caller_inputs = configuration_pins(candidate)
                   changed_refs = dependency_ref_changes(candidate_pin, candidate_pins, candidate)
                   if changed_refs:
                       fail("dependency pin changes require a configuration-only change: " + ", ".join(changed_refs))
@@ -1066,6 +1077,10 @@ jobs:
               and os.environ.get("RUN_GENERATED_GUARD") == "true"
           )
           dependency_pins_changed = bool(dependency_changes) and not encoder_floor_only
+          caller_inputs_changed = (
+              event in ("pull_request", "pull_request_target")
+              and base_caller_inputs != candidate_caller_inputs
+          )
           # Any change that leaves the head in main mode with another floor
           # (a floor move beside other pins, or a switch from pinned to main)
           # must move the floor forward too; the guard step checks this.
@@ -1081,6 +1096,7 @@ jobs:
               output.write(f"base_axiom_encode_ref={base_inputs['axiom_encode_ref']}\n")
               output.write(f"base_axiom_corpus_ref={base_inputs['axiom_corpus_ref']}\n")
               output.write(f"dependency_pins_changed={str(dependency_pins_changed).lower()}\n")
+              output.write(f"caller_inputs_changed={str(caller_inputs_changed).lower()}\n")
               output.write(f"encoder_floor_only={str(encoder_floor_only).lower()}\n")
               output.write(f"encoder_floor_changed={str(encoder_floor_changed).lower()}\n")
               output.write(f"encoder_verifier={encoder_verifier}\n")
@@ -6215,6 +6231,7 @@ jobs:
           FULL_TARGETS: ${{ needs.shards.outputs.full-targets }}
           VALIDATION_SHARD: ${{ matrix.shard }}
           DEPENDENCY_PINS_CHANGED: ${{ needs.shards.outputs.dependency_pins_changed }}
+          CALLER_INPUTS_CHANGED: ${{ needs.shards.outputs.caller_inputs_changed }}
           VERIFIER_SCOPE_DROP: ${{ needs.shards.outputs.verifier_scope_drop }}
           VERIFIER_SCOPE_ADD: ${{ needs.shards.outputs.verifier_scope_add }}
           DRIFT_TARGETS: ${{ inputs.drift-targets }}
@@ -6392,7 +6409,13 @@ jobs:
               esac
             done
 
-            if [ "$mode" = "full-toolchain-bump" ]; then
+            # Apply caller input changes after path classification so a
+            # corpus-only or waiver-ledger change cannot narrow their scope.
+            if [ "${CALLER_INPUTS_CHANGED:-false}" = "true" ] && [ "$mode" != "full-toolchain-bump" ]; then
+              mode="full-caller-inputs"
+            fi
+
+            if [ "$mode" = "full-toolchain-bump" ] || [ "$mode" = "full-caller-inputs" ]; then
               add_all_rulespec_targets
             elif [ "${FULL_TARGETS:-false}" = "true" ]; then
               mode="full-selection-fallback"
@@ -7179,7 +7202,7 @@ jobs:
             "${ratchet_args[@]}"
 
       - name: Validate PolicyEngine oracle coverage classification
-        if: ${{ github.event_name != 'pull_request' || steps.validation_targets.outputs.mode == 'full-toolchain-bump' }}
+        if: ${{ github.event_name != 'pull_request' || steps.validation_targets.outputs.mode == 'full-toolchain-bump' || steps.validation_targets.outputs.mode == 'full-caller-inputs' }}
         shell: bash
         env:
           ORACLE_COVERAGE_FAIL_ON_EMPTY: ${{ inputs.oracle-coverage-fail-on-empty }}
@@ -7205,7 +7228,7 @@ jobs:
       # the same way (mktemp creates it exclusively) instead of letting
       # checkout recreate the released path.
       - name: Reserve oracle coverage staging directory
-        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' }}
+        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' && steps.validation_targets.outputs.mode != 'full-caller-inputs' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -7213,7 +7236,7 @@ jobs:
           printf 'AXIOM_DEPENDENCY_STAGE=%s\n' "${stage#"$GITHUB_WORKSPACE/"}" >> "$GITHUB_ENV"
 
       - name: Checkout changed-file oracle coverage classifier
-        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' }}
+        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' && steps.validation_targets.outputs.mode != 'full-caller-inputs' }}
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: TheAxiomFoundation/axiom-encode
@@ -7222,7 +7245,7 @@ jobs:
           persist-credentials: false
 
       - name: Relocate dependency axiom-encode-oracle-coverage
-        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' }}
+        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' && steps.validation_targets.outputs.mode != 'full-caller-inputs' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -7235,7 +7258,7 @@ jobs:
           mv "$source" "$destination"
 
       - name: Release oracle coverage staging directory
-        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' }}
+        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' && steps.validation_targets.outputs.mode != 'full-caller-inputs' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -7248,7 +7271,7 @@ jobs:
           rmdir "$stage"
 
       - name: Install changed-file oracle coverage classifier
-        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' }}
+        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' && steps.validation_targets.outputs.mode != 'full-caller-inputs' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -7298,7 +7321,7 @@ jobs:
           python -I /opt/axiom-dependency-integrity/check.py verify
 
       - name: Validate changed PolicyEngine oracle coverage classification
-        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' }}
+        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' && steps.validation_targets.outputs.mode != 'full-caller-inputs' }}
         shell: bash
         run: |
           set -euo pipefail
