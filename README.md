@@ -53,23 +53,22 @@ By default, the workflow validates RuleSpec YAML under `statutes/`,
 The whole-repository oracle coverage step runs the pinned encoder's
 `oracle-coverage` over the checkout with `--fail-on-unmapped` and
 `--fail-on-untested-comparable`. Once a run's earlier checks pass, the step runs
-on every event that protected-input validation accepts, except in a
-`pull_request` run outside full-toolchain-bump mode. Those events are `push`,
+on the events that protected-input validation accepts. Those events are `push`,
 `schedule` and `workflow_dispatch` on the default branch, `merge_group`,
-`pull_request`, and `pull_request_target`, which checks the default branch's
-checkout and not the pull request's. A report with no executable outputs passes
-the step unless the caller sets `oracle-coverage-fail-on-empty: true`, which
-adds `--fail-on-empty`. Turn it on once a correctly routed checkout is expected
-to produce at least one executable output in the coverage report, so that a
-routing fault that hides every module fails the step instead of passing on
-zero outputs
+`pull_request` in `full-toolchain-bump` or `full-caller-inputs` mode, and
+`pull_request_target`, which checks the default branch's checkout. A report
+with no executable outputs passes unless the caller sets
+`oracle-coverage-fail-on-empty: true`, adding `--fail-on-empty`. Turn it on once
+a correctly routed checkout is expected to produce at least one executable
+output in the coverage report, so that a routing fault that hides every module
+fails the step instead of passing on zero outputs
 ([TheAxiomFoundation/axiom-oracles#712](https://github.com/TheAxiomFoundation/axiom-oracles/issues/712)).
 A checkout with no executable output in any module or ProgramSpec (for
 example, every module defines only source relations and no ProgramSpec declares
 an output) reports zero and fails with the flag on. The pinned encoder must
 accept the flag. A bootstrap repository with no content yet leaves it off. A
-`pull_request` run for a change that only sets the input does not select
-full-toolchain-bump, so it does not run this step.
+pull request that only adds or changes this input runs this step in
+`full-caller-inputs` mode.
 
 Pin the reusable workflow itself by commit SHA. The workflow accepts no mutable
 dependency refs: each dependency input must be a full commit SHA, and the
@@ -451,9 +450,8 @@ index-only metadata retains its existing target behavior.
 Mixed-country roots and non-UTF-8 tracked names also use full targets, covering
 the engine's country/name admission checks. The invalid-name fallback
 conservatively includes derived index paths.
-Revalidated importer legs also run the
-stricter changed-file oracle-coverage check over every atomic module in the
-leg.
+When changed-file oracle coverage runs, it checks every atomic module in a
+revalidated importer leg.
 
 Full-matrix selections report specific reasons. The import-aware classifier logs
 `scope=full (...)` for uncontained graph failures, shared/root paths, toolchain or ledger
@@ -800,7 +798,18 @@ configuration paths are rejected even when they supply base inputs. A change
 to an encoder, engine, corpus, composer,
 RuleSpec dependency or shared-validator ref selects `full-toolchain-bump`,
 revalidating every module and companion at the proposed pins before merge.
-A workflow edit that changes no dependency ref keeps changed-file selection.
+A workflow edit with unchanged caller inputs and dependency pins keeps the
+ordinary target selector, including its full-target fallback when import-aware
+selection is enabled. Adding, removing, or changing an input to the
+canonical validator call selects `full-caller-inputs` when no dependency change
+already requires full validation. This includes activating a staged composer
+pin, deactivating it, or moving the input between validator calls. The workflow
+selects every surviving module and companion under the combined protected and
+candidate roots and runs the whole-repository oracle coverage check. Auto-discovery
+uses each revision's Git tree. The matrix step fails if it cannot determine either
+root scope. The layout check uses the candidate configuration.
+The protected-base manifest ratchet and proposed-pin audits apply to dependency
+changes.
 Changes to the release or waiver-digest toolchain metadata may still require
 full module validation without enabling the whole-repository manifest audit.
 The whole-repository generated-content audit is a ratchet: run supervised

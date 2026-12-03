@@ -567,6 +567,8 @@ jobs:
       first: ${{ steps.compute.outputs.first }}
       roots: ${{ steps.compute.outputs.roots }}
       allowed-extra: ${{ steps.compute.outputs.allowed-extra }}
+      caller-validation-roots: ${{ steps.compute.outputs.caller-validation-roots }}
+      caller-roots-mode: ${{ steps.compute.outputs.caller-roots-mode }}
       revalidate-shards: ${{ steps.compute.outputs.revalidate-shards }}
       full-targets: ${{ steps.compute.outputs.full-targets }}
       drift-targets-valid: ${{ steps.compute.outputs.drift-targets-valid }}
@@ -578,6 +580,7 @@ jobs:
       base_axiom_encode_ref: ${{ steps.dependency_inputs.outputs.base_axiom_encode_ref }}
       base_axiom_corpus_ref: ${{ steps.dependency_inputs.outputs.base_axiom_corpus_ref }}
       dependency_pins_changed: ${{ steps.dependency_inputs.outputs.dependency_pins_changed }}
+      caller_inputs_changed: ${{ steps.dependency_inputs.outputs.caller_inputs_changed }}
       encoder_floor_only: ${{ steps.dependency_inputs.outputs.encoder_floor_only }}
       encoder_floor_changed: ${{ steps.dependency_inputs.outputs.encoder_floor_changed }}
       encoder_verifier: ${{ steps.dependency_inputs.outputs.encoder_verifier }}
@@ -670,6 +673,8 @@ jobs:
           import re
           import subprocess
           import tomllib
+
+          import yaml
 
           # strict-caller-loader-start
           def caller_mapping(lines):
@@ -782,6 +787,22 @@ jobs:
               ".github/workflows/repository-checks.yml",
               ".github/workflows/repository-checks.yaml",
           )
+          DEFAULT_VALIDATE_ROOTS = "statutes regulations policies"
+          YAML_TAG = "tag:yaml.org,2002:"
+
+          class CallerYamlLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
+              # Actions uses YAML 1.2 core scalar types. PyYAML's default
+              # resolver treats strings such as `on` and dates as other types.
+              yaml_implicit_resolvers = {}
+
+          for kind, pattern in (
+              ("null", r"(?:~|null|Null|NULL)?"),
+              ("bool", r"true|True|TRUE|false|False|FALSE"),
+              ("float", r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?"
+                        r"|0o[0-7]+|0x[0-9a-fA-F]+|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)"),
+          ):
+              CallerYamlLoader.add_implicit_resolver(YAML_TAG + kind, re.compile(rf"(?:{pattern})\Z"), None)
+
           INPUTS = {
               "axiom_encode_ref": "AXIOM_ENCODE_SHA",
               "axiom_rules_engine_ref": "AXIOM_RULES_ENGINE_SHA",
@@ -833,6 +854,67 @@ jobs:
                   fail(f"protected configuration must be a regular Git blob: {path}")
               return git("cat-file", "blob", oid.decode("ascii"))
 
+          def caller_input_nodes(source):
+              # The isolated YAML parser supplies scalar values and source
+              # positions for comparison. The strict loader above still
+              # decides which callers and binding pins are admitted.
+              try:
+                  document = yaml.compose(source, Loader=CallerYamlLoader)
+              except (yaml.YAMLError, RecursionError):
+                  fail("cannot compare canonical validator inputs as YAML")
+
+              def fields(node):
+                  if not isinstance(node, yaml.MappingNode):
+                      return {}
+                  return {key.value: (key, value) for key, value in node.value
+                          if isinstance(key, yaml.ScalarNode)}
+
+              jobs = fields(document).get("jobs", (None, None))[1]
+              return {name: fields(fields(job).get("with", (None, None))[1])
+                      for name, (_, job) in fields(jobs).items()}
+
+          def compare_caller_input(source, key, node):
+              start, end = node.start_mark, node.end_mark
+              raw_value = source[start.index:end.index]
+              if isinstance(node, yaml.ScalarNode):
+                  # Keep the source too when PyYAML can fold characters that
+                  # YAML 1.2 treats as content, rather than line breaks.
+                  if any(character in raw_value for character in "\x85\u2028\u2029"):
+                      return ("scalar", node.tag, node.value, raw_value)
+                  if node.tag == YAML_TAG + "bool":
+                      return ("boolean", node.value.lower())
+                  if node.tag == YAML_TAG + "null":
+                      return ("null",)
+                  if node.tag in (YAML_TAG + "float", YAML_TAG + "int"):
+                      value = node.value.lower()
+                      try:
+                          if value.startswith(("0o", "0x")):
+                              integer = int(value, 0)
+                              if integer < 2**32:
+                                  return ("number", integer if integer < 2**31 else integer - 2**32)
+                          elif value == ".nan":
+                              return ("number", "nan")
+                          else:
+                              return ("number", float(value.replace(".inf", "inf")))
+                      except ValueError:
+                          pass
+                  # YAML has already decoded folding, chomping and quoting.
+                  return ("scalar", node.tag, node.value)
+              if start.index < key.end_mark.index:
+                  # A composed alias points to its definition. Compare both
+                  # the alias token and its source value.
+                  alias = next(token for token in yaml.scan(source, Loader=CallerYamlLoader)
+                               if isinstance(token, yaml.AliasToken)
+                               and token.start_mark.index >= key.end_mark.index)
+                  return ("alias", source[alias.start_mark.index:alias.end_mark.index], raw_value)
+              return ("source", raw_value)
+
+          def literal_validation_roots(node):
+              if (isinstance(node, yaml.ScalarNode) and node.tag == YAML_TAG + "str"
+                      and "$" + "{{" not in node.value):
+                  return node.value
+              return None
+
           def configuration_pins(revision):
               raw = protected_blob(TABLE_PATH, revision)
               if raw is None and git("log", "--full-history", "--format=%H", revision, "--", TABLE_PATH).strip():
@@ -854,29 +936,49 @@ jobs:
 
               VALIDATOR = re.compile(r"TheAxiomFoundation/\.github/\.github/workflows/validate-rulespec\.ya?ml@[0-9a-f]{40}")
 
-              def workflow_jobs(raw, path):
-                  workflow = caller_document(raw)
-                  jobs = caller_block(workflow.get("jobs"))
-                  return [caller_block(job) for job in jobs.values()]
-
               caller_values = {}
+              caller_inputs = {}
+              caller_roots = []
               direct_caller = False
               opaque_caller = False
               for path in CALLER_PATHS:
                   caller = protected_blob(path, revision)
                   if caller is None:
                       continue
-                  for job in workflow_jobs(caller, path):
+                  jobs = caller_block(caller_document(caller).get("jobs"))
+                  source = caller.decode("utf-8")
+                  source_jobs = None
+                  for name, job_field in jobs.items():
+                      job = caller_block(job_field)
                       uses = caller_scalar(job["uses"]) if "uses" in job else ""
                       if not VALIDATOR.fullmatch(uses):
                           opaque_caller |= bool(uses)
                           continue
                       direct_caller = True
                       supplied = caller_block(job["with"]) if "with" in job else {}
+                      if source_jobs is None:
+                          source_jobs = caller_input_nodes(source)
+                      source_inputs = source_jobs.get(name, {})
+                      if source_inputs.keys() != supplied.keys():
+                          fail("cannot identify canonical validator input source values")
+                      if "validate-roots" in source_inputs:
+                          caller_roots.append(literal_validation_roots(source_inputs["validate-roots"][1]))
+                      else:
+                          caller_roots.append(DEFAULT_VALIDATE_ROOTS)
                       for key, field in supplied.items():
                           normalized = key.replace("-", "_")
                           if normalized in {*INPUTS, "axiom_compose_ref"}:
-                              caller_values.setdefault(normalized, []).append(caller_scalar(field))
+                              literal = caller_scalar(field)
+                              caller_values.setdefault(normalized, []).append(literal)
+                          if normalized in {*INPUTS, "shared_workflow_ref"}:
+                              continue
+                          # Compare where composer is supplied. Pin rotations
+                          # at the same call are already compared in the table.
+                          if normalized == "axiom_compose_ref" and SHA.fullmatch(literal):
+                              value = ("composer-pin",)
+                          else:
+                              value = compare_caller_input(source, *source_inputs[key])
+                          caller_inputs.setdefault((path, name), {})[key] = value
 
               def protected_pin(key):
                   if key in pins:
@@ -888,9 +990,9 @@ jobs:
                       fail(f"{key} requires a protected table pin or canonical literal input")
                   return values[0]
 
-              return protected_pin, pins, caller_values, direct_caller, opaque_caller
+              return protected_pin, pins, caller_values, direct_caller, opaque_caller, caller_inputs, caller_roots
 
-          protected_pin, pins, caller_values, direct_caller, opaque_caller = configuration_pins(base)
+          protected_pin, pins, caller_values, direct_caller, opaque_caller, base_caller_inputs, base_caller_roots = configuration_pins(base)
           base_table = dict(pins)
 
           def verifier_mode(table):
@@ -947,6 +1049,8 @@ jobs:
               return changed
 
           configuration = base
+          candidate_caller_inputs = base_caller_inputs
+          candidate_caller_roots = base_caller_roots
           # Evidence integrity for the waiver shadow: a pull request that
           # changes a workflow controls its caller and can upload forged
           # waiver-shadow artifacts. Computed from the event's own Git diff
@@ -981,7 +1085,7 @@ jobs:
                       and changed <= configuration_paths | {ledger}
                   ):
                       return False
-                  candidate_pin, candidate_pins, _, _, _ = configuration_pins(candidate)
+                  candidate_pin, candidate_pins, *_ = configuration_pins(candidate)
                   candidate_mode = verifier_mode(candidate_pins)
                   if candidate_mode == verifier_mode(base_table):
                       return False
@@ -995,11 +1099,11 @@ jobs:
               if changed and (changed <= configuration_paths or verifier_restate_candidate()):
                   git("merge-base", "--is-ancestor", base, candidate)
                   configuration = candidate
-                  protected_pin, pins, caller_values, direct_caller, opaque_caller = configuration_pins(configuration)
+                  protected_pin, pins, caller_values, direct_caller, opaque_caller, candidate_caller_inputs, candidate_caller_roots = configuration_pins(configuration)
               elif changed & {TABLE_PATH, *CALLER_PATHS}:
                   # Base inputs cannot hide a pin bump accompanied by helpers,
                   # docs or content and skip proposed-pin audit/revalidation.
-                  candidate_pin, candidate_pins, _, _, _ = configuration_pins(candidate)
+                  candidate_pin, candidate_pins, _, _, _, candidate_caller_inputs, candidate_caller_roots = configuration_pins(candidate)
                   changed_refs = dependency_ref_changes(candidate_pin, candidate_pins, candidate)
                   if changed_refs:
                       fail("dependency pin changes require a configuration-only change: " + ", ".join(changed_refs))
@@ -1066,6 +1170,10 @@ jobs:
               and os.environ.get("RUN_GENERATED_GUARD") == "true"
           )
           dependency_pins_changed = bool(dependency_changes) and not encoder_floor_only
+          caller_inputs_changed = (
+              event in ("pull_request", "pull_request_target")
+              and base_caller_inputs != candidate_caller_inputs
+          )
           # Any change that leaves the head in main mode with another floor
           # (a floor move beside other pins, or a switch from pinned to main)
           # must move the floor forward too; the guard step checks this.
@@ -1081,6 +1189,9 @@ jobs:
               output.write(f"base_axiom_encode_ref={base_inputs['axiom_encode_ref']}\n")
               output.write(f"base_axiom_corpus_ref={base_inputs['axiom_corpus_ref']}\n")
               output.write(f"dependency_pins_changed={str(dependency_pins_changed).lower()}\n")
+              output.write(f"caller_inputs_changed={str(caller_inputs_changed).lower()}\n")
+              root_scopes = {"base": base_caller_roots, "candidate": candidate_caller_roots}
+              output.write(f"caller_validation_roots={json.dumps(root_scopes, separators=(',', ':'))}\n")
               output.write(f"encoder_floor_only={str(encoder_floor_only).lower()}\n")
               output.write(f"encoder_floor_changed={str(encoder_floor_changed).lower()}\n")
               output.write(f"encoder_verifier={encoder_verifier}\n")
@@ -2052,6 +2163,8 @@ jobs:
         shell: bash
         env:
           VALIDATE_ROOTS_INPUT: ${{ inputs.validate-roots }}
+          CALLER_INPUTS_CHANGED: ${{ steps.dependency_inputs.outputs.caller_inputs_changed }}
+          CALLER_VALIDATION_ROOTS: ${{ steps.dependency_inputs.outputs.caller_validation_roots }}
           GUARD_PROGRAMS_ROOT: ${{ inputs.guard-programs-root }}
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
@@ -2068,39 +2181,108 @@ jobs:
             echo 'full-targets=false'
             echo 'drift-targets-valid=false'
           } >> "$GITHUB_OUTPUT"
+          # The layout gate uses the effective candidate roots, as on a push.
+          # Use a single line for the output. The layout shell splits roots
+          # on ASCII whitespace whether the caller used a block or one line.
+          roots="${VALIDATE_ROOTS_INPUT//$'\n'/ }"
+          target_roots="$roots"
+          roots_mode="explicit"
+          allowed_extra="sources"
+          auto_roots=()
           if [ "$VALIDATE_ROOTS_INPUT" = "auto" ]; then
+            roots_mode="auto"
+            target_roots=""
             all_shards=()
             for dir in */; do
               dir="${dir%/}"
               case "$dir" in _*|.*) continue ;; esac
               if printf '%s' "$dir" | grep -Eq '^[a-z]{2}(-[a-z0-9-]+)*$'; then
+                jurisdiction=false
                 for marker in statutes regulations policies legislation; do
                   if [ -d "$dir/$marker" ]; then
-                    all_shards+=("$dir")
-                    break
+                    jurisdiction=true
+                    auto_roots+=("$dir/$marker")
                   fi
                 done
+                if [ "$jurisdiction" = "true" ]; then
+                  all_shards+=("$dir")
+                fi
               fi
             done
             if [ "${#all_shards[@]}" -eq 0 ]; then
               echo "validate-roots=auto found no jurisdiction directories" >&2
               exit 1
             fi
-            # roots always covers every discovered jurisdiction, even when the
-            # matrix is scoped to one shard: the repo-wide gates (layout,
-            # obsolete-file, manual-change guard, money-atom) run on the first
-            # shard against this full set, so their whole-repo scope is
-            # preserved regardless of which single shard the matrix selects.
-            roots="${all_shards[*]}"
-            if [ "$GUARD_PROGRAMS_ROOT" = "true" ]; then
-              # Guard the composed-pilot programs/ root instead of merely
-              # tolerating it as an allowed extra (encode#1053).
-              roots="$roots programs"
-              allowed_extra="sources"
-            else
+            if [ "$GUARD_PROGRAMS_ROOT" != "true" ]; then
               allowed_extra="sources programs"
             fi
+            roots="${all_shards[*]}"
+          fi
+          if [ "${CALLER_INPUTS_CHANGED:-false}" = "true" ]; then
+            # Resolve each revision's auto scope in its Git tree and pass the
+            # surviving roots to target selection in the candidate checkout.
+            target_roots="$(EFFECTIVE_AUTO_ROOTS="${auto_roots[*]:-}" python3 -I <<'CALLER_ROOTS'
+          import json
+          import os
+          import re
+          import subprocess
 
+          scopes = json.loads(os.environ["CALLER_VALIDATION_ROOTS"])
+          effective = os.environ["VALIDATE_ROOTS_INPUT"]
+          values = [effective, *scopes["base"], *scopes["candidate"]]
+          if any(value is None for value in values):
+              raise SystemExit("Cannot establish full validation scope from nonliteral caller validate-roots")
+
+          roots = dict.fromkeys(os.environ["EFFECTIVE_AUTO_ROOTS"].split())
+          roots.update(dict.fromkeys(
+              root for value in values if value != "auto"
+              for root in re.split(r"[ \t\n]+", value) if root
+          ))
+
+          def tree_directories(revision):
+              return subprocess.check_output(
+                  ["git", "ls-tree", "--full-tree", "-d", "-r", "--name-only", "-z", revision],
+                  env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"},
+              ).split(b"\0")
+
+          def auto_roots(directories, revision):
+              markers = [path for path in directories if re.fullmatch(
+                  rb"[a-z]{2}(?:-[a-z0-9-]+)*/(?:statutes|regulations|policies|legislation)", path,
+              )]
+              if not markers:
+                  raise SystemExit(f"validate-roots=auto found no jurisdiction directories in the {revision} tree")
+              return markers
+
+          if "auto" in scopes["base"] or "auto" in scopes["candidate"]:
+              candidate_dirs = set(tree_directories(os.environ["HEAD_SHA"]))
+              if "auto" in scopes["base"]:
+                  base_dirs = tree_directories(os.environ["PR_BASE_SHA"])
+                  roots.update(dict.fromkeys(path.decode("ascii") for path in auto_roots(base_dirs, "protected base")
+                                             if path in candidate_dirs))
+              if "auto" in scopes["candidate"]:
+                  roots.update(dict.fromkeys(path.decode("ascii") for path in auto_roots(sorted(candidate_dirs), "candidate")))
+          print(" ".join(roots))
+          CALLER_ROOTS
+            )"
+            # Keep the candidate's auto shards when they cover the union.
+            # A surviving root outside those shards needs one explicit leg.
+            if [ "$roots_mode" = "auto" ]; then
+              for root in $target_roots; do
+                if [ -d "$root" ]; then
+                  case " ${auto_roots[*]} " in
+                    *" $root "*) ;;
+                    *) roots_mode="explicit"; break ;;
+                  esac
+                fi
+              done
+              if [ "$roots_mode" = "auto" ]; then
+                target_roots=""
+              fi
+            fi
+          fi
+          if [ "$roots_mode" = "auto" ] && [ "${CALLER_INPUTS_CHANGED:-false}" = "true" ]; then
+            shards=("${all_shards[@]}")
+          elif [ "$roots_mode" = "auto" ]; then
             # Default callers retain single-subtree selection. Opted-in callers
             # classify the complete diff and expand dependencies from both Git
             # trees. Global gates always use all roots on the first selected leg.
@@ -3257,14 +3439,19 @@ jobs:
             shards=("${selected_shards[@]}")
           else
             shards=("__all__")
-            roots="$VALIDATE_ROOTS_INPUT"
-            if [ "$GUARD_PROGRAMS_ROOT" = "true" ]; then
-              case " $roots " in
-                *" programs "*) : ;;
-                *) roots="$roots programs" ;;
-              esac
-            fi
-            allowed_extra="sources"
+          fi
+          if [ "$GUARD_PROGRAMS_ROOT" = "true" ]; then
+            # Guard the composed-pilot programs/ root (encode#1053).
+            case " $roots " in
+              *" programs "*) : ;;
+              *) roots="$roots programs" ;;
+            esac
+          fi
+          if [ "${CALLER_INPUTS_CHANGED:-false}" = "true" ]; then
+            {
+              echo "caller-validation-roots=$target_roots"
+              echo "caller-roots-mode=$roots_mode"
+            } >> "$GITHUB_OUTPUT"
           fi
           matrix=$(printf '%s\n' "${shards[@]}" | python3 -I -c 'import json,sys; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')
           {
@@ -3478,7 +3665,7 @@ jobs:
         id: resolve_roots
         shell: bash
         env:
-          VALIDATE_ROOTS_INPUT: ${{ inputs.validate-roots }}
+          VALIDATE_ROOTS_INPUT: ${{ needs.shards.outputs.caller-validation-roots || inputs.validate-roots }}
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
@@ -6210,11 +6397,12 @@ jobs:
         shell: bash
         env:
           VALIDATE_ROOTS: ${{ steps.resolve_roots.outputs.roots }}
-          VALIDATE_ROOTS_INPUT: ${{ inputs.validate-roots }}
+          VALIDATE_ROOTS_INPUT: ${{ needs.shards.outputs.caller-roots-mode || inputs.validate-roots }}
           REVALIDATE_SHARDS: ${{ needs.shards.outputs.revalidate-shards }}
           FULL_TARGETS: ${{ needs.shards.outputs.full-targets }}
           VALIDATION_SHARD: ${{ matrix.shard }}
           DEPENDENCY_PINS_CHANGED: ${{ needs.shards.outputs.dependency_pins_changed }}
+          CALLER_INPUTS_CHANGED: ${{ needs.shards.outputs.caller_inputs_changed }}
           VERIFIER_SCOPE_DROP: ${{ needs.shards.outputs.verifier_scope_drop }}
           VERIFIER_SCOPE_ADD: ${{ needs.shards.outputs.verifier_scope_add }}
           DRIFT_TARGETS: ${{ inputs.drift-targets }}
@@ -6392,7 +6580,13 @@ jobs:
               esac
             done
 
-            if [ "$mode" = "full-toolchain-bump" ]; then
+            # Apply caller input changes after path classification so a
+            # corpus-only or waiver-ledger change cannot narrow their scope.
+            if [ "${CALLER_INPUTS_CHANGED:-false}" = "true" ] && [ "$mode" != "full-toolchain-bump" ]; then
+              mode="full-caller-inputs"
+            fi
+
+            if [ "$mode" = "full-toolchain-bump" ] || [ "$mode" = "full-caller-inputs" ]; then
               add_all_rulespec_targets
             elif [ "${FULL_TARGETS:-false}" = "true" ]; then
               mode="full-selection-fallback"
@@ -7115,8 +7309,8 @@ jobs:
         if: ${{ inputs.run-money-atom-check && matrix.shard == needs.shards.outputs.first }}
         shell: bash
         env:
-          VALIDATE_ROOTS: ${{ needs.shards.outputs.roots }}
-          VALIDATE_ROOTS_INPUT: ${{ inputs.validate-roots }}
+          VALIDATE_ROOTS: ${{ needs.shards.outputs.caller-validation-roots || needs.shards.outputs.roots }}
+          VALIDATE_ROOTS_INPUT: ${{ needs.shards.outputs.caller-roots-mode || inputs.validate-roots }}
         run: |
           set -euo pipefail
           unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
@@ -7179,7 +7373,7 @@ jobs:
             "${ratchet_args[@]}"
 
       - name: Validate PolicyEngine oracle coverage classification
-        if: ${{ github.event_name != 'pull_request' || steps.validation_targets.outputs.mode == 'full-toolchain-bump' }}
+        if: ${{ github.event_name != 'pull_request' || steps.validation_targets.outputs.mode == 'full-toolchain-bump' || steps.validation_targets.outputs.mode == 'full-caller-inputs' }}
         shell: bash
         env:
           ORACLE_COVERAGE_FAIL_ON_EMPTY: ${{ inputs.oracle-coverage-fail-on-empty }}
@@ -7205,7 +7399,7 @@ jobs:
       # the same way (mktemp creates it exclusively) instead of letting
       # checkout recreate the released path.
       - name: Reserve oracle coverage staging directory
-        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' }}
+        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' && steps.validation_targets.outputs.mode != 'full-caller-inputs' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -7213,7 +7407,7 @@ jobs:
           printf 'AXIOM_DEPENDENCY_STAGE=%s\n' "${stage#"$GITHUB_WORKSPACE/"}" >> "$GITHUB_ENV"
 
       - name: Checkout changed-file oracle coverage classifier
-        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' }}
+        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' && steps.validation_targets.outputs.mode != 'full-caller-inputs' }}
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: TheAxiomFoundation/axiom-encode
@@ -7222,7 +7416,7 @@ jobs:
           persist-credentials: false
 
       - name: Relocate dependency axiom-encode-oracle-coverage
-        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' }}
+        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' && steps.validation_targets.outputs.mode != 'full-caller-inputs' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -7235,7 +7429,7 @@ jobs:
           mv "$source" "$destination"
 
       - name: Release oracle coverage staging directory
-        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' }}
+        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' && steps.validation_targets.outputs.mode != 'full-caller-inputs' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -7248,7 +7442,7 @@ jobs:
           rmdir "$stage"
 
       - name: Install changed-file oracle coverage classifier
-        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' }}
+        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' && steps.validation_targets.outputs.mode != 'full-caller-inputs' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -7298,7 +7492,7 @@ jobs:
           python -I /opt/axiom-dependency-integrity/check.py verify
 
       - name: Validate changed PolicyEngine oracle coverage classification
-        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' }}
+        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' && steps.validation_targets.outputs.mode != 'full-caller-inputs' }}
         shell: bash
         run: |
           set -euo pipefail
