@@ -1688,7 +1688,8 @@ jobs:
         section = (ROOT / "README.md").read_text().split("### Base-anchored encoder guard", 1)[1].split("### Run bounds", 1)[0]
         text = " ".join(section.split())
         for requirement in (
-            "A workflow edit that changes no dependency ref keeps changed-file selection",
+            "A workflow edit with unchanged caller inputs keeps changed-file selection when the dependency pins are unchanged",
+            "selects every module and companion under the combined protected and candidate roots for validation",
             "protected base with its pins", "proposed tree with its pins",
             "reject issues present only at the proposed tree",
             "report inherited issues as information",

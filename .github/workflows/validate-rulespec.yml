@@ -567,6 +567,8 @@ jobs:
       first: ${{ steps.compute.outputs.first }}
       roots: ${{ steps.compute.outputs.roots }}
       allowed-extra: ${{ steps.compute.outputs.allowed-extra }}
+      caller-validation-roots: ${{ steps.compute.outputs.caller-validation-roots }}
+      caller-roots-mode: ${{ steps.compute.outputs.caller-roots-mode }}
       revalidate-shards: ${{ steps.compute.outputs.revalidate-shards }}
       full-targets: ${{ steps.compute.outputs.full-targets }}
       drift-targets-valid: ${{ steps.compute.outputs.drift-targets-valid }}
@@ -671,6 +673,8 @@ jobs:
           import re
           import subprocess
           import tomllib
+
+          import yaml
 
           # strict-caller-loader-start
           def caller_mapping(lines):
@@ -783,6 +787,8 @@ jobs:
               ".github/workflows/repository-checks.yml",
               ".github/workflows/repository-checks.yaml",
           )
+          DEFAULT_VALIDATE_ROOTS = "statutes regulations policies"
+          CALLER_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
           INPUTS = {
               "axiom_encode_ref": "AXIOM_ENCODE_SHA",
               "axiom_rules_engine_ref": "AXIOM_RULES_ENGINE_SHA",
@@ -834,6 +840,56 @@ jobs:
                   fail(f"protected configuration must be a regular Git blob: {path}")
               return git("cat-file", "blob", oid.decode("ascii"))
 
+          def caller_input_nodes(source):
+              # The isolated YAML parser supplies scalar values and source
+              # positions for comparison. The strict loader above still
+              # decides which callers and binding pins are admitted.
+              try:
+                  document = yaml.compose(source, Loader=CALLER_YAML_LOADER)
+              except (yaml.YAMLError, RecursionError):
+                  fail("cannot compare canonical validator inputs as YAML")
+
+              def fields(node):
+                  if not isinstance(node, yaml.MappingNode):
+                      return {}
+                  return {key.value: (key, value) for key, value in node.value
+                          if isinstance(key, yaml.ScalarNode)}
+
+              jobs = fields(document).get("jobs", (None, None))[1]
+              return {name: fields(fields(job).get("with", (None, None))[1])
+                      for name, (_, job) in fields(jobs).items()}
+
+          def compare_caller_input(source, key, node):
+              start, end = node.start_mark, node.end_mark
+              raw_value = source[start.index:end.index]
+              if start.index < key.end_mark.index:
+                  # A composed alias points to its definition. Compare both
+                  # the alias token and its source value.
+                  alias = next(token for token in yaml.scan(source, Loader=CALLER_YAML_LOADER)
+                               if isinstance(token, yaml.AliasToken)
+                               and token.start_mark.index >= key.end_mark.index)
+                  return ("alias", source[alias.start_mark.index:alias.end_mark.index], raw_value)
+              if (isinstance(node, yaml.ScalarNode) and start.line == end.line
+                      and (not node.style or node.style in ("'", '"'))
+                      and not raw_value.startswith(("&", "!"))):
+                  # The scanner consumes YAML structural whitespace. Keep the
+                  # complete scalar, including Unicode spaces and quoted tabs,
+                  # and distinguish quoted values from plain numbers or booleans.
+                  return ("scalar", bool(node.style), node.value)
+              if isinstance(node, yaml.ScalarNode) and node.style in ("|", ">"):
+                  # Header comments are structural. Indented lines, including
+                  # those beginning with #, belong to the value's raw span.
+                  header, *content = re.split(r"(\r\n|[\r\n\x85\u2028\u2029])", raw_value, maxsplit=1)
+                  header = re.split(r"[ \t]+#", header, maxsplit=1)[0].rstrip(" \t")
+                  raw_value = header + "".join(content)
+              return ("source", raw_value)
+
+          def literal_validation_roots(node):
+              if (isinstance(node, yaml.ScalarNode) and node.tag == "tag:yaml.org,2002:str"
+                      and "$" + "{{" not in node.value):
+                  return node.value
+              return None
+
           def configuration_pins(revision):
               raw = protected_blob(TABLE_PATH, revision)
               if raw is None and git("log", "--full-history", "--format=%H", revision, "--", TABLE_PATH).strip():
@@ -857,6 +913,7 @@ jobs:
 
               caller_values = {}
               caller_inputs = {}
+              caller_roots = []
               direct_caller = False
               opaque_caller = False
               for path in CALLER_PATHS:
@@ -864,6 +921,8 @@ jobs:
                   if caller is None:
                       continue
                   jobs = caller_block(caller_document(caller).get("jobs"))
+                  source = caller.decode("utf-8")
+                  source_jobs = None
                   for name, job_field in jobs.items():
                       job = caller_block(job_field)
                       uses = caller_scalar(job["uses"]) if "uses" in job else ""
@@ -872,21 +931,29 @@ jobs:
                           continue
                       direct_caller = True
                       supplied = caller_block(job["with"]) if "with" in job else {}
+                      if source_jobs is None:
+                          source_jobs = caller_input_nodes(source)
+                      source_inputs = source_jobs.get(name, {})
+                      if source_inputs.keys() != supplied.keys():
+                          fail("cannot identify canonical validator input source values")
+                      if "validate-roots" in source_inputs:
+                          caller_roots.append(literal_validation_roots(source_inputs["validate-roots"][1]))
+                      else:
+                          caller_roots.append(DEFAULT_VALIDATE_ROOTS)
                       for key, field in supplied.items():
                           normalized = key.replace("-", "_")
                           if normalized in {*INPUTS, "axiom_compose_ref"}:
-                              caller_values.setdefault(normalized, []).append(caller_scalar(field))
-                          elif normalized != "shared_workflow_ref":
-                              try:
-                                  # Keep quoted scalars distinct from plain
-                                  # ones, which can represent numbers or booleans.
-                                  value = (field[0].startswith(("'", '"')), caller_scalar(field))
-                              except SystemExit:
-                                  # An unsupported value (e.g. a block scalar)
-                                  # should not break existing callers. Compare
-                                  # the blob so meaningful lines are not lost.
-                                  value = caller
-                              caller_inputs.setdefault((path, name), {})[key] = value
+                              literal = caller_scalar(field)
+                              caller_values.setdefault(normalized, []).append(literal)
+                          if normalized in {*INPUTS, "shared_workflow_ref"}:
+                              continue
+                          # Compare where composer is supplied. Pin rotations
+                          # at the same call are already compared in the table.
+                          if normalized == "axiom_compose_ref" and SHA.fullmatch(literal):
+                              value = ("composer-pin",)
+                          else:
+                              value = compare_caller_input(source, *source_inputs[key])
+                          caller_inputs.setdefault((path, name), {})[key] = value
 
               def protected_pin(key):
                   if key in pins:
@@ -898,9 +965,9 @@ jobs:
                       fail(f"{key} requires a protected table pin or canonical literal input")
                   return values[0]
 
-              return protected_pin, pins, caller_values, direct_caller, opaque_caller, caller_inputs
+              return protected_pin, pins, caller_values, direct_caller, opaque_caller, caller_inputs, caller_roots
 
-          protected_pin, pins, caller_values, direct_caller, opaque_caller, base_caller_inputs = configuration_pins(base)
+          protected_pin, pins, caller_values, direct_caller, opaque_caller, base_caller_inputs, base_caller_roots = configuration_pins(base)
           base_table = dict(pins)
 
           def verifier_mode(table):
@@ -958,6 +1025,7 @@ jobs:
 
           configuration = base
           candidate_caller_inputs = base_caller_inputs
+          candidate_caller_roots = base_caller_roots
           # Evidence integrity for the waiver shadow: a pull request that
           # changes a workflow controls its caller and can upload forged
           # waiver-shadow artifacts. Computed from the event's own Git diff
@@ -1006,11 +1074,11 @@ jobs:
               if changed and (changed <= configuration_paths or verifier_restate_candidate()):
                   git("merge-base", "--is-ancestor", base, candidate)
                   configuration = candidate
-                  protected_pin, pins, caller_values, direct_caller, opaque_caller, candidate_caller_inputs = configuration_pins(configuration)
+                  protected_pin, pins, caller_values, direct_caller, opaque_caller, candidate_caller_inputs, candidate_caller_roots = configuration_pins(configuration)
               elif changed & {TABLE_PATH, *CALLER_PATHS}:
                   # Base inputs cannot hide a pin bump accompanied by helpers,
                   # docs or content and skip proposed-pin audit/revalidation.
-                  candidate_pin, candidate_pins, _, _, _, candidate_caller_inputs = configuration_pins(candidate)
+                  candidate_pin, candidate_pins, _, _, _, candidate_caller_inputs, candidate_caller_roots = configuration_pins(candidate)
                   changed_refs = dependency_ref_changes(candidate_pin, candidate_pins, candidate)
                   if changed_refs:
                       fail("dependency pin changes require a configuration-only change: " + ", ".join(changed_refs))
@@ -1097,6 +1165,7 @@ jobs:
               output.write(f"base_axiom_corpus_ref={base_inputs['axiom_corpus_ref']}\n")
               output.write(f"dependency_pins_changed={str(dependency_pins_changed).lower()}\n")
               output.write(f"caller_inputs_changed={str(caller_inputs_changed).lower()}\n")
+              output.write(f"caller_validation_roots={json.dumps(base_caller_roots + candidate_caller_roots, separators=(',', ':'))}\n")
               output.write(f"encoder_floor_only={str(encoder_floor_only).lower()}\n")
               output.write(f"encoder_floor_changed={str(encoder_floor_changed).lower()}\n")
               output.write(f"encoder_verifier={encoder_verifier}\n")
@@ -2068,6 +2137,8 @@ jobs:
         shell: bash
         env:
           VALIDATE_ROOTS_INPUT: ${{ inputs.validate-roots }}
+          CALLER_INPUTS_CHANGED: ${{ steps.dependency_inputs.outputs.caller_inputs_changed }}
+          CALLER_VALIDATION_ROOTS: ${{ steps.dependency_inputs.outputs.caller_validation_roots }}
           GUARD_PROGRAMS_ROOT: ${{ inputs.guard-programs-root }}
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
@@ -2084,38 +2155,81 @@ jobs:
             echo 'full-targets=false'
             echo 'drift-targets-valid=false'
           } >> "$GITHUB_OUTPUT"
-          if [ "$VALIDATE_ROOTS_INPUT" = "auto" ]; then
+          target_roots="$VALIDATE_ROOTS_INPUT"
+          roots_mode="explicit"
+          if [ "$target_roots" = "auto" ]; then
+            roots_mode="auto"
+            target_roots=""
+          fi
+          if [ "${CALLER_INPUTS_CHANGED:-false}" = "true" ]; then
+            # The candidate cannot narrow full validation by changing roots.
+            # Include the effective input and the roots of both Git revisions.
+            caller_scope="$(python3 -I <<'CALLER_ROOTS'
+          import json
+          import os
+          import re
+
+          values = [os.environ["VALIDATE_ROOTS_INPUT"], *json.loads(os.environ["CALLER_VALIDATION_ROOTS"])]
+          if any(value is None for value in values):
+              raise SystemExit("Cannot establish full validation scope from nonliteral caller validate-roots")
+          explicit_roots = dict.fromkeys(
+              root for value in values if value != "auto"
+              for root in re.split(r"[ \t\n]+", value) if root
+          )
+          mode = "auto" if "auto" in values else "explicit"
+          print(mode, " ".join(explicit_roots))
+          CALLER_ROOTS
+            )"
+            roots_mode="${caller_scope%% *}"
+            target_roots="${caller_scope#* }"
+          fi
+
+          allowed_extra="sources"
+          if [ "$roots_mode" = "auto" ]; then
             all_shards=()
+            auto_roots=()
             for dir in */; do
               dir="${dir%/}"
               case "$dir" in _*|.*) continue ;; esac
               if printf '%s' "$dir" | grep -Eq '^[a-z]{2}(-[a-z0-9-]+)*$'; then
+                jurisdiction=false
                 for marker in statutes regulations policies legislation; do
                   if [ -d "$dir/$marker" ]; then
-                    all_shards+=("$dir")
-                    break
+                    jurisdiction=true
+                    auto_roots+=("$dir/$marker")
                   fi
                 done
+                if [ "$jurisdiction" = "true" ]; then
+                  all_shards+=("$dir")
+                fi
               fi
             done
             if [ "${#all_shards[@]}" -eq 0 ]; then
               echo "validate-roots=auto found no jurisdiction directories" >&2
               exit 1
             fi
+            if [ "$GUARD_PROGRAMS_ROOT" != "true" ]; then
+              allowed_extra="sources programs"
+            fi
+            # Combine auto's atomic directories with any present explicit
+            # roots on one leg. Preserve auto's layout allowance for the
+            # jurisdictions without treating their source trees as targets.
+            for root in $target_roots; do
+              if [ -d "$root" ]; then
+                roots_mode="explicit"
+                target_roots="${auto_roots[*]} $target_roots"
+                allowed_extra="$allowed_extra ${all_shards[*]}"
+                break
+              fi
+            done
+          fi
+          if [ "$roots_mode" = "auto" ]; then
             # roots always covers every discovered jurisdiction, even when the
             # matrix is scoped to one shard: the repo-wide gates (layout,
             # obsolete-file, manual-change guard, money-atom) run on the first
             # shard against this full set, so their whole-repo scope is
             # preserved regardless of which single shard the matrix selects.
             roots="${all_shards[*]}"
-            if [ "$GUARD_PROGRAMS_ROOT" = "true" ]; then
-              # Guard the composed-pilot programs/ root instead of merely
-              # tolerating it as an allowed extra (encode#1053).
-              roots="$roots programs"
-              allowed_extra="sources"
-            else
-              allowed_extra="sources programs"
-            fi
 
             # Default callers retain single-subtree selection. Opted-in callers
             # classify the complete diff and expand dependencies from both Git
@@ -3273,14 +3387,20 @@ jobs:
             shards=("${selected_shards[@]}")
           else
             shards=("__all__")
-            roots="$VALIDATE_ROOTS_INPUT"
-            if [ "$GUARD_PROGRAMS_ROOT" = "true" ]; then
-              case " $roots " in
-                *" programs "*) : ;;
-                *) roots="$roots programs" ;;
-              esac
-            fi
-            allowed_extra="sources"
+            roots="$target_roots"
+          fi
+          if [ "$GUARD_PROGRAMS_ROOT" = "true" ]; then
+            # Guard the composed-pilot programs/ root (encode#1053).
+            case " $roots " in
+              *" programs "*) : ;;
+              *) roots="$roots programs" ;;
+            esac
+          fi
+          if [ "${CALLER_INPUTS_CHANGED:-false}" = "true" ]; then
+            {
+              echo "caller-validation-roots=$target_roots"
+              echo "caller-roots-mode=$roots_mode"
+            } >> "$GITHUB_OUTPUT"
           fi
           matrix=$(printf '%s\n' "${shards[@]}" | python3 -I -c 'import json,sys; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')
           {
@@ -3494,7 +3614,7 @@ jobs:
         id: resolve_roots
         shell: bash
         env:
-          VALIDATE_ROOTS_INPUT: ${{ inputs.validate-roots }}
+          VALIDATE_ROOTS_INPUT: ${{ needs.shards.outputs.caller-validation-roots || inputs.validate-roots }}
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
@@ -6226,7 +6346,7 @@ jobs:
         shell: bash
         env:
           VALIDATE_ROOTS: ${{ steps.resolve_roots.outputs.roots }}
-          VALIDATE_ROOTS_INPUT: ${{ inputs.validate-roots }}
+          VALIDATE_ROOTS_INPUT: ${{ needs.shards.outputs.caller-roots-mode || inputs.validate-roots }}
           REVALIDATE_SHARDS: ${{ needs.shards.outputs.revalidate-shards }}
           FULL_TARGETS: ${{ needs.shards.outputs.full-targets }}
           VALIDATION_SHARD: ${{ matrix.shard }}
@@ -7139,7 +7259,7 @@ jobs:
         shell: bash
         env:
           VALIDATE_ROOTS: ${{ needs.shards.outputs.roots }}
-          VALIDATE_ROOTS_INPUT: ${{ inputs.validate-roots }}
+          VALIDATE_ROOTS_INPUT: ${{ needs.shards.outputs.caller-roots-mode || inputs.validate-roots }}
         run: |
           set -euo pipefail
           unset PYTHONPATH PYTHONHOME PYTHONSTARTUP

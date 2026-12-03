@@ -896,6 +896,8 @@ def run_workflow_inputs(
     caller_path: str = VALIDATION_CALLER,
     current_ref: str = "refs/heads/main",
     output: Path | None = None,
+    encoder_verifier: str | None = None,
+    run_generated_guard: bool | None = None,
 ) -> subprocess.CompletedProcess[str]:
     actual = {**WORKFLOW_INPUT_PINS, "axiom_compose_ref": "", **(pins or {})}
     environment = {
@@ -918,6 +920,10 @@ def run_workflow_inputs(
         "PYTHONPATH": str(root),
         "GITHUB_OUTPUT": str(output) if output else os.devnull,
     }
+    if encoder_verifier is not None:
+        environment["ENCODER_VERIFIER"] = encoder_verifier
+    if run_generated_guard is not None:
+        environment["RUN_GENERATED_GUARD"] = str(run_generated_guard).lower()
     return subprocess.run(
         ["bash", "-c", workflow_input_step()["run"]],
         cwd=root, env=environment, capture_output=True, text=True,
@@ -1711,6 +1717,7 @@ def run_import_aware_selection(
     shape_programs: tuple[str, ...] = (),
     dependency_pins_changed: bool = False,
     bind_workflow_inputs: bool = False,
+    compose_ref: str = "",
     verifier_scope_add: tuple[str, ...] = (),
     base_symlinks: dict[str, str] | None = None,
     symlink_changes: dict[str, str] | None = None,
@@ -1808,13 +1815,19 @@ def run_import_aware_selection(
             import tomllib
 
             pins = tomllib.loads(baseline[WORKFLOW_TOOLCHAIN])["workflow_toolchain"]
+            effective_pins = {key: pins[key] for key in WORKFLOW_INPUT_PINS}
+            effective_pins["axiom_compose_ref"] = compose_ref
             output = runner_temp / "workflow-inputs-output"
-            binding = run_workflow_inputs(root, base, pins={**pins, "axiom_compose_ref": ""},
-                                          event=event, head=head, output=output)
+            binding = run_workflow_inputs(
+                root, base, pins=effective_pins,
+                event=event, head=head, output=output,
+                encoder_verifier=pins.get("encoder_verifier", "pinned"), run_generated_guard=True,
+            )
             assert binding.returncode == 0, binding.stdout + binding.stderr
             workflow_inputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
             env["DEPENDENCY_PINS_CHANGED"] = workflow_inputs["dependency_pins_changed"]
             env["CALLER_INPUTS_CHANGED"] = workflow_inputs.get("caller_inputs_changed", "false")
+            env["CALLER_VALIDATION_ROOTS"] = workflow_inputs.get("caller_validation_roots", "[]")
         # Absence models a caller that does not supply the new workflow input.
         env.pop("IMPORT_AWARE_SELECTION", None)
         if enabled is not None:
@@ -1865,9 +1878,13 @@ def run_import_aware_selection(
         )
         assert "${{" not in source
         for shard in matrix:
-            roots = run(resolve["run"], f"resolve-{shard}", {"SHARD": shard})["roots"]
+            roots = run(resolve["run"], f"resolve-{shard}", {
+                "SHARD": shard,
+                "VALIDATE_ROOTS_INPUT": outputs.get("caller-validation-roots") or roots_input,
+            })["roots"]
             target_outputs = run(source, f"targets-{shard}", {
                 "VALIDATE_ROOTS": roots,
+                "VALIDATE_ROOTS_INPUT": outputs.get("caller-roots-mode") or roots_input,
                 "VALIDATION_SHARD": shard,
                 "REVALIDATE_SHARDS": json.dumps(revalidate),
                 "FULL_TARGETS": outputs.get("full-targets", "false"),
@@ -5130,6 +5147,13 @@ def run_selector_tests() -> None:
         test_changed_block_scalar_caller_input_triggers_full_validation,
         test_reordered_commented_or_reformatted_caller_inputs_keep_changed_selection,
         test_unchanged_caller_inputs_keep_changed_selection,
+        test_staged_composer_activation_triggers_full_validation,
+        test_staged_composer_removal_triggers_full_validation,
+        test_moved_composer_input_triggers_full_validation,
+        test_narrowed_caller_roots_preserve_protected_targets,
+        test_unicode_caller_roots_trigger_full_validation,
+        test_tab_inside_quoted_caller_roots_triggers_full_validation,
+        test_block_scalar_caller_input_with_encoder_floor_only_change,
         test_dependency_pin_change_keeps_full_toolchain_precedence,
         test_caller_input_change_promotes_corpus_metadata_and_waiver_scope,
         test_caller_input_change_leaves_manifest_and_proposed_pin_audits_off,
@@ -5265,6 +5289,7 @@ def literal_pin_caller(pins: dict[str, str]) -> str:
 
 
 CALLER_INPUTS_BASELINE = literal_pin_caller(WORKFLOW_INPUT_PINS) + (
+    "      validate-roots: auto\n"
     "      oracle-coverage-fail-on-empty: false\n"
     "      validation-workers: 2\n"
 )
@@ -5275,13 +5300,22 @@ def run_caller_input_selection(
     caller: str | None, *, changes: dict[str, str] | None = None,
     base_caller: str = CALLER_INPUTS_BASELINE, enabled: bool | None = None,
     verifier_scope_add: tuple[str, ...] = (),
+    compose_ref: str = "", table: str = SELECTOR_WORKFLOW_TOOLCHAIN,
+    extra_files: dict[str, str] | None = None,
 ) -> tuple[dict, dict[str, str]]:
-    files = {**selection_files(["us-ca", "us-fl"]), VALIDATION_CALLER: base_caller}
+    files = {
+        **selection_files(["us-ca", "us-fl"]), **(extra_files or {}),
+        VALIDATION_CALLER: base_caller, WORKFLOW_TOOLCHAIN: table,
+    }
     changed = dict(changes or {})
     if caller is not None:
         changed[VALIDATION_CALLER] = caller
-    return run_import_aware_selection(changed, files=files, enabled=enabled, bind_workflow_inputs=True,
-                                      verifier_scope_add=verifier_scope_add), files
+    inputs = selection_workflow(base_caller if caller is None else caller)["jobs"]["validate"]["with"]
+    return run_import_aware_selection(
+        changed, files=files, enabled=enabled, bind_workflow_inputs=True,
+        roots_input=inputs["validate-roots"], compose_ref=compose_ref,
+        verifier_scope_add=verifier_scope_add,
+    ), files
 
 
 def assert_full_caller_input_selection(result: dict, files: dict[str, str]) -> None:
@@ -5373,6 +5407,183 @@ def test_unchanged_caller_inputs_keep_changed_selection() -> None:
     assert result["matrix"] == ["us-fl"], result["matrix"]
     assert result["targets"]["us-fl"] == ("changed", [module], ["us-fl/statutes/local.test.yaml"])
     assert result["workflow-inputs"].get("caller_inputs_changed") == "false", result["workflow-inputs"]
+
+
+STAGED_COMPOSER_SHA = "c" * 40
+STAGED_COMPOSER_INPUT = f"      axiom-compose-ref: '{STAGED_COMPOSER_SHA}'\n"
+
+
+def test_staged_composer_activation_triggers_full_validation() -> None:
+    result, files = run_caller_input_selection(
+        CALLER_INPUTS_BASELINE + STAGED_COMPOSER_INPUT, compose_ref=STAGED_COMPOSER_SHA,
+    )
+    assert result["workflow-inputs"]["axiom_compose_ref"] == STAGED_COMPOSER_SHA
+    assert_full_caller_input_selection(result, files)
+
+    proposed = "f" * 40
+    bump, files = run_caller_input_selection(
+        CALLER_INPUTS_BASELINE + STAGED_COMPOSER_INPUT.replace(STAGED_COMPOSER_SHA, proposed),
+        compose_ref=proposed,
+        changes={WORKFLOW_TOOLCHAIN: SELECTOR_WORKFLOW_TOOLCHAIN.replace(STAGED_COMPOSER_SHA, proposed)},
+    )
+    assert bump["workflow-inputs"]["axiom_compose_ref"] == proposed
+    assert bump["workflow-inputs"]["dependency_pins_changed"] == "true"
+    assert bump["workflow-inputs"]["caller_inputs_changed"] == "true"
+    for shard in bump["matrix"]:
+        assert_full_leg(bump, shard, files, "full-toolchain-bump")
+
+
+def test_staged_composer_removal_triggers_full_validation() -> None:
+    result, files = run_caller_input_selection(
+        CALLER_INPUTS_BASELINE, base_caller=CALLER_INPUTS_BASELINE + STAGED_COMPOSER_INPUT,
+    )
+    assert result["workflow-inputs"]["axiom_compose_ref"] == ""
+    assert_full_caller_input_selection(result, files)
+
+
+def test_moved_composer_input_triggers_full_validation() -> None:
+    _, _, job = CALLER_INPUTS_BASELINE.partition("  validate:\n")
+    second_job = "  other-validate:\n" + job
+    result, files = run_caller_input_selection(
+        CALLER_INPUTS_BASELINE + second_job + STAGED_COMPOSER_INPUT,
+        base_caller=CALLER_INPUTS_BASELINE + STAGED_COMPOSER_INPUT + second_job,
+        compose_ref=STAGED_COMPOSER_SHA,
+    )
+    assert result["workflow-inputs"]["axiom_compose_ref"] == STAGED_COMPOSER_SHA
+    assert_full_caller_input_selection(result, files)
+
+
+def assert_full_caller_statutes_selection(result: dict) -> None:
+    assert result["workflow-inputs"]["caller_inputs_changed"] == "true", result["workflow-inputs"]
+    assert result["workflow-inputs"]["dependency_pins_changed"] == "false", result["workflow-inputs"]
+    legs = list(result["targets"].values())
+    assert all(mode == "full-caller-inputs" for mode, _, _ in legs), result["targets"]
+    for jurisdiction in ("us-ca", "us-fl"):
+        assert any(f"{jurisdiction}/statutes/local.yaml" in modules for _, modules, _ in legs), result["targets"]
+        assert any(f"{jurisdiction}/statutes/local.test.yaml" in companions for _, _, companions in legs), result["targets"]
+
+
+def test_narrowed_caller_roots_preserve_protected_targets() -> None:
+    import unittest
+
+    before = CALLER_INPUTS_BASELINE.replace("validate-roots: auto", "validate-roots: us-ca/statutes us-fl/statutes")
+    result, _ = run_caller_input_selection(before.replace(" us-fl/statutes", ""), base_caller=before)
+    assert_full_caller_statutes_selection(result)
+
+    # Replacing a root must also add the candidate's scope to the old scope.
+    base_caller = before.replace(" us-fl/statutes", "")
+    result, _ = run_caller_input_selection(
+        base_caller.replace("us-ca/statutes", "us-fl/statutes"), base_caller=base_caller,
+    )
+    assert_full_caller_statutes_selection(result)
+
+    mixed, _ = run_caller_input_selection(
+        CALLER_INPUTS_BASELINE,
+        base_caller=CALLER_INPUTS_BASELINE.replace("validate-roots: auto", "validate-roots: statutes"),
+        extra_files={"statutes/legacy.yaml": selection_module(), "statutes/legacy.test.yaml": "tests: []\n"},
+    )
+    assert_full_caller_statutes_selection(mixed)
+    mode, modules, companions = mixed["targets"]["__all__"]
+    assert (mode, modules, companions) == (
+        "full-caller-inputs",
+        ["statutes/legacy.yaml", "us-ca/regulations/independent.yml", "us-ca/statutes/local.yaml",
+         "us-fl/regulations/independent.yml", "us-fl/statutes/local.yaml"],
+        ["statutes/legacy.test.yaml", "us-ca/regulations/independent.test.yml", "us-ca/statutes/local.test.yaml",
+         "us-fl/regulations/independent.test.yml", "us-fl/statutes/local.test.yaml"],
+    )
+
+    bumped, _ = run_caller_input_selection(
+        before.replace(" us-fl/statutes", ""), base_caller=before,
+        changes={WORKFLOW_TOOLCHAIN: SELECTOR_WORKFLOW_TOOLCHAIN.replace("a" * 40, "f" * 40)},
+    )
+    assert bumped["workflow-inputs"]["caller_inputs_changed"] == "true"
+    assert bumped["workflow-inputs"]["dependency_pins_changed"] == "true"
+    assert bumped["targets"] == {"__all__": (
+        "full-toolchain-bump", ["us-ca/statutes/local.yaml", "us-fl/statutes/local.yaml"],
+        ["us-ca/statutes/local.test.yaml", "us-fl/statutes/local.test.yaml"],
+    )}, bumped["targets"]
+
+    dynamic_roots = CALLER_INPUTS_BASELINE.replace("validate-roots: auto", "validate-roots: ${{ vars.ROOTS }}")
+    with unittest.TestCase().assertRaisesRegex(
+        AssertionError, "compute: Cannot establish full validation scope from nonliteral caller validate-roots",
+    ):
+        run_caller_input_selection(CALLER_INPUTS_BASELINE, base_caller=dynamic_roots)
+
+    jobs = selection_workflow(WORKFLOW.read_text())["jobs"]
+    compute = next(step for step in jobs["shards"]["steps"] if step.get("id") == "compute")
+    assert compute["env"]["CALLER_INPUTS_CHANGED"] == "${{ steps.dependency_inputs.outputs.caller_inputs_changed }}"
+    assert compute["env"]["CALLER_VALIDATION_ROOTS"] == "${{ steps.dependency_inputs.outputs.caller_validation_roots }}"
+    for key in ("caller-validation-roots", "caller-roots-mode"):
+        assert jobs["shards"]["outputs"][key] == "${{ steps.compute.outputs." + key + " }}"
+    steps = {step.get("id"): step for step in jobs["validate"]["steps"]}
+    assert steps["resolve_roots"]["env"]["VALIDATE_ROOTS_INPUT"] == (
+        "${{ needs.shards.outputs.caller-validation-roots || inputs.validate-roots }}"
+    )
+    assert steps["validation_targets"]["env"]["VALIDATE_ROOTS_INPUT"] == (
+        "${{ needs.shards.outputs.caller-roots-mode || inputs.validate-roots }}"
+    )
+
+
+def test_unicode_caller_roots_trigger_full_validation() -> None:
+    roots = "us-ca/statutes us-fl/statutes"
+    before = CALLER_INPUTS_BASELINE.replace("validate-roots: auto", f"validate-roots: {roots}")
+    results = {}
+    for space in ("\u00a0", "\u2007", "\u202f"):
+        after = before.replace(roots, roots + space)
+        parsed = selection_workflow(after)["jobs"]["validate"]["with"]["validate-roots"]
+        assert parsed == roots + space
+        result, _ = run_caller_input_selection(after, base_caller=before)
+        results[f"U+{ord(space):04X}"] = result
+    observed = {code: result["workflow-inputs"]["caller_inputs_changed"] for code, result in results.items()}
+    assert observed == dict.fromkeys(results, "true"), observed
+    for result in results.values():
+        assert_full_caller_statutes_selection(result)
+
+
+def test_tab_inside_quoted_caller_roots_triggers_full_validation() -> None:
+    roots = "us-ca/statutes us-fl/statutes"
+    before = CALLER_INPUTS_BASELINE.replace("validate-roots: auto", f'validate-roots: "{roots}"')
+    after = before.replace(roots, roots + "\t")
+    parsed = selection_workflow(after)["jobs"]["validate"]["with"]["validate-roots"]
+    assert parsed == roots + "\t"
+    result, _ = run_caller_input_selection(after, base_caller=before)
+    assert_full_caller_statutes_selection(result)
+
+    # A raw fallback for the quoted tab must not pick up unrelated source edits.
+    reordered = after.replace("      validation-workers: 2\n", "") + "      validation-workers: 2 # retained\n"
+    unchanged, _ = run_caller_input_selection(reordered, base_caller=after)
+    assert unchanged["workflow-inputs"]["caller_inputs_changed"] == "false", unchanged["workflow-inputs"]
+    assert unchanged["targets"] == {"__all__": ("changed", [], [])}, unchanged["targets"]
+
+
+def test_block_scalar_caller_input_with_encoder_floor_only_change() -> None:
+    before = CALLER_INPUTS_BASELINE.replace("8" * 40, "a" * 40) + (
+        "      encoder-verifier: main\n"
+        "      corpus-release-base-url: |-\n"
+        "        https://before.invalid\n"
+    )
+    table = SELECTOR_WORKFLOW_TOOLCHAIN + (
+        'encoder_verifier = "main"\n'
+        f'encoder_verifier_hold = "{"9" * 40}"\n'
+    )
+    after = before.replace("axiom-encode-ref: '" + "a" * 40, "axiom-encode-ref: '" + "f" * 40)
+    changes = {WORKFLOW_TOOLCHAIN: table.replace("a" * 40, "f" * 40)}
+    changed_url, files = run_caller_input_selection(
+        after.replace("https://before.invalid", "https://after.invalid"), base_caller=before, table=table, changes=changes,
+    )
+    unchanged_url, _ = run_caller_input_selection(after, base_caller=before, table=table, changes=changes)
+    commented_url, _ = run_caller_input_selection(
+        after.replace("url: |-", "url: |- # retained URL"), base_caller=before, table=table, changes=changes,
+    )
+    for result in (changed_url, unchanged_url, commented_url):
+        bound = result["workflow-inputs"]
+        assert bound["encoder_floor_only"] == "true", bound
+        assert bound["dependency_pins_changed"] == "false", bound
+        assert bound["axiom_encode_ref"] == "f" * 40, bound
+    assert_full_caller_input_selection(changed_url, files)
+    for result in (unchanged_url, commented_url):
+        assert result["workflow-inputs"]["caller_inputs_changed"] == "false", result["workflow-inputs"]
+        assert result["targets"] == {shard: ("changed", [], []) for shard in ("us-ca", "us-fl")}, result["targets"]
 
 
 def test_dependency_pin_change_keeps_full_toolchain_precedence() -> None:
