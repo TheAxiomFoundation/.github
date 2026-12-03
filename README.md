@@ -798,14 +798,16 @@ configuration paths are rejected even when they supply base inputs. A change
 to an encoder, engine, corpus, composer,
 RuleSpec dependency or shared-validator ref selects `full-toolchain-bump`,
 revalidating every module and companion at the proposed pins before merge.
-A workflow edit with unchanged caller inputs keeps changed-file selection when
-the dependency pins are unchanged. Adding, removing, or changing an input to the
+A workflow edit with unchanged caller inputs and dependency pins keeps the
+ordinary target selector, including its full-target fallback when import-aware
+selection is enabled. Adding, removing, or changing an input to the
 canonical validator call selects `full-caller-inputs` when no dependency change
 already requires full validation. This includes activating a staged composer
 pin, deactivating it, or moving the input between validator calls. The workflow
-selects every module and companion under the combined protected and candidate
-roots for validation and runs the whole-repository oracle coverage check. It
-fails before constructing the matrix if it cannot determine either root scope.
+selects every surviving module and companion under the combined protected and
+candidate roots and runs the whole-repository oracle coverage check. Auto-discovery
+uses each revision's Git tree. The matrix step fails if it cannot determine either
+root scope. The layout check uses the candidate configuration.
 The protected-base manifest ratchet and proposed-pin audits apply to dependency
 changes.
 Changes to the release or waiver-digest toolchain metadata may still require

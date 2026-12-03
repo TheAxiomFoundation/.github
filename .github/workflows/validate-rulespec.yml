@@ -788,7 +788,21 @@ jobs:
               ".github/workflows/repository-checks.yaml",
           )
           DEFAULT_VALIDATE_ROOTS = "statutes regulations policies"
-          CALLER_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+          YAML_TAG = "tag:yaml.org,2002:"
+
+          class CallerYamlLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
+              # Actions uses YAML 1.2 core scalar types. PyYAML's default
+              # resolver treats strings such as `on` and dates as other types.
+              yaml_implicit_resolvers = {}
+
+          for kind, pattern in (
+              ("null", r"(?:~|null|Null|NULL)?"),
+              ("bool", r"true|True|TRUE|false|False|FALSE"),
+              ("float", r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?"
+                        r"|0o[0-7]+|0x[0-9a-fA-F]+|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)"),
+          ):
+              CallerYamlLoader.add_implicit_resolver(YAML_TAG + kind, re.compile(rf"(?:{pattern})\Z"), None)
+
           INPUTS = {
               "axiom_encode_ref": "AXIOM_ENCODE_SHA",
               "axiom_rules_engine_ref": "AXIOM_RULES_ENGINE_SHA",
@@ -845,7 +859,7 @@ jobs:
               # positions for comparison. The strict loader above still
               # decides which callers and binding pins are admitted.
               try:
-                  document = yaml.compose(source, Loader=CALLER_YAML_LOADER)
+                  document = yaml.compose(source, Loader=CallerYamlLoader)
               except (yaml.YAMLError, RecursionError):
                   fail("cannot compare canonical validator inputs as YAML")
 
@@ -862,30 +876,41 @@ jobs:
           def compare_caller_input(source, key, node):
               start, end = node.start_mark, node.end_mark
               raw_value = source[start.index:end.index]
+              if isinstance(node, yaml.ScalarNode):
+                  # Keep the source too when PyYAML can fold characters that
+                  # YAML 1.2 treats as content, rather than line breaks.
+                  if any(character in raw_value for character in "\x85\u2028\u2029"):
+                      return ("scalar", node.tag, node.value, raw_value)
+                  if node.tag == YAML_TAG + "bool":
+                      return ("boolean", node.value.lower())
+                  if node.tag == YAML_TAG + "null":
+                      return ("null",)
+                  if node.tag in (YAML_TAG + "float", YAML_TAG + "int"):
+                      value = node.value.lower()
+                      try:
+                          if value.startswith(("0o", "0x")):
+                              integer = int(value, 0)
+                              if integer < 2**32:
+                                  return ("number", integer if integer < 2**31 else integer - 2**32)
+                          elif value == ".nan":
+                              return ("number", "nan")
+                          else:
+                              return ("number", float(value.replace(".inf", "inf")))
+                      except ValueError:
+                          pass
+                  # YAML has already decoded folding, chomping and quoting.
+                  return ("scalar", node.tag, node.value)
               if start.index < key.end_mark.index:
                   # A composed alias points to its definition. Compare both
                   # the alias token and its source value.
-                  alias = next(token for token in yaml.scan(source, Loader=CALLER_YAML_LOADER)
+                  alias = next(token for token in yaml.scan(source, Loader=CallerYamlLoader)
                                if isinstance(token, yaml.AliasToken)
                                and token.start_mark.index >= key.end_mark.index)
                   return ("alias", source[alias.start_mark.index:alias.end_mark.index], raw_value)
-              if (isinstance(node, yaml.ScalarNode) and start.line == end.line
-                      and (not node.style or node.style in ("'", '"'))
-                      and not raw_value.startswith(("&", "!"))):
-                  # The scanner consumes YAML structural whitespace. Keep the
-                  # complete scalar, including Unicode spaces and quoted tabs,
-                  # and distinguish quoted values from plain numbers or booleans.
-                  return ("scalar", bool(node.style), node.value)
-              if isinstance(node, yaml.ScalarNode) and node.style in ("|", ">"):
-                  # Header comments are structural. Indented lines, including
-                  # those beginning with #, belong to the value's raw span.
-                  header, *content = re.split(r"(\r\n|[\r\n\x85\u2028\u2029])", raw_value, maxsplit=1)
-                  header = re.split(r"[ \t]+#", header, maxsplit=1)[0].rstrip(" \t")
-                  raw_value = header + "".join(content)
               return ("source", raw_value)
 
           def literal_validation_roots(node):
-              if (isinstance(node, yaml.ScalarNode) and node.tag == "tag:yaml.org,2002:str"
+              if (isinstance(node, yaml.ScalarNode) and node.tag == YAML_TAG + "str"
                       and "$" + "{{" not in node.value):
                   return node.value
               return None
@@ -1165,7 +1190,8 @@ jobs:
               output.write(f"base_axiom_corpus_ref={base_inputs['axiom_corpus_ref']}\n")
               output.write(f"dependency_pins_changed={str(dependency_pins_changed).lower()}\n")
               output.write(f"caller_inputs_changed={str(caller_inputs_changed).lower()}\n")
-              output.write(f"caller_validation_roots={json.dumps(base_caller_roots + candidate_caller_roots, separators=(',', ':'))}\n")
+              root_scopes = {"base": base_caller_roots, "candidate": candidate_caller_roots}
+              output.write(f"caller_validation_roots={json.dumps(root_scopes, separators=(',', ':'))}\n")
               output.write(f"encoder_floor_only={str(encoder_floor_only).lower()}\n")
               output.write(f"encoder_floor_changed={str(encoder_floor_changed).lower()}\n")
               output.write(f"encoder_verifier={encoder_verifier}\n")
@@ -2155,39 +2181,18 @@ jobs:
             echo 'full-targets=false'
             echo 'drift-targets-valid=false'
           } >> "$GITHUB_OUTPUT"
-          target_roots="$VALIDATE_ROOTS_INPUT"
+          # The layout gate uses the effective candidate roots, as on a push.
+          # Use a single line for the output. The layout shell splits roots
+          # on ASCII whitespace whether the caller used a block or one line.
+          roots="${VALIDATE_ROOTS_INPUT//$'\n'/ }"
+          target_roots="$roots"
           roots_mode="explicit"
-          if [ "$target_roots" = "auto" ]; then
+          allowed_extra="sources"
+          auto_roots=()
+          if [ "$VALIDATE_ROOTS_INPUT" = "auto" ]; then
             roots_mode="auto"
             target_roots=""
-          fi
-          if [ "${CALLER_INPUTS_CHANGED:-false}" = "true" ]; then
-            # The candidate cannot narrow full validation by changing roots.
-            # Include the effective input and the roots of both Git revisions.
-            caller_scope="$(python3 -I <<'CALLER_ROOTS'
-          import json
-          import os
-          import re
-
-          values = [os.environ["VALIDATE_ROOTS_INPUT"], *json.loads(os.environ["CALLER_VALIDATION_ROOTS"])]
-          if any(value is None for value in values):
-              raise SystemExit("Cannot establish full validation scope from nonliteral caller validate-roots")
-          explicit_roots = dict.fromkeys(
-              root for value in values if value != "auto"
-              for root in re.split(r"[ \t\n]+", value) if root
-          )
-          mode = "auto" if "auto" in values else "explicit"
-          print(mode, " ".join(explicit_roots))
-          CALLER_ROOTS
-            )"
-            roots_mode="${caller_scope%% *}"
-            target_roots="${caller_scope#* }"
-          fi
-
-          allowed_extra="sources"
-          if [ "$roots_mode" = "auto" ]; then
             all_shards=()
-            auto_roots=()
             for dir in */; do
               dir="${dir%/}"
               case "$dir" in _*|.*) continue ;; esac
@@ -2211,26 +2216,73 @@ jobs:
             if [ "$GUARD_PROGRAMS_ROOT" != "true" ]; then
               allowed_extra="sources programs"
             fi
-            # Combine auto's atomic directories with any present explicit
-            # roots on one leg. Preserve auto's layout allowance for the
-            # jurisdictions without treating their source trees as targets.
-            for root in $target_roots; do
-              if [ -d "$root" ]; then
-                roots_mode="explicit"
-                target_roots="${auto_roots[*]} $target_roots"
-                allowed_extra="$allowed_extra ${all_shards[*]}"
-                break
-              fi
-            done
-          fi
-          if [ "$roots_mode" = "auto" ]; then
-            # roots always covers every discovered jurisdiction, even when the
-            # matrix is scoped to one shard: the repo-wide gates (layout,
-            # obsolete-file, manual-change guard, money-atom) run on the first
-            # shard against this full set, so their whole-repo scope is
-            # preserved regardless of which single shard the matrix selects.
             roots="${all_shards[*]}"
+          fi
+          if [ "${CALLER_INPUTS_CHANGED:-false}" = "true" ]; then
+            # Resolve each revision's auto scope in its Git tree and pass the
+            # surviving roots to target selection in the candidate checkout.
+            target_roots="$(EFFECTIVE_AUTO_ROOTS="${auto_roots[*]:-}" python3 -I <<'CALLER_ROOTS'
+          import json
+          import os
+          import re
+          import subprocess
 
+          scopes = json.loads(os.environ["CALLER_VALIDATION_ROOTS"])
+          effective = os.environ["VALIDATE_ROOTS_INPUT"]
+          values = [effective, *scopes["base"], *scopes["candidate"]]
+          if any(value is None for value in values):
+              raise SystemExit("Cannot establish full validation scope from nonliteral caller validate-roots")
+
+          roots = dict.fromkeys(os.environ["EFFECTIVE_AUTO_ROOTS"].split())
+          roots.update(dict.fromkeys(
+              root for value in values if value != "auto"
+              for root in re.split(r"[ \t\n]+", value) if root
+          ))
+
+          def tree_directories(revision):
+              return subprocess.check_output(
+                  ["git", "ls-tree", "--full-tree", "-d", "-r", "--name-only", "-z", revision],
+                  env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"},
+              ).split(b"\0")
+
+          def auto_roots(directories, revision):
+              markers = [path for path in directories if re.fullmatch(
+                  rb"[a-z]{2}(?:-[a-z0-9-]+)*/(?:statutes|regulations|policies|legislation)", path,
+              )]
+              if not markers:
+                  raise SystemExit(f"validate-roots=auto found no jurisdiction directories in the {revision} tree")
+              return markers
+
+          if "auto" in scopes["base"] or "auto" in scopes["candidate"]:
+              candidate_dirs = set(tree_directories(os.environ["HEAD_SHA"]))
+              if "auto" in scopes["base"]:
+                  base_dirs = tree_directories(os.environ["PR_BASE_SHA"])
+                  roots.update(dict.fromkeys(path.decode("ascii") for path in auto_roots(base_dirs, "protected base")
+                                             if path in candidate_dirs))
+              if "auto" in scopes["candidate"]:
+                  roots.update(dict.fromkeys(path.decode("ascii") for path in auto_roots(sorted(candidate_dirs), "candidate")))
+          print(" ".join(roots))
+          CALLER_ROOTS
+            )"
+            # Keep the candidate's auto shards when they cover the union.
+            # A surviving root outside those shards needs one explicit leg.
+            if [ "$roots_mode" = "auto" ]; then
+              for root in $target_roots; do
+                if [ -d "$root" ]; then
+                  case " ${auto_roots[*]} " in
+                    *" $root "*) ;;
+                    *) roots_mode="explicit"; break ;;
+                  esac
+                fi
+              done
+              if [ "$roots_mode" = "auto" ]; then
+                target_roots=""
+              fi
+            fi
+          fi
+          if [ "$roots_mode" = "auto" ] && [ "${CALLER_INPUTS_CHANGED:-false}" = "true" ]; then
+            shards=("${all_shards[@]}")
+          elif [ "$roots_mode" = "auto" ]; then
             # Default callers retain single-subtree selection. Opted-in callers
             # classify the complete diff and expand dependencies from both Git
             # trees. Global gates always use all roots on the first selected leg.
@@ -3387,7 +3439,6 @@ jobs:
             shards=("${selected_shards[@]}")
           else
             shards=("__all__")
-            roots="$target_roots"
           fi
           if [ "$GUARD_PROGRAMS_ROOT" = "true" ]; then
             # Guard the composed-pilot programs/ root (encode#1053).
@@ -7258,7 +7309,7 @@ jobs:
         if: ${{ inputs.run-money-atom-check && matrix.shard == needs.shards.outputs.first }}
         shell: bash
         env:
-          VALIDATE_ROOTS: ${{ needs.shards.outputs.roots }}
+          VALIDATE_ROOTS: ${{ needs.shards.outputs.caller-validation-roots || needs.shards.outputs.roots }}
           VALIDATE_ROOTS_INPUT: ${{ needs.shards.outputs.caller-roots-mode || inputs.validate-roots }}
         run: |
           set -euo pipefail
