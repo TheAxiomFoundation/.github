@@ -4,7 +4,7 @@
 
 | Lane | Last main commit | Open PRs | Corpus release | Encoder ref | Repository Checks |
 | --- | --- | ---: | --- | --- | --- |
-| [us](https://github.com/TheAxiomFoundation/rulespec-us) | 2026-12-03 — Merge pull request #2753 from TheAxiomFoundation/claude/provision-rooted-ratchet | 360 | us-rulespec-2026-10-29-ecfr-section-text | ${{ | success |
+| [us](https://github.com/TheAxiomFoundation/rulespec-us) | 2026-12-03 — Merge pull request #2753 from TheAxiomFoundation/claude/provision-rooted-ratchet | 269 | us-rulespec-2026-10-29-ecfr-section-text | ${{ | queued |
 | [be](https://github.com/TheAxiomFoundation/rulespec-be) | 2026-12-02 — Merge pull request #152 from TheAxiomFoundation/openfisca-parameter-export | 3 | be-rulespec-2026-07-10 | b9d376684cfb5e86202daa3451b8fc716703ed19 | success |
 | [nz](https://github.com/TheAxiomFoundation/rulespec-nz) | 2026-12-01 — Merge pull request #209 from TheAxiomFoundation/ci/oracle-coverage-fail-on-empty | 1 | nz-rulespec-2026-10-23-amendment-markers | fa0da5e834214052cc8d9d381e25ff409dd1062f | success |
 | [de](https://github.com/TheAxiomFoundation/rulespec-de) | 2026-11-30 — Merge pull request #111 from TheAxiomFoundation/hub/oracle-claims-match-comparisons | 2 | de-rulespec-2026-09-15-kindergeld-priority-followup | 549458579b0b1868fc84ce3494bb150d89061b7c | success |
