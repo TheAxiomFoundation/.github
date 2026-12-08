@@ -5178,7 +5178,9 @@ def run_selector_tests() -> None:
         test_staged_composer_removal_triggers_full_validation,
         test_moved_composer_input_triggers_full_validation,
         test_canonical_caller_extension_rename_with_literal_roots,
+        test_canonical_caller_extension_rename_with_path_dependent_oracle_input,
         test_canonical_caller_extension_rename_with_expression_roots,
+        test_caller_extension_move_requires_literal_inputs_at_each_call,
         test_moved_composer_between_canonical_callers_triggers_full_validation,
         test_narrowed_caller_roots_preserve_protected_targets,
         test_narrowed_caller_roots_use_candidate_layout,
@@ -5593,9 +5595,118 @@ def test_canonical_caller_extension_rename_with_literal_roots() -> None:
     assert_canonical_caller_extension_rename(caller, roots, ("__all__",))
 
 
+def test_canonical_caller_extension_rename_with_path_dependent_oracle_input() -> None:
+    roots = "us-ca/statutes us-fl/statutes"
+    caller = CALLER_INPUTS_BASELINE.replace("validate-roots: auto", f"validate-roots: {roots}").replace(
+        "oracle-coverage-fail-on-empty: false",
+        "oracle-coverage-fail-on-empty: ${{ contains(github.workflow_ref, 'repository-checks.yaml@') }}",
+    )
+    alternate = VALIDATION_CALLER.removesuffix(".yml") + ".yaml"
+    files = {**selection_files(["us-ca", "us-fl"]), VALIDATION_CALLER: caller}
+    result = run_import_aware_selection(
+        {VALIDATION_CALLER: None, alternate: caller}, files=files, enabled=None,
+        roots_input=roots, bind_workflow_inputs=True, caller_path=alternate,
+    )
+    bound = result["workflow-inputs"]
+    assert bound["caller_inputs_changed"] == "true", bound
+    assert bound["dependency_pins_changed"] == "false", bound
+    assert result["targets"] == {"__all__": (
+        "full-caller-inputs", ["us-ca/statutes/local.yaml", "us-fl/statutes/local.yaml"],
+        ["us-ca/statutes/local.test.yaml", "us-fl/statutes/local.test.yaml"],
+    )}, result["targets"]
+
+
 def test_canonical_caller_extension_rename_with_expression_roots() -> None:
+    import unittest
+
     caller = CALLER_INPUTS_BASELINE.replace("validate-roots: auto", "validate-roots: ${{ vars.ROOTS }}")
-    assert_canonical_caller_extension_rename(caller, "auto", ("us-ca", "us-fl"))
+    alternate = VALIDATION_CALLER.removesuffix(".yml") + ".yaml"
+    for old_path, new_path in ((VALIDATION_CALLER, alternate), (alternate, VALIDATION_CALLER)):
+        files = {**selection_files(["us-ca", "us-fl"]), old_path: caller}
+        with unittest.TestCase().assertRaisesRegex(
+            AssertionError, "compute: Cannot establish full validation scope from nonliteral caller validate-roots",
+        ):
+            run_import_aware_selection(
+                {old_path: None, new_path: caller}, files=files, enabled=None,
+                roots_input="auto", bind_workflow_inputs=True, caller_path=new_path,
+            )
+
+
+def test_caller_extension_move_requires_literal_inputs_at_each_call() -> None:
+    """Exercise the actual binding parser with cheap in-memory Git snapshots."""
+    import ast
+
+    source = workflow_input_step()["run"].split("python -I - <<'PYPINS'\n", 1)[1].split("\nPYPINS", 1)[0]
+    definitions = []
+    for node in ast.parse(source).body:
+        if isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.ClassDef, ast.For)) or (
+            isinstance(node, ast.Assign) and all(isinstance(target, ast.Name) and target.id.isupper()
+                                                 for target in node.targets)
+        ):
+            definitions.append(node)
+        if isinstance(node, ast.FunctionDef) and node.name == "configuration_pins":
+            break
+    binding = {}
+    exec(compile(ast.Module(body=definitions, type_ignores=[]), str(WORKFLOW), "exec"), binding)
+    alternate = VALIDATION_CALLER.removesuffix(".yml") + ".yaml"
+
+    def compared_inputs(path: str, caller: str) -> dict:
+        blobs = {path: caller.encode(), WORKFLOW_TOOLCHAIN: SELECTOR_WORKFLOW_TOOLCHAIN.encode()}
+        binding["protected_blob"] = lambda path, revision: blobs.get(path)
+        return binding["configuration_pins"]("fixture")[-2]
+
+    # Cross-path equality requires positive evidence, not merely identical
+    # YAML. In particular an alias to a scalar composes as a ScalarNode, and
+    # a YAML escape may hide the marker until scalar decoding. Non-scalars and
+    # non-core tags are included as conservative parser cases even if Actions
+    # would reject the input type before invocation.
+    cases = {
+        "literal string": ('"prefix and suffix"', True),
+        "literal boolean": ("true", True),
+        "literal number": ("2e0", True),
+        "literal null": ("null", True),
+        "expression": ("${{ vars.INPUT }}", False),
+        "embedded expression": ('"prefix ${{ vars.INPUT }} suffix"', False),
+        "escaped expression marker": (r'"prefix \u0024\u007b\u007b vars.INPUT }} suffix"', False),
+        "block expression": ("|-\n        prefix ${{ vars.INPUT }} suffix", False),
+        "scalar alias": ("*literal", False),
+        "sequence": ("[literal]", False),
+        "mapping": ("{value: literal}", False),
+        "non-core tag": ("!!timestamp 2026-12-08", False),
+    }
+    observed = {}
+    for name, (value, literal) in cases.items():
+        caller = CALLER_INPUTS_BASELINE.replace("name: Repository checks", "name: &literal Repository checks")
+        caller += f"      migration-authorization-path: {value}\n"
+        before = compared_inputs(VALIDATION_CALLER, caller)
+        after = compared_inputs(alternate, caller)
+        same = binding["same_caller_inputs"]
+        # Neither direction may lose the literal-only restriction, and the
+        # same path retains the prior normalized comparison behavior.
+        assert same(before, before), name
+        assert same(after, after), name
+        observed[name] = (same(before, after), same(after, before))
+    assert observed == {name: (literal, literal) for name, (_, literal) in cases.items()}, observed
+
+    # A literal and a scalar alias can compare equal on the same path, but
+    # an alias on even one side makes a path change non-equivalent.
+    literal = CALLER_INPUTS_BASELINE + "      migration-authorization-path: 'Repository checks'\n"
+    alias = literal.replace("name: Repository checks", "name: &literal Repository checks").replace(
+        "migration-authorization-path: 'Repository checks'", "migration-authorization-path: *literal",
+    )
+    before = compared_inputs(VALIDATION_CALLER, literal)
+    assert same(before, compared_inputs(VALIDATION_CALLER, alias))
+    assert not same(before, compared_inputs(alternate, alias))
+    assert not same(compared_inputs(VALIDATION_CALLER, alias), compared_inputs(alternate, literal))
+
+    # The call identity also matters when one job has only inputs whose
+    # dependency pins are compared separately.
+    _, _, job = literal_pin_caller(WORKFLOW_INPUT_PINS).partition("  validate:\n")
+    with_another_job = CALLER_INPUTS_BASELINE + "  other-validate:\n" + job
+    before = compared_inputs(VALIDATION_CALLER, CALLER_INPUTS_BASELINE)
+    after = compared_inputs(alternate, with_another_job)
+    assert not binding["same_caller_inputs"](before, after)
+    assert not binding["same_caller_inputs"](after, before)
 
 
 def test_moved_composer_between_canonical_callers_triggers_full_validation() -> None:

@@ -935,14 +935,28 @@ jobs:
                   return node.value
               return None
 
+          def literal_caller_input(key, node):
+              # A composed alias can point to a scalar defined earlier in
+              # the document. It is not evidence of a literal at this call.
+              return (isinstance(node, yaml.ScalarNode)
+                      and node.start_mark.index >= key.end_mark.index
+                      and node.tag in {YAML_TAG + kind for kind in ("str", "bool", "null", "int", "float")}
+                      and "$" + "{{" not in node.value)
+
           def same_caller_inputs(before, after):
-              # With one canonical file per revision, match jobs across a
-              # .yml/.yaml extension move. Otherwise the path identifies the
-              # call along with its job name, even if one file has no inputs.
+              # Across a one-to-one extension move, even an unchanged
+              # expression could evaluate differently (e.g. workflow_ref).
+              # Require the same jobs and only typed literal input values.
               if len(before) == len(after) == 1:
-                  return next(iter(before.values())) == next(iter(after.values()))
-              return ({path: jobs for path, jobs in before.items() if jobs}
-                      == {path: jobs for path, jobs in after.items() if jobs})
+                  before_inputs, before_jobs, before_literal = next(iter(before.values()))
+                  after_inputs, after_jobs, after_literal = next(iter(after.values()))
+                  return before_inputs == after_inputs and (
+                      before.keys() == after.keys()
+                      or (before_literal and after_literal and before_jobs == after_jobs)
+                  )
+              # Otherwise retain the path and job identity of compared inputs.
+              return ({path: inputs for path, (inputs, _, _) in before.items() if inputs}
+                      == {path: inputs for path, (inputs, _, _) in after.items() if inputs})
 
           def configuration_pins(revision):
               raw = protected_blob(TABLE_PATH, revision)
@@ -974,7 +988,9 @@ jobs:
                   caller = protected_blob(path, revision)
                   if caller is None:
                       continue
-                  path_inputs = caller_inputs[path] = {}
+                  path_inputs = {}
+                  path_jobs = set()
+                  literal_only = True
                   jobs = caller_block(caller_document(caller).get("jobs"))
                   source = caller.decode("utf-8")
                   source_jobs = None
@@ -985,6 +1001,7 @@ jobs:
                           opaque_caller |= bool(uses)
                           continue
                       direct_caller = True
+                      path_jobs.add(name)
                       supplied = caller_block(job["with"]) if "with" in job else {}
                       if source_jobs is None:
                           source_jobs, scan_source = caller_input_nodes(source)
@@ -1002,6 +1019,7 @@ jobs:
                               caller_values.setdefault(normalized, []).append(literal)
                           if normalized in {*INPUTS, "shared_workflow_ref"}:
                               continue
+                          literal_only &= literal_caller_input(*source_inputs[key])
                           # Compare where composer is supplied. Pin rotations
                           # at the same call are already compared in the table.
                           if normalized == "axiom_compose_ref" and SHA.fullmatch(literal):
@@ -1009,6 +1027,7 @@ jobs:
                           else:
                               value = compare_caller_input(source, scan_source, *source_inputs[key])
                           path_inputs.setdefault(name, {})[key] = value
+                  caller_inputs[path] = (path_inputs, path_jobs, literal_only)
 
               def protected_pin(key):
                   if key in pins:

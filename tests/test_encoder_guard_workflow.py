@@ -1690,6 +1690,7 @@ jobs:
         for requirement in (
             "A workflow edit with unchanged caller inputs and dependency pins keeps the ordinary target selector, "
             "including its full-target fallback when import-aware selection is enabled",
+            "canonical validator call selects `full-caller-inputs` unless the selector already chose `full-toolchain-bump`",
             "selects every surviving module and companion under the combined protected and candidate roots",
             "Auto-discovery uses each revision's Git tree",
             "The layout check uses the candidate configuration",

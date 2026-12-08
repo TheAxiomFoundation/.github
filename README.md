@@ -753,7 +753,13 @@ TOML exists now or anywhere in protected history. Manifest checks still run.
 The history scan includes merged branches; shallow or unreadable history fails
 closed. Once TOML has appeared, it must remain a regular blob. An isolated move
 between the canonical extensions is supported while retaining the operative
-call. An initial PR must establish that call; repository creation retains the
+call. Across such a move, the shared validator considers caller inputs unchanged
+only when the same jobs retain the same typed literal scalar inputs, with no
+`${{` in their decoded values. Expressions, aliases or non-scalar input values
+instead trigger full validation. Such a rename needs literal `validate-roots`
+in the rename PR (make them literal in a separate PR first if necessary).
+The check stops if full validation encounters nonliteral roots in either
+revision. An initial PR must establish that call; repository creation retains the
 ruleset's separate `do_not_enforce_on_create` behavior. Restore missing
 established sources on the protected branch before adoption.
 
@@ -801,8 +807,8 @@ revalidating every module and companion at the proposed pins before merge.
 A workflow edit with unchanged caller inputs and dependency pins keeps the
 ordinary target selector, including its full-target fallback when import-aware
 selection is enabled. Adding, removing, or changing an input to the
-canonical validator call selects `full-caller-inputs` when no dependency change
-already requires full validation. This includes activating a staged composer
+canonical validator call selects `full-caller-inputs` unless the selector already
+chose `full-toolchain-bump`. This includes activating a staged composer
 pin, deactivating it, or moving the input between validator calls. The workflow
 selects every surviving module and companion under the combined protected and
 candidate roots and runs the whole-repository oracle coverage check. Auto-discovery
