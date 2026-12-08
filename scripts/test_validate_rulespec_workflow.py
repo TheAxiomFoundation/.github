@@ -5146,8 +5146,10 @@ def test_import_selection_preserves_enforcement_wiring() -> None:
     assert first not in audit.get("if", "")
     assert audit["timeout-minutes"] == 210
     assert jobs["validate"]["timeout-minutes"] == 240
-    assert '--partition-key "${{ matrix.shard }}"' in audit["run"]
-    assert "--partition-keys-json '${{ needs.shards.outputs.matrix }}'" in audit["run"]
+    assert audit["env"]["SHADOW_SHARD"] == "${{ matrix.shard }}"
+    assert audit["env"]["AUDIT_PARTITION_KEYS_JSON"] == "${{ needs.shards.outputs.matrix }}"
+    assert '--partition-key "$SHADOW_SHARD"' in audit["run"]
+    assert '--partition-keys-json "$AUDIT_PARTITION_KEYS_JSON"' in audit["run"]
     complete = jobs["validate-complete"]
     assert complete["name"] == "validate"
     assert complete["needs"] == "validate"
@@ -7369,6 +7371,13 @@ _FREEZE_BASE_PRELUDE = (
 )
 
 
+def _waiver_ratchet_base_env(audit: dict, context: dict[str, str]) -> dict[str, str]:
+    return {
+        name: _rollback_rewind_event_expression(audit["env"][name], context)
+        for name in ("EVENT_NAME", "PR_BASE_SHA", "PUSH_BEFORE_SHA", "MERGE_GROUP_BASE_SHA", "EFFECTIVE_BASE")
+    }
+
+
 def _assert_rollback_rewind_preserves_unsupported_event_comparison_bases(event: str) -> None:
     """Execute all three real resolvers, preserving even legacy literal ref spellings."""
     import yaml
@@ -7380,7 +7389,7 @@ def _assert_rollback_rewind_preserves_unsupported_event_comparison_bases(event: 
     freeze_source = freeze["run"].split('head_ref = os.environ["GITHUB_SHA"]\n', 1)[1].split(
         "\nhead_raw = ", 1
     )[0]
-    audit_source = audit["run"][audit["run"].index('if [ "${{ github.event_name }}"'):].split(
+    audit_source = audit["run"][audit["run"].index('if [ "$EVENT_NAME"'):].split(
         '\nprotected_base=', 1
     )[0]
     with tempfile.TemporaryDirectory() as directory:
@@ -7408,10 +7417,7 @@ def _assert_rollback_rewind_preserves_unsupported_event_comparison_bases(event: 
                     "steps.rollback_rewind.outputs.effective_base": "f" * 40,
                 }
                 freeze_base = _rollback_rewind_event_expression(freeze["env"]["BASE_SHA"], context)
-                # The ratchet reads the queue base from env, never from an
-                # expression interpolated into the script.
-                group_env = _rollback_rewind_event_expression(audit["env"]["MERGE_GROUP_BASE_SHA"], context)
-                assert "github.event.merge_group" not in audit["run"]
+                audit_env = _waiver_ratchet_base_env(audit, context)
                 ordinary_freeze = pr_base or group_base or before
                 if not ordinary_freeze or ordinary_freeze == "0" * 40:
                     ordinary_freeze = head + "^"
@@ -7431,15 +7437,22 @@ def _assert_rollback_rewind_preserves_unsupported_event_comparison_bases(event: 
                     (guard, guard_base_ref_source(), "2" * 40 if event == "merge_group" else
                      before if before and before != "0" * 40 else parent),
                 ):
-                    for key, value in context.items():
-                        source = source.replace("${{ " + key + " }}", value)
+                    if consumer is audit:
+                        name = "comparison_base"
+                        env = audit_env
+                    else:
+                        name = "base_ref"
+                        for key, value in context.items():
+                            source = source.replace("${{ " + key + " }}", value)
+                        env = {
+                            "EFFECTIVE_BASE": _rollback_rewind_event_expression(guard["env"]["EFFECTIVE_BASE"], context),
+                            "MERGE_GROUP_BASE_SHA": audit_env["MERGE_GROUP_BASE_SHA"],
+                        }
                     assert "${{" not in source, source
-                    name = "comparison_base" if consumer is audit else "base_ref"
-                    effective = _rollback_rewind_event_expression(consumer["env"]["EFFECTIVE_BASE"], context)
                     result = subprocess.run(
                         ["bash", "-c", "set -euo pipefail\n" + source + '\nprintf %s "$' + name + '"\n'],
                         cwd=root,
-                        env={**os.environ, "EFFECTIVE_BASE": effective, "MERGE_GROUP_BASE_SHA": group_env},
+                        env={**os.environ, **env},
                         capture_output=True, text=True,
                     )
                     assert result.returncode == 0, (event, consumer["name"], result.stderr)
@@ -7465,7 +7478,7 @@ def test_merge_group_comparison_bases_use_the_queue_base_or_fail_closed() -> Non
     freeze_source = freeze["run"].split('head_ref = os.environ["GITHUB_SHA"]\n', 1)[1].split(
         "\nhead_raw = ", 1
     )[0]
-    audit_source = audit["run"][audit["run"].index('if [ "${{ github.event_name }}"'):].split(
+    audit_source = audit["run"][audit["run"].index('if [ "$EVENT_NAME"'):].split(
         '\nprotected_base=', 1
     )[0]
     assert freeze["env"]["EVENT_NAME"] == "${{ github.event_name }}"
@@ -7489,18 +7502,13 @@ def test_merge_group_comparison_bases_use_the_queue_base_or_fail_closed() -> Non
         )
 
     def audit_base(root: Path, group_base: str) -> subprocess.CompletedProcess:
-        source = audit_source
-        for key, value in context(group_base).items():
-            source = source.replace("${{ " + key + " }}", value)
-        assert "${{" not in source, source
-        effective = _rollback_rewind_event_expression(audit["env"]["EFFECTIVE_BASE"], context(group_base))
-        assert effective == ""
-        group_env = _rollback_rewind_event_expression(audit["env"]["MERGE_GROUP_BASE_SHA"], context(group_base))
-        assert group_env == group_base
+        env = _waiver_ratchet_base_env(audit, context(group_base))
+        assert env["EFFECTIVE_BASE"] == ""
+        assert env["MERGE_GROUP_BASE_SHA"] == group_base
         return subprocess.run(
-            ["bash", "-c", "set -euo pipefail\n" + source + '\nprintf %s "$comparison_base"\n'],
+            ["bash", "-c", "set -euo pipefail\n" + audit_source + '\nprintf %s "$comparison_base"\n'],
             cwd=root,
-            env={**os.environ, "EFFECTIVE_BASE": effective, "MERGE_GROUP_BASE_SHA": group_env},
+            env={**os.environ, **env},
             capture_output=True, text=True,
         )
 
@@ -7546,7 +7554,7 @@ def test_merge_group_ratchet_and_freeze_read_the_queue_base_tree() -> None:
     freeze = steps["Verify immutable retired-schema freeze"]
     # The ratchet step from its base resolver through the files it hands to
     # the ratchet: the protected waiver ledger and the changed paths.
-    audit_source = audit["run"][audit["run"].index('if [ "${{ github.event_name }}"'):].split(
+    audit_source = audit["run"][audit["run"].index('if [ "$EVENT_NAME"'):].split(
         "# waiver-ratchet-python-start", 1
     )[0]
     freeze_source = freeze["run"].split('head_ref = os.environ["GITHUB_SHA"]\n', 1)[1].split(
@@ -7583,12 +7591,8 @@ def test_merge_group_ratchet_and_freeze_read_the_queue_base_tree() -> None:
             "github.event.before": "",
             "steps.rollback_rewind.outputs.effective_base": "f" * 40,
         }
-        source = audit_source
-        for key, value in context.items():
-            source = source.replace("${{ " + key + " }}", value)
-        assert "${{" not in source, source
         result = subprocess.run(
-            ["bash", "-c", "set -euo pipefail\n" + source],
+            ["bash", "-c", "set -euo pipefail\n" + audit_source],
             cwd=root,
             env={
                 **os.environ,
@@ -7597,10 +7601,7 @@ def test_merge_group_ratchet_and_freeze_read_the_queue_base_tree() -> None:
                 "BOOTSTRAP_SHA256": "",
                 "MIGRATION_AUTHORIZED": "",
                 "MIGRATION_CANDIDATE": "",
-                "EFFECTIVE_BASE": _rollback_rewind_event_expression(audit["env"]["EFFECTIVE_BASE"], context),
-                "MERGE_GROUP_BASE_SHA": _rollback_rewind_event_expression(
-                    audit["env"]["MERGE_GROUP_BASE_SHA"], context
-                ),
+                **_waiver_ratchet_base_env(audit, context),
             },
             capture_output=True, text=True,
         )
@@ -8942,8 +8943,11 @@ def test_validation_waiver_audit_is_exhaustively_partitioned_across_matrix() -> 
 
     assert "matrix.shard == needs.shards.outputs.first" not in audit_step
     assert "needs.shards.outputs.first" not in audit_step
-    assert '--partition-key "${{ matrix.shard }}"' in audit_step
-    assert "--partition-keys-json '${{ needs.shards.outputs.matrix }}'" in audit_step
+    assert 'SHADOW_SHARD: ${{ matrix.shard }}' in audit_step
+    assert 'AUDIT_PARTITION_KEYS_JSON: ${{ needs.shards.outputs.matrix }}' in audit_step
+    assert '--partition-key "$SHADOW_SHARD"' in audit_step
+    assert '--partition-keys-json "$AUDIT_PARTITION_KEYS_JSON"' in audit_step
+    assert "${{" not in audit_step.split("\n        run: |", 1)[1]
     # rulespec-us names the worker count its legs run today (the encoder's
     # default on 4-CPU runners); no leg is singled out, because round-robin
     # partitions move the expensive tariff chapters between legs.
@@ -9092,12 +9096,6 @@ def run_waiver_audit_cli(
         supervisor.chmod(0o755)
         encoder.chmod(0o755)
         shell = shell.replace("/opt/axiom-verification", str(protected))
-        for expression, value in (
-            ("${{ inputs.python-version }}", "3.14"),
-            ("${{ matrix.shard }}", shard),
-            ("${{ needs.shards.outputs.matrix }}", '["uk", "uk-ashford"]'),
-        ):
-            shell = shell.replace(expression, value)
         assert "${{" not in shell
         env = {
             **os.environ,
@@ -9105,6 +9103,9 @@ def run_waiver_audit_cli(
             "GITHUB_WORKSPACE": str(workspace),
             "AXIOM_DEPENDENCY_ROOT": str(root / "dependencies with spaces"),
             "AXIOM_COMPOSE_REF": "",
+            "PYTHON_VERSION": "3.14",
+            "SHADOW_SHARD": shard,
+            "AUDIT_PARTITION_KEYS_JSON": '["uk", "uk-ashford"]',
             "PROTECTED_RUNTIME": str(protected),
             "AUDIT_CALLS": str(calls),
             "AUDIT_CAPABILITY": capability,

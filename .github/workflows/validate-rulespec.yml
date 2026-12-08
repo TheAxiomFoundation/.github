@@ -5591,8 +5591,12 @@ jobs:
           AXIOM_ENCODE_WAIVER_AUDIT_WORKERS: ${{ github.repository == 'TheAxiomFoundation/rulespec-us' && '4' || '1' }}
           BOOTSTRAP_SHA256: ${{ inputs.validation-waiver-bootstrap-sha256 }}
           EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PYTHON_VERSION: ${{ inputs.python-version }}
+          AUDIT_PARTITION_KEYS_JSON: ${{ needs.shards.outputs.matrix }}
           SHADOW_SHARD: ${{ matrix.shard }}
           SHADOW_VERIFIER_MODE: ${{ needs.shards.outputs.encoder_verifier }}
           HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
@@ -5604,9 +5608,9 @@ jobs:
           set -euo pipefail
           unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
           python -I /opt/axiom-dependency-integrity/check.py verify
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            base_ref="${{ github.event.pull_request.base.sha }}"
-          elif [ "${{ github.event_name }}" = "merge_group" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base_ref="$PR_BASE_SHA"
+          elif [ "$EVENT_NAME" = "merge_group" ]; then
             # A merge group can hold several commits (several queued pull
             # requests, or one rebased pull request), so `HEAD~1` is not its
             # base and would hide every commit but the last from the ratchet.
@@ -5615,8 +5619,8 @@ jobs:
               echo "ValidationWaiverBaseMissing: merge group base must be an exact commit" >&2
               exit 1
             fi
-          elif [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
-            base_ref="${{ github.event.before }}"
+          elif [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            base_ref="$PUSH_BEFORE_SHA"
           else
             base_ref="HEAD~1"
           fi
@@ -5999,8 +6003,8 @@ jobs:
             /opt/axiom-verification/axiom-encode-signing-supervisor \
               --trusted-signing-roots /opt/axiom-verification/signing-trust-roots.json \
               --trusted-python-runtime-root /opt/axiom-verification/python \
-              --trusted-python-import-root /opt/axiom-verification/python/lib/python${{ inputs.python-version }}/site-packages \
-              --trusted-python-package-root /opt/axiom-verification/python/lib/python${{ inputs.python-version }}/site-packages/axiom_encode \
+              --trusted-python-import-root "/opt/axiom-verification/python/lib/python${PYTHON_VERSION}/site-packages" \
+              --trusted-python-package-root "/opt/axiom-verification/python/lib/python${PYTHON_VERSION}/site-packages/axiom_encode" \
               -- /opt/axiom-verification/axiom-encode validation-waivers audit "${composer_args[@]}" "${dependency_args[@]}" "$@"
           }
           audit_help="$RUNNER_TEMP/validation-waivers-audit-help.txt"
@@ -6029,8 +6033,8 @@ jobs:
           if grep -qE -- '(^|[[:space:],])--partition-key([[:space:]=,]|$)' "$audit_help" \
             && grep -qE -- '(^|[[:space:],])--partition-keys-json([[:space:]=,]|$)' "$audit_help"; then
             partition_args=(
-              --partition-key "${{ matrix.shard }}"
-              --partition-keys-json '${{ needs.shards.outputs.matrix }}'
+              --partition-key "$SHADOW_SHARD"
+              --partition-keys-json "$AUDIT_PARTITION_KEYS_JSON"
             )
           else
             # Pre-partition encoders must audit EVERY waiver on EVERY shard.

@@ -922,14 +922,18 @@ def repin_change_key(key: str, value: str) -> str:
 
 def run_corpus_repin_admission(
     mode: str, refusal: dict[str, str] | None = None,
+    *, event: str = "pull_request", table: str | None = None, sibling: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
     """Run the actual protected-input step on an exact or perturbed Git tree."""
-    table = repin_table(mode)
+    if table is None:
+        table = repin_table(mode)
     caller = base.literal_pin_caller(base.WORKFLOW_INPUT_PINS)
     with base.WorkflowInputFixture(table=table, caller=caller) as fixture:
         fixture.write(".axiom/toolchain.toml", REPIN_BASE_RELEASE)
         fixture.write(LEDGER, ledger({"us/statutes/one.yaml": "1"}))
         fixture.base = base.commit(fixture.root, "base release and ledger")
+        if sibling:
+            base.git(fixture.root, "checkout", "-q", "--detach", fixture.base + "^1")
         fixture.write(base.WORKFLOW_TOOLCHAIN, table.replace(
             f'axiom_corpus_ref = "{base.WORKFLOW_INPUT_PINS["axiom_corpus_ref"]}"',
             f'axiom_corpus_ref = "{REPIN_REF}"',
@@ -946,31 +950,31 @@ def run_corpus_repin_admission(
             fixture.write(base.WORKFLOW_TOOLCHAIN, "[malformed\n")
         output = fixture.root / "output"
         result = base.run_workflow_inputs(
-            fixture.root, fixture.base, head=head, output=output,
+            fixture.root, fixture.base, event=event, head=head, output=output,
             encoder_verifier=mode, run_generated_guard=True,
         )
         bound = dict(line.split("=", 1) for line in output.read_text().splitlines()) if output.exists() else {}
         return result, bound
 
 
-@lru_cache(maxsize=2)
-def corpus_repin_control(mode: str) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
-    return run_corpus_repin_admission(mode)
+@lru_cache(maxsize=3)
+def corpus_repin_control(mode: str, event: str) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+    return run_corpus_repin_admission(mode, event=event)
 
 
 def assert_corpus_repin_admission(
     refusal: dict[str, str] | None = None, *, mode: str = "main",
-    diagnostic: str = REPIN_REFUSAL,
+    event: str = "pull_request", diagnostic: str = REPIN_REFUSAL,
 ) -> None:
     if refusal is not None:
-        result, _ = run_corpus_repin_admission(mode, refusal)
+        result, _ = run_corpus_repin_admission(mode, refusal, event=event)
         assert result.returncode != 0, result.stdout + result.stderr
         assert diagnostic in result.stderr, result.stderr
 
     # Every negative control also proves that a valid re-pin is admitted,
     # rather than passing against a validator that refuses all such re-pins.
     # Reuse the immutable positive result across cases in a single test run.
-    result, bound = corpus_repin_control(mode)
+    result, bound = corpus_repin_control(mode, event)
     assert result.returncode == 0, result.stdout + result.stderr
     assert bound["axiom_corpus_ref"] == REPIN_REF
     assert bound["base_axiom_corpus_ref"] == base.WORKFLOW_INPUT_PINS["axiom_corpus_ref"]
@@ -985,6 +989,32 @@ def assert_corpus_repin_admission(
 def test_corpus_repin_admits_only_the_exact_three_paths() -> None:
     for mode in ("pinned", "main"):
         assert_corpus_repin_admission(mode=mode)
+
+
+def test_corpus_repin_admits_under_merge_group() -> None:
+    assert_corpus_repin_admission(event="merge_group")
+
+
+def test_corpus_repin_refuses_two_canonical_lines() -> None:
+    # Only the first matching line is a TOML key, and only its ref changes.
+    # The second matching line makes the byte-level check ambiguous.
+    table = repin_table() + f'notes = """\naxiom_corpus_ref = "{"5" * 40}"\n"""\n'
+    result, _ = run_corpus_repin_admission("main", table=table)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert REPIN_REFUSAL in result.stderr, result.stderr
+
+
+def test_corpus_repin_keeps_base_binding_for_a_canonical_line_inside_a_string() -> None:
+    original_ref = base.WORKFLOW_INPUT_PINS["axiom_corpus_ref"]
+    table = repin_table().replace("axiom_corpus_ref = ", "axiom_corpus_ref=")
+    table += f'notes = """\naxiom_corpus_ref = "{original_ref}"\n"""\n'
+    # The bytes match the exception's shape, but TOML still resolves the old
+    # ref. A sibling candidate makes this observable: admitting it would run
+    # the ancestry check and fail, while keeping the base binding succeeds.
+    result, bound = run_corpus_repin_admission("main", table=table, sibling=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert bound["axiom_corpus_ref"] == original_ref
+    assert bound["dependency_pins_changed"] == "false"
 
 
 def test_corpus_repin_refuses_a_rulespec_change() -> None:
