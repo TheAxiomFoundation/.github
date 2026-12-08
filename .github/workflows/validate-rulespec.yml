@@ -854,12 +854,30 @@ jobs:
                   fail(f"protected configuration must be a regular Git blob: {path}")
               return git("cat-file", "blob", oid.decode("ascii"))
 
+          def yaml_12_source(source):
+              # PyYAML scans these YAML 1.2 content characters as line breaks.
+              # Mask them before scanning and preserve source mark offsets.
+              breaks = [ord(character) for character in "\x85\u2028\u2029" if character in source]
+              if not breaks:
+                  return source, {}
+              occupied = set(map(ord, source))
+              occupied.update(int(escape[1:], 16) for escape in re.findall(
+                  r"\\(u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})", source,
+              ))
+              private_use = ((0xE000, 0xF900), (0xF0000, 0xFFFFE), (0x100000, 0x10FFFE))
+              available = (code for start, end in private_use for code in range(start, end) if code not in occupied)
+              replacements = dict(zip(breaks, available))
+              if len(replacements) != len(breaks):
+                  fail("cannot preserve Unicode content when scanning canonical validator inputs")
+              return source.translate(replacements), {placeholder: code for code, placeholder in replacements.items()}
+
           def caller_input_nodes(source):
               # The isolated YAML parser supplies scalar values and source
               # positions for comparison. The strict loader above still
               # decides which callers and binding pins are admitted.
+              scan_source, restore = yaml_12_source(source)
               try:
-                  document = yaml.compose(source, Loader=CallerYamlLoader)
+                  document = yaml.compose(scan_source, Loader=CallerYamlLoader)
               except (yaml.YAMLError, RecursionError):
                   fail("cannot compare canonical validator inputs as YAML")
 
@@ -870,17 +888,17 @@ jobs:
                           if isinstance(key, yaml.ScalarNode)}
 
               jobs = fields(document).get("jobs", (None, None))[1]
-              return {name: fields(fields(job).get("with", (None, None))[1])
-                      for name, (_, job) in fields(jobs).items()}
+              inputs = {name: fields(fields(job).get("with", (None, None))[1])
+                        for name, (_, job) in fields(jobs).items()}
+              if restore:
+                  for fields_by_name in inputs.values():
+                      for _, node in fields_by_name.values():
+                          if isinstance(node, yaml.ScalarNode):
+                              node.value = node.value.translate(restore)
+              return inputs, scan_source
 
-          def compare_caller_input(source, key, node):
-              start, end = node.start_mark, node.end_mark
-              raw_value = source[start.index:end.index]
+          def compare_caller_input(source, scan_source, key, node):
               if isinstance(node, yaml.ScalarNode):
-                  # Keep the source too when PyYAML can fold characters that
-                  # YAML 1.2 treats as content, rather than line breaks.
-                  if any(character in raw_value for character in "\x85\u2028\u2029"):
-                      return ("scalar", node.tag, node.value, raw_value)
                   if node.tag == YAML_TAG + "bool":
                       return ("boolean", node.value.lower())
                   if node.tag == YAML_TAG + "null":
@@ -900,10 +918,12 @@ jobs:
                           pass
                   # YAML has already decoded folding, chomping and quoting.
                   return ("scalar", node.tag, node.value)
+              start, end = node.start_mark, node.end_mark
+              raw_value = source[start.index:end.index]
               if start.index < key.end_mark.index:
                   # A composed alias points to its definition. Compare both
                   # the alias token and its source value.
-                  alias = next(token for token in yaml.scan(source, Loader=CallerYamlLoader)
+                  alias = next(token for token in yaml.scan(scan_source, Loader=CallerYamlLoader)
                                if isinstance(token, yaml.AliasToken)
                                and token.start_mark.index >= key.end_mark.index)
                   return ("alias", source[alias.start_mark.index:alias.end_mark.index], raw_value)
@@ -914,6 +934,15 @@ jobs:
                       and "$" + "{{" not in node.value):
                   return node.value
               return None
+
+          def same_caller_inputs(before, after):
+              # With one canonical file per revision, match jobs across a
+              # .yml/.yaml extension move. Otherwise the path identifies the
+              # call along with its job name, even if one file has no inputs.
+              if len(before) == len(after) == 1:
+                  return next(iter(before.values())) == next(iter(after.values()))
+              return ({path: jobs for path, jobs in before.items() if jobs}
+                      == {path: jobs for path, jobs in after.items() if jobs})
 
           def configuration_pins(revision):
               raw = protected_blob(TABLE_PATH, revision)
@@ -945,6 +974,7 @@ jobs:
                   caller = protected_blob(path, revision)
                   if caller is None:
                       continue
+                  path_inputs = caller_inputs[path] = {}
                   jobs = caller_block(caller_document(caller).get("jobs"))
                   source = caller.decode("utf-8")
                   source_jobs = None
@@ -957,7 +987,7 @@ jobs:
                       direct_caller = True
                       supplied = caller_block(job["with"]) if "with" in job else {}
                       if source_jobs is None:
-                          source_jobs = caller_input_nodes(source)
+                          source_jobs, scan_source = caller_input_nodes(source)
                       source_inputs = source_jobs.get(name, {})
                       if source_inputs.keys() != supplied.keys():
                           fail("cannot identify canonical validator input source values")
@@ -977,8 +1007,8 @@ jobs:
                           if normalized == "axiom_compose_ref" and SHA.fullmatch(literal):
                               value = ("composer-pin",)
                           else:
-                              value = compare_caller_input(source, *source_inputs[key])
-                          caller_inputs.setdefault((path, name), {})[key] = value
+                              value = compare_caller_input(source, scan_source, *source_inputs[key])
+                          path_inputs.setdefault(name, {})[key] = value
 
               def protected_pin(key):
                   if key in pins:
@@ -1172,7 +1202,7 @@ jobs:
           dependency_pins_changed = bool(dependency_changes) and not encoder_floor_only
           caller_inputs_changed = (
               event in ("pull_request", "pull_request_target")
-              and base_caller_inputs != candidate_caller_inputs
+              and not same_caller_inputs(base_caller_inputs, candidate_caller_inputs)
           )
           # Any change that leaves the head in main mode with another floor
           # (a floor move beside other pins, or a switch from pinned to main)
@@ -3670,7 +3700,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$SHARD" = "__all__" ]; then
-            roots="$VALIDATE_ROOTS_INPUT"
+            roots="${VALIDATE_ROOTS_INPUT//$'\n'/ }"
           else
             roots="$SHARD"
           fi

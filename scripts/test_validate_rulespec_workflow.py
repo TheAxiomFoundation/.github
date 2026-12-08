@@ -880,11 +880,9 @@ def workflow_toolchain(pins: dict[str, str]) -> str:
 
 
 def workflow_input_step() -> dict:
-    import yaml
-
     steps = [
         step
-        for job in yaml.safe_load(WORKFLOW.read_text())["jobs"].values()
+        for job in selection_workflow(WORKFLOW.read_text())["jobs"].values()
         for step in job.get("steps", [])
     ]
     return next(step for step in steps if step.get("name") == "Validate immutable dependency inputs")
@@ -1717,6 +1715,7 @@ def run_import_aware_selection(
     shape_programs: tuple[str, ...] = (),
     dependency_pins_changed: bool = False,
     bind_workflow_inputs: bool = False,
+    caller_path: str = VALIDATION_CALLER,
     compose_ref: str = "",
     verifier_scope_add: tuple[str, ...] = (),
     base_symlinks: dict[str, str] | None = None,
@@ -1827,7 +1826,7 @@ def run_import_aware_selection(
             output = runner_temp / "workflow-inputs-output"
             binding = run_workflow_inputs(
                 root, base, pins=effective_pins,
-                event=event, head=head, output=output,
+                event=event, head=head, output=output, caller_path=caller_path,
                 encoder_verifier=pins.get("encoder_verifier", "pinned"), run_generated_guard=True,
             )
             assert binding.returncode == 0, binding.stdout + binding.stderr
@@ -5170,15 +5169,22 @@ def run_selector_tests() -> None:
         test_equivalent_caller_root_scalar_styles_keep_changed_selection,
         test_equivalent_boolean_and_number_spellings_keep_changed_selection,
         test_caller_scalar_preserves_unicode_line_characters_and_types,
+        test_equivalent_unicode_caller_scalars_keep_changed_selection,
+        test_plain_unicode_caller_scalar_binds_on_protected_push,
         test_reordered_commented_or_reformatted_caller_inputs_keep_changed_selection,
         test_unchanged_caller_inputs_keep_import_aware_fallback,
         test_unchanged_caller_inputs_keep_changed_selection,
         test_staged_composer_activation_triggers_full_validation,
         test_staged_composer_removal_triggers_full_validation,
         test_moved_composer_input_triggers_full_validation,
+        test_canonical_caller_extension_rename_with_literal_roots,
+        test_canonical_caller_extension_rename_with_expression_roots,
+        test_moved_composer_between_canonical_callers_triggers_full_validation,
         test_narrowed_caller_roots_preserve_protected_targets,
         test_narrowed_caller_roots_use_candidate_layout,
         test_multiline_caller_roots_use_candidate_layout,
+        test_multiline_caller_roots_use_protected_push_layout,
+        test_multiline_caller_roots_use_merge_group_layout,
         test_caller_root_migration_resolves_protected_auto_in_protected_tree,
         test_protected_auto_scope_excludes_candidate_only_jurisdiction,
         test_unicode_caller_roots_trigger_full_validation,
@@ -5341,10 +5347,12 @@ def run_caller_input_selection(
     changed = dict(changes or {})
     if caller is not None:
         changed[VALIDATION_CALLER] = caller
-    inputs = selection_workflow(base_caller if caller is None else caller)["jobs"]["validate"]["with"]
+    if roots_input is None:
+        inputs = selection_workflow(base_caller if caller is None else caller)["jobs"]["validate"]["with"]
+        roots_input = inputs["validate-roots"]
     return run_import_aware_selection(
         changed, files=files, enabled=enabled, bind_workflow_inputs=True,
-        roots_input=inputs["validate-roots"] if roots_input is None else roots_input, compose_ref=compose_ref,
+        roots_input=roots_input, compose_ref=compose_ref,
         verifier_scope_add=verifier_scope_add,
     ), files
 
@@ -5463,6 +5471,28 @@ def test_caller_scalar_preserves_unicode_line_characters_and_types() -> None:
     assert_full_caller_input_selection(result, files)
 
 
+def test_equivalent_unicode_caller_scalars_keep_changed_selection() -> None:
+    caller = CALLER_INPUTS_BASELINE.replace("validate-roots: auto", "validate-roots: ${{ vars.ROOTS }}")
+    # A private-use character in either form can also appear in a caller value.
+    caller += '      corpus-release-base-url: "literal\ue000 and escaped\\uE001"\n'
+    for character in "\u2028\u2029\x85":
+        before = caller + f"      migration-authorization-path: 'one{character}two'\n"
+        for scalar in (f'"one{character}two"', f'"one\\u{ord(character):04x}two"', f"one{character}two"):
+            after = caller + f"      migration-authorization-path: {scalar}\n"
+            result, _ = run_caller_input_selection(after, base_caller=before, roots_input="auto")
+            assert result["workflow-inputs"]["caller_inputs_changed"] == "false", (scalar, result)
+            assert result["targets"] == {shard: ("changed", [], []) for shard in ("us-ca", "us-fl")}, result
+
+
+def test_plain_unicode_caller_scalar_binds_on_protected_push() -> None:
+    caller = CALLER_INPUTS_BASELINE + "      migration-authorization-path: one\u2028two\n"
+    files = {**selection_files(["us-ca", "us-fl"]), VALIDATION_CALLER: caller}
+    result = run_import_aware_selection({}, files=files, bind_workflow_inputs=True, event="push")
+    assert result["workflow-inputs"]["caller_inputs_changed"] == "false", result["workflow-inputs"]
+    for shard in ("us-ca", "us-fl"):
+        assert_full_leg(result, shard, files, "full-push")
+
+
 def test_reordered_commented_or_reformatted_caller_inputs_keep_changed_selection() -> None:
     head, first, second, _ = CALLER_INPUTS_BASELINE.rsplit("\n", 3)
     cases = {
@@ -5534,6 +5564,51 @@ def test_moved_composer_input_triggers_full_validation() -> None:
         CALLER_INPUTS_BASELINE + second_job + STAGED_COMPOSER_INPUT,
         base_caller=CALLER_INPUTS_BASELINE + STAGED_COMPOSER_INPUT + second_job,
         compose_ref=STAGED_COMPOSER_SHA,
+    )
+    assert result["workflow-inputs"]["axiom_compose_ref"] == STAGED_COMPOSER_SHA
+    assert_full_caller_input_selection(result, files)
+
+
+def assert_canonical_caller_extension_rename(caller: str, roots: str, shards: tuple[str, ...]) -> None:
+    alternate = VALIDATION_CALLER.removesuffix(".yml") + ".yaml"
+    for old_path, new_path in ((VALIDATION_CALLER, alternate), (alternate, VALIDATION_CALLER)):
+        files = {
+            **selection_files(["us-ca", "us-fl"]),
+            old_path: caller,
+            WORKFLOW_TOOLCHAIN: SELECTOR_WORKFLOW_TOOLCHAIN,
+        }
+        result = run_import_aware_selection(
+            {old_path: None, new_path: caller}, files=files, enabled=None,
+            roots_input=roots, bind_workflow_inputs=True, caller_path=new_path,
+        )
+        bound = result["workflow-inputs"]
+        assert bound["caller_inputs_changed"] == bound["dependency_pins_changed"] == "false", bound
+        assert bound["caller_workflows_changed"] == "true", bound
+        assert result["targets"] == dict.fromkeys(shards, ("changed", [], [])), result["targets"]
+
+
+def test_canonical_caller_extension_rename_with_literal_roots() -> None:
+    roots = "us-ca/statutes us-fl/statutes"
+    caller = CALLER_INPUTS_BASELINE.replace("validate-roots: auto", f"validate-roots: {roots}")
+    assert_canonical_caller_extension_rename(caller, roots, ("__all__",))
+
+
+def test_canonical_caller_extension_rename_with_expression_roots() -> None:
+    caller = CALLER_INPUTS_BASELINE.replace("validate-roots: auto", "validate-roots: ${{ vars.ROOTS }}")
+    assert_canonical_caller_extension_rename(caller, "auto", ("us-ca", "us-fl"))
+
+
+def test_moved_composer_between_canonical_callers_triggers_full_validation() -> None:
+    alternate = VALIDATION_CALLER.removesuffix(".yml") + ".yaml"
+    files = {
+        **selection_files(["us-ca", "us-fl"]),
+        VALIDATION_CALLER: CALLER_INPUTS_BASELINE + STAGED_COMPOSER_INPUT,
+        alternate: CALLER_INPUTS_BASELINE,
+        WORKFLOW_TOOLCHAIN: SELECTOR_WORKFLOW_TOOLCHAIN,
+    }
+    result = run_import_aware_selection(
+        {VALIDATION_CALLER: CALLER_INPUTS_BASELINE, alternate: CALLER_INPUTS_BASELINE + STAGED_COMPOSER_INPUT},
+        files=files, bind_workflow_inputs=True, compose_ref=STAGED_COMPOSER_SHA, caller_path=alternate,
     )
     assert result["workflow-inputs"]["axiom_compose_ref"] == STAGED_COMPOSER_SHA
     assert_full_caller_input_selection(result, files)
@@ -5635,7 +5710,7 @@ def test_narrowed_caller_roots_use_candidate_layout() -> None:
     assert "./us-fl/statutes/local.yaml" in pull_request["layout"].stderr
 
 
-def test_multiline_caller_roots_use_candidate_layout() -> None:
+def assert_multiline_caller_roots_use_candidate_layout(event: str, mode: str) -> None:
     files = {**selection_files([]), VALIDATION_CALLER: CALLER_INPUTS_BASELINE}
     for jurisdiction in ("us-ca", "us-fl"):
         files[f"{jurisdiction}/statutes/local.yaml"] = selection_module()
@@ -5644,10 +5719,29 @@ def test_multiline_caller_roots_use_candidate_layout() -> None:
     caller = CALLER_INPUTS_BASELINE.replace("validate-roots: auto", "validate-roots: |-\n        us-ca/statutes\n        us-fl/statutes")
     result = run_import_aware_selection(
         {VALIDATION_CALLER: caller}, files=files, roots_input=roots,
-        bind_workflow_inputs=True, check_layout=True,
+        bind_workflow_inputs=True, check_layout=True, event=event,
     )
-    assert_full_caller_statutes_selection(result)
+    changed = str(event == "pull_request").lower()
+    assert result["workflow-inputs"]["caller_inputs_changed"] == changed, result["workflow-inputs"]
+    assert result["workflow-inputs"]["dependency_pins_changed"] == "false", result["workflow-inputs"]
     assert result["layout"].returncode == 0, result["layout"]
+    assert result["raw-outputs"]["resolve-__all__"] == b"roots=us-ca/statutes us-fl/statutes\n"
+    assert result["targets"] == {"__all__": (
+        mode, ["us-ca/statutes/local.yaml", "us-fl/statutes/local.yaml"],
+        ["us-ca/statutes/local.test.yaml", "us-fl/statutes/local.test.yaml"],
+    )}, result
+
+
+def test_multiline_caller_roots_use_candidate_layout() -> None:
+    assert_multiline_caller_roots_use_candidate_layout("pull_request", "full-caller-inputs")
+
+
+def test_multiline_caller_roots_use_protected_push_layout() -> None:
+    assert_multiline_caller_roots_use_candidate_layout("push", "full-push")
+
+
+def test_multiline_caller_roots_use_merge_group_layout() -> None:
+    assert_multiline_caller_roots_use_candidate_layout("merge_group", "full-push")
 
 
 def test_caller_root_migration_resolves_protected_auto_in_protected_tree() -> None:
