@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 
 import yaml
@@ -885,6 +886,184 @@ def test_the_ledger_cannot_ride_any_other_configuration_change() -> None:
     assert bound["dependency_pins_changed"] == "false"
 
 
+# --- corpus release re-pin carrying the ledger (.github#152) ---------------
+
+REPIN_BASE_RELEASE = toolchain("b")
+REPIN_HEAD_RELEASE = toolchain("c", corpus="after").replace("a" * 64, "d" * 64)
+REPIN_REF = "9" * 40
+REPIN_REFUSAL = "dependency pin changes require a configuration-only change"
+
+
+def repin_table(mode: str = "main") -> str:
+    pins = {
+        **base.WORKFLOW_INPUT_PINS,
+        "axiom_encode_version": "1.2.3",
+        "axiom_artifact_rules_engine_ref": "2" * 40,
+        "source_staleness_axiom_encode_ref": "3" * 40,
+        "shared_workflow_ref": "4" * 40,
+        "encoder_verifier": mode,
+    }
+    if mode == "main":
+        pins["encoder_verifier_hold"] = DEFAULT_HOLD
+    return base.workflow_toolchain(pins)
+
+
+def repin_change_key(key: str, value: str) -> str:
+    # Change one line other than the corpus ref in the proposed table.
+    table = repin_table().replace(
+        f'axiom_corpus_ref = "{base.WORKFLOW_INPUT_PINS["axiom_corpus_ref"]}"',
+        f'axiom_corpus_ref = "{REPIN_REF}"',
+    )
+    return "\n".join(
+        f'{key} = "{value}"' if line.startswith(f"{key} = ") else line
+        for line in table.split("\n")
+    )
+
+
+def run_corpus_repin_admission(
+    mode: str, refusal: dict[str, str] | None = None,
+) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+    """Run the actual protected-input step on an exact or perturbed Git tree."""
+    table = repin_table(mode)
+    caller = base.literal_pin_caller(base.WORKFLOW_INPUT_PINS)
+    with base.WorkflowInputFixture(table=table, caller=caller) as fixture:
+        fixture.write(".axiom/toolchain.toml", REPIN_BASE_RELEASE)
+        fixture.write(LEDGER, ledger({"us/statutes/one.yaml": "1"}))
+        fixture.base = base.commit(fixture.root, "base release and ledger")
+        fixture.write(base.WORKFLOW_TOOLCHAIN, table.replace(
+            f'axiom_corpus_ref = "{base.WORKFLOW_INPUT_PINS["axiom_corpus_ref"]}"',
+            f'axiom_corpus_ref = "{REPIN_REF}"',
+        ))
+        fixture.write(".axiom/toolchain.toml", REPIN_HEAD_RELEASE)
+        fixture.write(LEDGER, ledger({"us/statutes/one.yaml": "2"}))
+        if refusal is not None:
+            for path, text in refusal.items():
+                fixture.write(path, text)
+        head = base.commit(fixture.root, "corpus re-pin with ledger")
+        if refusal is None:
+            # Admission must read the named Git objects, not working files.
+            fixture.write(".axiom/toolchain.toml", "[malformed\n")
+            fixture.write(base.WORKFLOW_TOOLCHAIN, "[malformed\n")
+        output = fixture.root / "output"
+        result = base.run_workflow_inputs(
+            fixture.root, fixture.base, head=head, output=output,
+            encoder_verifier=mode, run_generated_guard=True,
+        )
+        bound = dict(line.split("=", 1) for line in output.read_text().splitlines()) if output.exists() else {}
+        return result, bound
+
+
+@lru_cache(maxsize=2)
+def corpus_repin_control(mode: str) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+    return run_corpus_repin_admission(mode)
+
+
+def assert_corpus_repin_admission(
+    refusal: dict[str, str] | None = None, *, mode: str = "main",
+    diagnostic: str = REPIN_REFUSAL,
+) -> None:
+    if refusal is not None:
+        result, _ = run_corpus_repin_admission(mode, refusal)
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert diagnostic in result.stderr, result.stderr
+
+    # Every negative control also proves that a valid re-pin is admitted,
+    # rather than passing against a validator that refuses all such re-pins.
+    # Reuse the immutable positive result across cases in a single test run.
+    result, bound = corpus_repin_control(mode)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert bound["axiom_corpus_ref"] == REPIN_REF
+    assert bound["base_axiom_corpus_ref"] == base.WORKFLOW_INPUT_PINS["axiom_corpus_ref"]
+    assert bound["axiom_encode_ref"] == base.WORKFLOW_INPUT_PINS["axiom_encode_ref"]
+    assert bound["encoder_verifier"] == mode
+    assert bound["encoder_verifier_hold"] == (DEFAULT_HOLD if mode == "main" else "")
+    assert bound["dependency_pins_changed"] == "true"
+    assert bound["encoder_floor_only"] == bound["encoder_floor_changed"] == "false"
+    assert bound["caller_inputs_changed"] == bound["caller_workflows_changed"] == "false"
+
+
+def test_corpus_repin_admits_only_the_exact_three_paths() -> None:
+    for mode in ("pinned", "main"):
+        assert_corpus_repin_admission(mode=mode)
+
+
+def test_corpus_repin_refuses_a_rulespec_change() -> None:
+    assert_corpus_repin_admission({"us/statutes/item.yaml": "fixture: changed module\n"})
+
+
+def test_corpus_repin_refuses_a_caller_workflow_change() -> None:
+    assert_corpus_repin_admission({
+        base.VALIDATION_CALLER: base.literal_pin_caller(base.WORKFLOW_INPUT_PINS) + "# edited\n",
+    })
+
+
+def test_corpus_repin_refuses_an_encoder_ref_change() -> None:
+    assert_corpus_repin_admission({
+        base.WORKFLOW_TOOLCHAIN: repin_change_key("axiom_encode_ref", "5" * 40),
+    })
+
+
+def test_corpus_repin_refuses_an_encoder_version_change() -> None:
+    assert_corpus_repin_admission({
+        base.WORKFLOW_TOOLCHAIN: repin_change_key("axiom_encode_version", "1.2.4"),
+    })
+
+
+def test_corpus_repin_refuses_a_verifier_hold_change() -> None:
+    assert_corpus_repin_admission({
+        base.WORKFLOW_TOOLCHAIN: repin_change_key("encoder_verifier_hold", "5" * 40),
+    })
+
+
+def test_corpus_repin_refuses_a_source_staleness_ref_change() -> None:
+    assert_corpus_repin_admission({
+        base.WORKFLOW_TOOLCHAIN: repin_change_key("source_staleness_axiom_encode_ref", "5" * 40),
+    })
+
+
+def test_corpus_repin_refuses_an_artifact_rules_engine_ref_change() -> None:
+    assert_corpus_repin_admission({
+        base.WORKFLOW_TOOLCHAIN: repin_change_key("axiom_artifact_rules_engine_ref", "5" * 40),
+    })
+
+
+def test_corpus_repin_refuses_a_shared_workflow_ref_change() -> None:
+    assert_corpus_repin_admission({
+        base.WORKFLOW_TOOLCHAIN: repin_change_key("shared_workflow_ref", "5" * 40),
+    })
+
+
+def test_corpus_repin_refuses_a_table_comment_or_whitespace_change() -> None:
+    table = repin_change_key("axiom_corpus_ref", REPIN_REF)
+    for text in (table + "# edited\n", table.replace("axiom_corpus_ref = ", "axiom_corpus_ref  = ")):
+        assert_corpus_repin_admission({base.WORKFLOW_TOOLCHAIN: text})
+
+
+def test_corpus_repin_refuses_an_unchanged_release() -> None:
+    assert_corpus_repin_admission({".axiom/toolchain.toml": toolchain("c")})
+
+
+def test_corpus_repin_refuses_an_unchanged_corpus_ref() -> None:
+    # Changing only release/digest/ledger without a ref bump is not this
+    # exception. Keep the corpus ref unchanged while proposing another pin
+    # so the protected-input step has a dependency change to refuse.
+    table = repin_table().replace(
+        f'axiom_rules_engine_ref = "{base.WORKFLOW_INPUT_PINS["axiom_rules_engine_ref"]}"',
+        f'axiom_rules_engine_ref = "{"5" * 40}"',
+    )
+    assert_corpus_repin_admission({base.WORKFLOW_TOOLCHAIN: table})
+
+
+def test_corpus_repin_refuses_malformed_toml() -> None:
+    assert_corpus_repin_admission({".axiom/toolchain.toml": "[toolchain\n"})
+    # The existing protected table parser refuses malformed workflow TOML
+    # before any proposed pins could be bound.
+    assert_corpus_repin_admission(
+        {base.WORKFLOW_TOOLCHAIN: "[workflow_toolchain\n"},
+        diagnostic="protected workflow-toolchain.toml must be valid UTF-8 TOML",
+    )
+
+
 RESTATE_TABLE = '[workflow_toolchain]\naxiom_encode_ref = "{ref}"\n{mode}'
 
 
@@ -1082,7 +1261,7 @@ def test_ratchet_refuses_a_restate_that_adds_or_loosens_a_waiver() -> None:
     )
     refused_restate(
         restate_ledger(one_restated) + b"other_failures: {}\n",
-        "only validate_failures records may change",
+        "ValidationWaiverRatchetSchema:",
     )
     # A duplicate key hides a second record from the YAML loader.
     duplicate = restate_ledger(one_restated).replace(
@@ -1091,7 +1270,7 @@ def test_ratchet_refuses_a_restate_that_adds_or_loosens_a_waiver() -> None:
         1,
     )
     assert b"2099" in duplicate
-    refused_restate(duplicate, "ValidationWaiverVerifierRestate")
+    refused_restate(duplicate, "ValidationWaiverRatchetSchema:")
 
 
 def test_ratchet_refuses_a_restate_outside_a_clean_mode_switch() -> None:
@@ -1199,7 +1378,7 @@ def test_ratchet_restate_reads_the_ledger_layouts_in_use() -> None:
             + "\n"
             "    # the renewal\n"
             "    pending:\n" + record.format(pending * 64)
-            + "other: 1"
+            + "# trailing comment"
         ).encode()
 
     base_ledger = layout("1")
@@ -1214,7 +1393,7 @@ def test_ratchet_restate_reads_the_ledger_layouts_in_use() -> None:
         layout("a", pending="9"), "only the fingerprint of an active record may change",
         base_ledger=base_ledger,
     )
-    without_three = layout("a").split(b"  us/statutes/three.yaml:")[0] + b"other: 1"
+    without_three = layout("a").split(b"  us/statutes/three.yaml:")[0] + b"# trailing comment"
     refused_restate(
         without_three, "only an entry with an active record and no pending record",
         base_ledger=base_ledger,
@@ -1225,6 +1404,7 @@ def test_ratchet_restate_reads_the_ledger_layouts_in_use() -> None:
         (b"    # staged with the first batch\n", b"    # other\n"),
         (b"# reviewed\n      owner", b"# seen\n      owner"),
         (b"issues/396", b"issues/397"),
+        (b"# trailing comment", b"# changed trailing comment"),
     ):
         changed = layout("a").replace(old, new, 1)
         assert changed != layout("a")

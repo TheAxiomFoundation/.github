@@ -1145,7 +1145,51 @@ jobs:
                   if candidate_mode == "main":
                       free.add("axiom_encode_ref")
                   return set(dependency_ref_changes(candidate_pin, candidate_pins, candidate)) <= free
-              if changed and (changed <= configuration_paths or verifier_restate_candidate()):
+              def corpus_release_repin_candidate():
+                  # A new signed corpus release may need a new corpus checkout
+                  # and may consume or retire waivers. This step only admits
+                  # the path: the waiver ratchet's release-companion check
+                  # proves the toolchain and ledger change, and the supervised
+                  # head audit and head guard prove the rest. Keep the entire
+                  # workflow toolchain byte-identical except for the corpus
+                  # ref, so the verifier and every other pin stay protected.
+                  if changed != {TABLE_PATH, ".axiom/toolchain.toml", "known-validation-gaps.yaml"}:
+                      return False
+                  try:
+                      before = protected_blob(TABLE_PATH, base)
+                      after = protected_blob(TABLE_PATH, candidate)
+                      if before is None or after is None:
+                          return False
+                      pattern = re.compile(rb'(?m)^axiom_corpus_ref = "(?P<ref>[0-9a-f]{40})"$')
+                      old_matches = list(pattern.finditer(before))
+                      new_matches = list(pattern.finditer(after))
+                      if len(old_matches) != 1 or len(new_matches) != 1:
+                          return False
+                      old, new = old_matches[0], new_matches[0]
+                      if old.group("ref") == new.group("ref"):
+                          return False
+                      expected = before[:old.start("ref")] + new.group("ref") + before[old.end("ref"):]
+                      if after != expected:
+                          return False
+
+                      def corpus_release(revision):
+                          raw = protected_blob(".axiom/toolchain.toml", revision)
+                          if raw is None:
+                              raise ValueError("missing toolchain")
+                          toolchain = tomllib.loads(raw.decode("utf-8"))["toolchain"]
+                          identity = (toolchain["axiom_corpus_release"], toolchain["axiom_corpus_release_content_sha256"])
+                          if not all(isinstance(value, str) for value in identity):
+                              raise ValueError("invalid corpus release identity")
+                          return identity
+
+                      if corpus_release(base) == corpus_release(candidate):
+                          return False
+                      candidate_pin, candidate_pins, *_ = configuration_pins(candidate)
+                      return dependency_ref_changes(candidate_pin, candidate_pins, candidate) == ["axiom_corpus_ref"]
+                  except (KeyError, TypeError, ValueError, SystemExit):
+                      # Unreadable or malformed configuration cannot qualify.
+                      return False
+              if changed and (changed <= configuration_paths or verifier_restate_candidate() or corpus_release_repin_candidate()):
                   git("merge-base", "--is-ancestor", base, candidate)
                   configuration = candidate
                   protected_pin, pins, caller_values, direct_caller, opaque_caller, candidate_caller_inputs, candidate_caller_roots = configuration_pins(configuration)
@@ -5652,6 +5696,7 @@ jobs:
           python -I - "$protected_base" known-validation-gaps.yaml \
             "$protected_base_toolchain" .axiom/toolchain.toml "$changed_paths" \
             "$audit_changed_paths" <<'PY'
+          from collections.abc import Hashable
           import hashlib
           import json
           import os
@@ -5672,14 +5717,42 @@ jobs:
               audit_changed_path,
           ) = map(Path, sys.argv[1:])
           changed_paths = frozenset(changed_path.read_text().splitlines())
-          base = yaml.safe_load(base_path.read_bytes())
-          head = yaml.safe_load(head_path.read_bytes())
-          base_entries = base.get("validate_failures", {}) if isinstance(base, dict) else {}
-          head_entries = head.get("validate_failures", {}) if isinstance(head, dict) else {}
-          if not isinstance(base_entries, dict) or not isinstance(head_entries, dict):
-              raise SystemExit(
-                  "ValidationWaiverRatchetSchema: validate_failures must be a mapping"
-              )
+
+          class UniqueKeyLoader(yaml.SafeLoader):
+              def construct_mapping(self, node, deep=False):
+                  if not isinstance(node, yaml.MappingNode):
+                      return super().construct_mapping(node, deep=deep)
+                  self.flatten_mapping(node)
+                  mapping = {}
+                  for key_node, value_node in node.value:
+                      key = self.construct_object(key_node, deep=deep)
+                      if not isinstance(key, Hashable) or key in mapping:
+                          problem = f"duplicate key {key!r}" if isinstance(key, Hashable) else "unhashable key"
+                          raise yaml.constructor.ConstructorError(
+                              "while constructing a mapping", node.start_mark,
+                              problem, key_node.start_mark,
+                          )
+                      mapping[key] = self.construct_object(value_node, deep=deep)
+                  return mapping
+
+          def load_entries(path):
+              try:
+                  document = yaml.load(path.read_bytes(), Loader=UniqueKeyLoader)
+              except (OSError, yaml.YAMLError) as exc:
+                  raise SystemExit(f"ValidationWaiverRatchetSchema: {path}: {exc}") from None
+              if not isinstance(document, dict) or set(document) != {"validate_failures"}:
+                  raise SystemExit(
+                      "ValidationWaiverRatchetSchema: the root must contain exactly validate_failures"
+                  )
+              if not isinstance(document["validate_failures"], dict):
+                  raise SystemExit(
+                      "ValidationWaiverRatchetSchema: validate_failures must be a mapping"
+                  )
+              return document["validate_failures"]
+
+          base_entries = load_entries(base_path)
+          head_entries = load_entries(head_path)
+
           def exactly_equal(left, right):
               # Type-strict: 1, 1.0, and True must not stand in for
               # one another when matching a staged approval.
@@ -5853,7 +5926,7 @@ jobs:
                   # Byte reconstruction above proved a fingerprint-only edit.
                   continue
               base_states = base_entries.get(module)
-              if not isinstance(head_states, dict):
+              if not isinstance(head_states, dict) or not head_states:
                   growth.append(str(module))
                   continue
               if base_states is None:
@@ -5862,9 +5935,14 @@ jobs:
                   growth.append(str(module))
                   continue
               for state, metadata in head_states.items():
-                  if base_states.get(state) == metadata:
+                  if state in base_states and exactly_equal(base_states[state], metadata):
                       continue
-                  if state == "active" and base_states.get("pending") == metadata:
+                  if (
+                      state == "active"
+                      and "pending" in base_states
+                      and exactly_equal(base_states["pending"], metadata)
+                      and "pending" not in head_states
+                  ):
                       # A protected-base pending approval being consumed
                       # (pending -> active) is the sanctioned transition; the
                       # supervised audit still enforces the full protocol

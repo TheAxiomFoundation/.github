@@ -6161,6 +6161,149 @@ def waiver_ratchet_source() -> str:
     return textwrap.dedent(source)
 
 
+def run_waiver_growth_ratchet(
+    base_ledger: bytes, head_ledger: bytes, *, pending_staging: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Exercise the ordinary growth loop, without a release or verifier move."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        paths = [root / name for name in (
+            "base.yaml", "head.yaml", "base.toml", "head.toml", "changed", "audit"
+        )]
+        for ledger, pin, raw in zip(paths[:2], paths[2:4], (base_ledger, head_ledger)):
+            ledger.write_bytes(raw)
+            pin.write_text(
+                "[toolchain]\n"
+                f'validation_waiver_set_sha256 = "{hashlib.sha256(raw).hexdigest()}"\n'
+            )
+        changed = "known-validation-gaps.yaml\n.axiom/toolchain.toml\n"
+        if not pending_staging:
+            # A wider change cannot stage pending records, even with a
+            # digest-only companion whose bytes and digest are exact.
+            changed += "us/statutes/1.yaml\n"
+        paths[4].write_text(changed)
+        return subprocess.run(
+            [sys.executable, "-I", "-c", waiver_ratchet_source(), *map(str, paths)],
+            capture_output=True, text=True,
+        )
+
+
+def test_waiver_ratchet_rejects_invalid_ledger_schema() -> None:
+    valid = b"validate_failures: {}\n"
+    malformed = {
+        "duplicate root": b"validate_failures: {}\nvalidate_failures: {}\n",
+        "duplicate module": (
+            b"validate_failures:\n  us/one.yaml: {active: {owner: old}}\n"
+            b"  us/one.yaml: {active: {owner: new}}\n"
+        ),
+        "duplicate state": (
+            b"validate_failures:\n  us/one.yaml:\n"
+            b"    active: {owner: old}\n    active: {owner: new}\n"
+        ),
+        "duplicate metadata": (
+            b"validate_failures:\n  us/one.yaml:\n"
+            b"    active: {owner: old, owner: new}\n"
+        ),
+        "extra root key": valid + b"other: {}\n",
+        "missing root key": b"{}\n",
+        "non-mapping root": b"[]\n",
+        "non-mapping validate_failures": b"validate_failures: []\n",
+        "empty document": b"# no ledger\n",
+    }
+    failures = []
+    for label, ledger in malformed.items():
+        for side, ledgers in (("base", (ledger, valid)), ("head", (valid, ledger))):
+            result = run_waiver_growth_ratchet(*ledgers)
+            if result.returncode == 0 or "ValidationWaiverRatchetSchema:" not in result.stderr:
+                failures.append(f"{label} ({side}): {result.stderr.strip() or 'accepted'}")
+    assert not failures, "\n".join(failures)
+
+
+def test_waiver_ratchet_metadata_comparisons_are_type_strict() -> None:
+    import yaml
+
+    def ledger(state: str, rank: object) -> bytes:
+        return yaml.safe_dump({"validate_failures": {
+            "us/one.yaml": {state: {"nested": [rank]}}
+        }}).encode()
+
+    # Python equality conflates these three values. Test every pair in both
+    # unchanged-record and pending-consumption comparisons, including identity.
+    failures = []
+    for state in ("active", "pending"):
+        for i, old in enumerate((1, 1.0, True)):
+            for j, new in enumerate((1, 1.0, True)):
+                result = run_waiver_growth_ratchet(ledger(state, old), ledger("active", new))
+                if (result.returncode == 0) != (i == j) or (
+                    i != j and "ValidationWaiverRatchetGrowth:" not in result.stderr
+                ):
+                    failures.append(
+                        f"{state} {type(old).__name__} -> active {type(new).__name__}: "
+                        + (result.stderr.strip() or "accepted")
+                    )
+    assert not failures, "\n".join(failures)
+
+
+def test_waiver_ratchet_growth_entry_shape_property() -> None:
+    import yaml
+
+    active, pending, other = {"owner": "old"}, {"owner": "staged"}, {"owner": "new"}
+    shapes = {
+        "retired": None,
+        "empty": {},
+        "scalar": "not a mapping",
+        "null": {"active": None},
+        "old": {"active": active},
+        "consumed": {"active": pending},
+        "pending": {"pending": pending},
+        "new pending": {"pending": other},
+        "both": {"active": active, "pending": pending},
+        "staged": {"active": active, "pending": other},
+        "kept pending": {"active": pending, "pending": pending},
+        "changed pending": {"active": pending, "pending": other},
+    }
+
+    def ledger(shape: str) -> bytes:
+        entries = {"us/kept.yaml": {"active": active}}
+        if shape != "retired":
+            entries["us/one.yaml"] = shapes[shape]
+        return yaml.safe_dump({"validate_failures": entries}).encode()
+
+    # Exhaustive cross-product of head shapes, base entry state, and whether
+    # pending staging is sanctioned. The expectation is an explicit truth
+    # table rather than another implementation of the loop. The real restate
+    # branch is covered by test_ratchet_accepts_a_mechanical_verifier_restate
+    # in test_encoder_main_verifier_workflow.py.
+    ordinary = {
+        "retired": {"retired"},
+        "old": {"retired", "old"},
+        "pending": {"retired", "pending", "consumed"},
+        "both": {"retired", "old", "pending", "both", "consumed"},
+    }
+    sanctioned_pending = {
+        "retired": {"pending", "new pending"},
+        "old": {"pending", "new pending", "both", "staged"},
+        "pending": {"new pending"},
+        "both": {"new pending", "staged"},
+    }
+    failures = []
+    for base, accepted in ordinary.items():
+        for head in shapes:
+            for pending_staging in (False, True):
+                allowed = accepted | (sanctioned_pending[base] if pending_staging else set())
+                result = run_waiver_growth_ratchet(
+                    ledger(base), ledger(head), pending_staging=pending_staging,
+                )
+                if (result.returncode == 0) != (head in allowed) or (
+                    head not in allowed and "ValidationWaiverRatchetGrowth:" not in result.stderr
+                ):
+                    failures.append(
+                        f"{base} -> {head} (staging={pending_staging}): "
+                        + (result.stderr.strip() or "accepted")
+                    )
+    assert not failures, "\n".join(failures)
+
+
 def test_pending_waiver_requires_exact_digest_only_toolchain_companion() -> None:
     metadata = (
         'fingerprint: "sha256:' + "a" * 64 + '"\n'
@@ -9548,6 +9691,9 @@ def main() -> None:
     test_release_object_fetch_retries_transient_failures_and_still_verifies_over_https()
     test_protected_base_placement_reruns_the_same_way_with_its_credentials()
     print("pinned corpus placement: 15 regression checks passed")
+    test_waiver_ratchet_rejects_invalid_ledger_schema()
+    test_waiver_ratchet_metadata_comparisons_are_type_strict()
+    test_waiver_ratchet_growth_entry_shape_property()
     test_release_pin_companion_requires_strict_retirement()
     test_release_pin_companion_accepts_exact_staged_consumption()
     run_rollback_rewind_tests()
