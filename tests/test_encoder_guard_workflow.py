@@ -1688,7 +1688,12 @@ jobs:
         section = (ROOT / "README.md").read_text().split("### Base-anchored encoder guard", 1)[1].split("### Run bounds", 1)[0]
         text = " ".join(section.split())
         for requirement in (
-            "A workflow edit that changes no dependency ref keeps changed-file selection",
+            "A workflow edit with unchanged caller inputs and dependency pins keeps the ordinary target selector, "
+            "including its full-target fallback when import-aware selection is enabled",
+            "canonical validator call selects `full-caller-inputs` unless the selector already chose `full-toolchain-bump`",
+            "selects every surviving module and companion under the combined protected and candidate roots",
+            "Auto-discovery uses each revision's Git tree",
+            "The layout check uses the candidate configuration",
             "protected base with its pins", "proposed tree with its pins",
             "reject issues present only at the proposed tree",
             "report inherited issues as information",
