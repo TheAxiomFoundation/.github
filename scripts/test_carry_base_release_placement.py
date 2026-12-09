@@ -124,6 +124,7 @@ class Placement(unittest.TestCase):
         self.assertEqual(
             (self.head_corpus / f"releases/release-a/{self.a_sha}.json").read_bytes(), self.a_raw
         )
+        self.assertTrue(Path(str(self.record) + ".placed").is_file())
         result = self.run_script("remove", str(self.head_corpus), str(self.record))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.head_files(), before)
@@ -138,6 +139,7 @@ class Placement(unittest.TestCase):
                 result = self.place(switch=switch)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("does not turn the carry on", result.stdout)
+                self.assertFalse(Path(str(self.record) + ".placed").exists())
                 self.assertEqual(self.head_files(), before)
 
     def test_switch_is_read_from_the_protected_base_only(self) -> None:
@@ -293,11 +295,13 @@ class Wiring(unittest.TestCase):
         script = run[run.index("# carry-base-release-removal-start"):run.index("# carry-base-release-removal-end")]
         with tempfile.TemporaryDirectory() as tmp:
             record = Path(tmp) / "record.json"
+            flag = Path(str(record) + ".placed")
             for exists in (True, False):
                 if exists:
                     record.write_text("{}")
-                elif record.exists():
-                    record.unlink()
+                    flag.write_text("")
+                elif flag.exists():
+                    flag.unlink()
                 probe = "python() { echo REMOVED; }\nsudo() { :; }\n" + f'carry_record="{record}"\n' + script
                 result = subprocess.run(
                     ["bash", "-c", "set -euo pipefail\n" + probe],

@@ -7027,6 +7027,9 @@ jobs:
               except BaseException:
                   record.write_text(json.dumps(result, sort_keys=True) + "\n")
                   raise
+              if placed:
+                  # Tells the step that the head corpus changed (integrity refresh).
+                  Path(str(record) + ".placed").write_text("")
               finish(
                   f"placed release {name} and {len(placed) - 1 if placed else 0} provisions file(s) "
                   f"absent from the head corpus; {missing} base artifact(s) not available"
@@ -7050,6 +7053,9 @@ jobs:
                   if path.is_dir() and not path.is_symlink() and not any(path.iterdir()):
                       path.rmdir()
               record.unlink()
+              flag = Path(str(record) + ".placed")
+              if flag.is_file() and not flag.is_symlink():
+                  flag.unlink()
               print(f"Carry base-release placement: removed {len(data.get('placed', []))} placed file(s)")
 
 
@@ -7316,14 +7322,17 @@ jobs:
             python -I "$RUNNER_TEMP/carry-base-release-placement.py" place \
               "$BASE_RULESPEC_ROOT" "$GITHUB_WORKSPACE" \
               "$BASE_DEPENDENCY_ROOT/axiom-corpus" "$AXIOM_DEPENDENCY_ROOT/axiom-corpus" "$carry_record"
-            sudo "$(command -v python)" -I /opt/axiom-dependency-integrity/check.py refresh-corpus
+            # Refresh the integrity record only when the head corpus changed.
+            if [ -f "$carry_record.placed" ]; then
+              sudo "$(command -v python)" -I /opt/axiom-dependency-integrity/check.py refresh-corpus
+            fi
           fi
           # carry-base-release-placement-end
           head_status=0
           run_generated_guard /opt/axiom-verification "$GITHUB_WORKSPACE" "$AXIOM_DEPENDENCY_ROOT" "$GITHUB_SHA" --all --json \
             > "$RUNNER_TEMP/generated-guard-head.json" || head_status=$?
           # carry-base-release-removal-start
-          if [ -f "$carry_record" ]; then
+          if [ -f "$carry_record.placed" ]; then
             python -I "$RUNNER_TEMP/carry-base-release-placement.py" remove \
               "$AXIOM_DEPENDENCY_ROOT/axiom-corpus" "$carry_record"
             sudo "$(command -v python)" -I /opt/axiom-dependency-integrity/check.py refresh-corpus

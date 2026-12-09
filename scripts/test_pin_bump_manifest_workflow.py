@@ -264,6 +264,12 @@ def run_guard(*, mode="full-toolchain-bump", valid=True, encoder="fixture",
         ):
             shell = shell.replace(expression, value)
         assert "${{" not in shell
+        # The staging step that runs before this one writes the carry
+        # base-release placement script into RUNNER_TEMP.
+        staging = next(step["run"] for step in steps
+                       if step.get("name") == "Stage the carry base-release placement")
+        subprocess.run(["bash", "-c", staging], env={**os.environ, "RUNNER_TEMP": str(root)},
+                       check=True, timeout=60)
         result = subprocess.run(["bash", "-c", shell], cwd=workspace, env={
             **os.environ, "PATH": str(tools) + os.pathsep + os.environ.get("PATH", ""),
             "GITHUB_WORKSPACE": str(workspace), "RUNNER_TEMP": str(root),
