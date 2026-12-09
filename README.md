@@ -232,9 +232,10 @@ behavior: `axiom_encode_ref` verifies every pull request. With `main`
   is a full dependency change.
 - A change of the mode (`pinned` to `main`, or back) may also restate the
   waiver ledger, because the new verifier computes other failure
-  fingerprints for files that are already waived. This is the one case where
-  `known-validation-gaps.yaml` may ride with a dependency change (#152 stays
-  as it is for every other pin change). The change may contain only
+  fingerprints for files that are already waived. This is one of the two
+  cases where `known-validation-gaps.yaml` may ride with a dependency
+  change. The other is the corpus release re-pin below, and every other pin
+  change still refuses the ledger. The change may contain only
   `.axiom/workflow-toolchain.toml`, the caller workflow, the ledger and the
   matching `validation_waiver_set_sha256`. Three checks apply, and each one
   fails closed:
@@ -266,6 +267,23 @@ behavior: `axiom_encode_ref` verifies every pull request. With `main`
   mode while a waiver renewal is staged and not yet consumed. A ledger
   layout that the rebuild cannot read (flow style, CRLF line ends) is
   refused; reformat it in an ordinary ledger change first.
+- A corpus release re-pin may also carry the waiver ledger (#152), because a
+  new signed release can resolve waived failures or need a staged approval.
+  The change must contain exactly `.axiom/workflow-toolchain.toml`,
+  `.axiom/toolchain.toml` and `known-validation-gaps.yaml`. The workflow
+  table must have one `axiom_corpus_ref = "<40 lowercase hex>"` line at the
+  base and at the head, and must be byte-identical apart from a different
+  value on that line, so the verifier and every other pin stay as they are.
+  The release identity (`axiom_corpus_release` and
+  `axiom_corpus_release_content_sha256`) must change, and the resolved
+  dependency change must be `axiom_corpus_ref` alone. Anything else, or a
+  configuration that cannot be read, is refused as before. "Enforce
+  validation waiver ratchet" then accepts the ledger only when each
+  protected-base entry is kept exactly, removed, or replaced by exactly
+  `{active: <its protected-base pending record>}`, and at least one entry is
+  removed or consumed. No entry or record may be added or changed any other
+  way. Release authentication, the supervised waiver audit and the head
+  guard still run.
 - A floor-only change runs the head guard with `--all` twice, at the base
   floor and at the new floor, and fails only on issues that are new at the
   new floor (the ordinary guard of the pull request's own changes also

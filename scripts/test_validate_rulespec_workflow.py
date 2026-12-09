@@ -5146,8 +5146,17 @@ def test_import_selection_preserves_enforcement_wiring() -> None:
     assert first not in audit.get("if", "")
     assert audit["timeout-minutes"] == 210
     assert jobs["validate"]["timeout-minutes"] == 240
-    assert '--partition-key "${{ matrix.shard }}"' in audit["run"]
-    assert "--partition-keys-json '${{ needs.shards.outputs.matrix }}'" in audit["run"]
+    assert audit["env"]["SHADOW_SHARD"] == "${{ matrix.shard }}"
+    assert audit["env"]["AUDIT_PARTITION_KEYS_JSON"] == "${{ needs.shards.outputs.matrix }}"
+    # The run block reads these from the step environment, so bind each
+    # name to the expression it must carry.
+    assert audit["env"]["PYTHON_VERSION"] == "${{ inputs.python-version }}"
+    assert audit["env"]["EVENT_NAME"] == "${{ github.event_name }}"
+    assert audit["env"]["PR_BASE_SHA"] == "${{ github.event.pull_request.base.sha }}"
+    assert audit["env"]["PUSH_BEFORE_SHA"] == "${{ github.event.before }}"
+    assert 'python${PYTHON_VERSION}/site-packages"' in audit["run"]
+    assert '--partition-key "$SHADOW_SHARD"' in audit["run"]
+    assert '--partition-keys-json "$AUDIT_PARTITION_KEYS_JSON"' in audit["run"]
     complete = jobs["validate-complete"]
     assert complete["name"] == "validate"
     assert complete["needs"] == "validate"
@@ -6159,6 +6168,149 @@ def waiver_ratchet_source() -> str:
     source = block.split(marker, 1)[1]
     source = source.rsplit("\nPY", 1)[0]
     return textwrap.dedent(source)
+
+
+def run_waiver_growth_ratchet(
+    base_ledger: bytes, head_ledger: bytes, *, pending_staging: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Exercise the ordinary growth loop, without a release or verifier move."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        paths = [root / name for name in (
+            "base.yaml", "head.yaml", "base.toml", "head.toml", "changed", "audit"
+        )]
+        for ledger, pin, raw in zip(paths[:2], paths[2:4], (base_ledger, head_ledger)):
+            ledger.write_bytes(raw)
+            pin.write_text(
+                "[toolchain]\n"
+                f'validation_waiver_set_sha256 = "{hashlib.sha256(raw).hexdigest()}"\n'
+            )
+        changed = "known-validation-gaps.yaml\n.axiom/toolchain.toml\n"
+        if not pending_staging:
+            # A wider change cannot stage pending records, even with a
+            # digest-only companion whose bytes and digest are exact.
+            changed += "us/statutes/1.yaml\n"
+        paths[4].write_text(changed)
+        return subprocess.run(
+            [sys.executable, "-I", "-c", waiver_ratchet_source(), *map(str, paths)],
+            capture_output=True, text=True,
+        )
+
+
+def test_waiver_ratchet_rejects_invalid_ledger_schema() -> None:
+    valid = b"validate_failures: {}\n"
+    malformed = {
+        "duplicate root": b"validate_failures: {}\nvalidate_failures: {}\n",
+        "duplicate module": (
+            b"validate_failures:\n  us/one.yaml: {active: {owner: old}}\n"
+            b"  us/one.yaml: {active: {owner: new}}\n"
+        ),
+        "duplicate state": (
+            b"validate_failures:\n  us/one.yaml:\n"
+            b"    active: {owner: old}\n    active: {owner: new}\n"
+        ),
+        "duplicate metadata": (
+            b"validate_failures:\n  us/one.yaml:\n"
+            b"    active: {owner: old, owner: new}\n"
+        ),
+        "extra root key": valid + b"other: {}\n",
+        "missing root key": b"{}\n",
+        "non-mapping root": b"[]\n",
+        "non-mapping validate_failures": b"validate_failures: []\n",
+        "empty document": b"# no ledger\n",
+    }
+    failures = []
+    for label, ledger in malformed.items():
+        for side, ledgers in (("base", (ledger, valid)), ("head", (valid, ledger))):
+            result = run_waiver_growth_ratchet(*ledgers)
+            if result.returncode == 0 or "ValidationWaiverRatchetSchema:" not in result.stderr:
+                failures.append(f"{label} ({side}): {result.stderr.strip() or 'accepted'}")
+    assert not failures, "\n".join(failures)
+
+
+def test_waiver_ratchet_metadata_comparisons_are_type_strict() -> None:
+    import yaml
+
+    def ledger(state: str, rank: object) -> bytes:
+        return yaml.safe_dump({"validate_failures": {
+            "us/one.yaml": {state: {"nested": [rank]}}
+        }}).encode()
+
+    # Python equality conflates these three values. Test every pair in both
+    # unchanged-record and pending-consumption comparisons, including identity.
+    failures = []
+    for state in ("active", "pending"):
+        for i, old in enumerate((1, 1.0, True)):
+            for j, new in enumerate((1, 1.0, True)):
+                result = run_waiver_growth_ratchet(ledger(state, old), ledger("active", new))
+                if (result.returncode == 0) != (i == j) or (
+                    i != j and "ValidationWaiverRatchetGrowth:" not in result.stderr
+                ):
+                    failures.append(
+                        f"{state} {type(old).__name__} -> active {type(new).__name__}: "
+                        + (result.stderr.strip() or "accepted")
+                    )
+    assert not failures, "\n".join(failures)
+
+
+def test_waiver_ratchet_growth_entry_shape_property() -> None:
+    import yaml
+
+    active, pending, other = {"owner": "old"}, {"owner": "staged"}, {"owner": "new"}
+    shapes = {
+        "retired": None,
+        "empty": {},
+        "scalar": "not a mapping",
+        "null": {"active": None},
+        "old": {"active": active},
+        "consumed": {"active": pending},
+        "pending": {"pending": pending},
+        "new pending": {"pending": other},
+        "both": {"active": active, "pending": pending},
+        "staged": {"active": active, "pending": other},
+        "kept pending": {"active": pending, "pending": pending},
+        "changed pending": {"active": pending, "pending": other},
+    }
+
+    def ledger(shape: str) -> bytes:
+        entries = {"us/kept.yaml": {"active": active}}
+        if shape != "retired":
+            entries["us/one.yaml"] = shapes[shape]
+        return yaml.safe_dump({"validate_failures": entries}).encode()
+
+    # Exhaustive cross-product of head shapes, base entry state, and whether
+    # pending staging is sanctioned. The expectation is an explicit truth
+    # table rather than another implementation of the loop. The real restate
+    # branch is covered by test_ratchet_accepts_a_mechanical_verifier_restate
+    # in test_encoder_main_verifier_workflow.py.
+    ordinary = {
+        "retired": {"retired"},
+        "old": {"retired", "old"},
+        "pending": {"retired", "pending", "consumed"},
+        "both": {"retired", "old", "pending", "both", "consumed"},
+    }
+    sanctioned_pending = {
+        "retired": {"pending", "new pending"},
+        "old": {"pending", "new pending", "both", "staged"},
+        "pending": {"new pending"},
+        "both": {"new pending", "staged"},
+    }
+    failures = []
+    for base, accepted in ordinary.items():
+        for head in shapes:
+            for pending_staging in (False, True):
+                allowed = accepted | (sanctioned_pending[base] if pending_staging else set())
+                result = run_waiver_growth_ratchet(
+                    ledger(base), ledger(head), pending_staging=pending_staging,
+                )
+                if (result.returncode == 0) != (head in allowed) or (
+                    head not in allowed and "ValidationWaiverRatchetGrowth:" not in result.stderr
+                ):
+                    failures.append(
+                        f"{base} -> {head} (staging={pending_staging}): "
+                        + (result.stderr.strip() or "accepted")
+                    )
+    assert not failures, "\n".join(failures)
 
 
 def test_pending_waiver_requires_exact_digest_only_toolchain_companion() -> None:
@@ -7226,6 +7378,13 @@ _FREEZE_BASE_PRELUDE = (
 )
 
 
+def _waiver_ratchet_base_env(audit: dict, context: dict[str, str]) -> dict[str, str]:
+    return {
+        name: _rollback_rewind_event_expression(audit["env"][name], context)
+        for name in ("EVENT_NAME", "PR_BASE_SHA", "PUSH_BEFORE_SHA", "MERGE_GROUP_BASE_SHA", "EFFECTIVE_BASE")
+    }
+
+
 def _assert_rollback_rewind_preserves_unsupported_event_comparison_bases(event: str) -> None:
     """Execute all three real resolvers, preserving even legacy literal ref spellings."""
     import yaml
@@ -7237,7 +7396,7 @@ def _assert_rollback_rewind_preserves_unsupported_event_comparison_bases(event: 
     freeze_source = freeze["run"].split('head_ref = os.environ["GITHUB_SHA"]\n', 1)[1].split(
         "\nhead_raw = ", 1
     )[0]
-    audit_source = audit["run"][audit["run"].index('if [ "${{ github.event_name }}"'):].split(
+    audit_source = audit["run"][audit["run"].index('if [ "$EVENT_NAME"'):].split(
         '\nprotected_base=', 1
     )[0]
     with tempfile.TemporaryDirectory() as directory:
@@ -7265,10 +7424,7 @@ def _assert_rollback_rewind_preserves_unsupported_event_comparison_bases(event: 
                     "steps.rollback_rewind.outputs.effective_base": "f" * 40,
                 }
                 freeze_base = _rollback_rewind_event_expression(freeze["env"]["BASE_SHA"], context)
-                # The ratchet reads the queue base from env, never from an
-                # expression interpolated into the script.
-                group_env = _rollback_rewind_event_expression(audit["env"]["MERGE_GROUP_BASE_SHA"], context)
-                assert "github.event.merge_group" not in audit["run"]
+                audit_env = _waiver_ratchet_base_env(audit, context)
                 ordinary_freeze = pr_base or group_base or before
                 if not ordinary_freeze or ordinary_freeze == "0" * 40:
                     ordinary_freeze = head + "^"
@@ -7288,15 +7444,22 @@ def _assert_rollback_rewind_preserves_unsupported_event_comparison_bases(event: 
                     (guard, guard_base_ref_source(), "2" * 40 if event == "merge_group" else
                      before if before and before != "0" * 40 else parent),
                 ):
-                    for key, value in context.items():
-                        source = source.replace("${{ " + key + " }}", value)
+                    if consumer is audit:
+                        name = "comparison_base"
+                        env = audit_env
+                    else:
+                        name = "base_ref"
+                        for key, value in context.items():
+                            source = source.replace("${{ " + key + " }}", value)
+                        env = {
+                            "EFFECTIVE_BASE": _rollback_rewind_event_expression(guard["env"]["EFFECTIVE_BASE"], context),
+                            "MERGE_GROUP_BASE_SHA": audit_env["MERGE_GROUP_BASE_SHA"],
+                        }
                     assert "${{" not in source, source
-                    name = "comparison_base" if consumer is audit else "base_ref"
-                    effective = _rollback_rewind_event_expression(consumer["env"]["EFFECTIVE_BASE"], context)
                     result = subprocess.run(
                         ["bash", "-c", "set -euo pipefail\n" + source + '\nprintf %s "$' + name + '"\n'],
                         cwd=root,
-                        env={**os.environ, "EFFECTIVE_BASE": effective, "MERGE_GROUP_BASE_SHA": group_env},
+                        env={**os.environ, **env},
                         capture_output=True, text=True,
                     )
                     assert result.returncode == 0, (event, consumer["name"], result.stderr)
@@ -7322,7 +7485,7 @@ def test_merge_group_comparison_bases_use_the_queue_base_or_fail_closed() -> Non
     freeze_source = freeze["run"].split('head_ref = os.environ["GITHUB_SHA"]\n', 1)[1].split(
         "\nhead_raw = ", 1
     )[0]
-    audit_source = audit["run"][audit["run"].index('if [ "${{ github.event_name }}"'):].split(
+    audit_source = audit["run"][audit["run"].index('if [ "$EVENT_NAME"'):].split(
         '\nprotected_base=', 1
     )[0]
     assert freeze["env"]["EVENT_NAME"] == "${{ github.event_name }}"
@@ -7346,18 +7509,13 @@ def test_merge_group_comparison_bases_use_the_queue_base_or_fail_closed() -> Non
         )
 
     def audit_base(root: Path, group_base: str) -> subprocess.CompletedProcess:
-        source = audit_source
-        for key, value in context(group_base).items():
-            source = source.replace("${{ " + key + " }}", value)
-        assert "${{" not in source, source
-        effective = _rollback_rewind_event_expression(audit["env"]["EFFECTIVE_BASE"], context(group_base))
-        assert effective == ""
-        group_env = _rollback_rewind_event_expression(audit["env"]["MERGE_GROUP_BASE_SHA"], context(group_base))
-        assert group_env == group_base
+        env = _waiver_ratchet_base_env(audit, context(group_base))
+        assert env["EFFECTIVE_BASE"] == ""
+        assert env["MERGE_GROUP_BASE_SHA"] == group_base
         return subprocess.run(
-            ["bash", "-c", "set -euo pipefail\n" + source + '\nprintf %s "$comparison_base"\n'],
+            ["bash", "-c", "set -euo pipefail\n" + audit_source + '\nprintf %s "$comparison_base"\n'],
             cwd=root,
-            env={**os.environ, "EFFECTIVE_BASE": effective, "MERGE_GROUP_BASE_SHA": group_env},
+            env={**os.environ, **env},
             capture_output=True, text=True,
         )
 
@@ -7403,7 +7561,7 @@ def test_merge_group_ratchet_and_freeze_read_the_queue_base_tree() -> None:
     freeze = steps["Verify immutable retired-schema freeze"]
     # The ratchet step from its base resolver through the files it hands to
     # the ratchet: the protected waiver ledger and the changed paths.
-    audit_source = audit["run"][audit["run"].index('if [ "${{ github.event_name }}"'):].split(
+    audit_source = audit["run"][audit["run"].index('if [ "$EVENT_NAME"'):].split(
         "# waiver-ratchet-python-start", 1
     )[0]
     freeze_source = freeze["run"].split('head_ref = os.environ["GITHUB_SHA"]\n', 1)[1].split(
@@ -7440,12 +7598,8 @@ def test_merge_group_ratchet_and_freeze_read_the_queue_base_tree() -> None:
             "github.event.before": "",
             "steps.rollback_rewind.outputs.effective_base": "f" * 40,
         }
-        source = audit_source
-        for key, value in context.items():
-            source = source.replace("${{ " + key + " }}", value)
-        assert "${{" not in source, source
         result = subprocess.run(
-            ["bash", "-c", "set -euo pipefail\n" + source],
+            ["bash", "-c", "set -euo pipefail\n" + audit_source],
             cwd=root,
             env={
                 **os.environ,
@@ -7454,10 +7608,7 @@ def test_merge_group_ratchet_and_freeze_read_the_queue_base_tree() -> None:
                 "BOOTSTRAP_SHA256": "",
                 "MIGRATION_AUTHORIZED": "",
                 "MIGRATION_CANDIDATE": "",
-                "EFFECTIVE_BASE": _rollback_rewind_event_expression(audit["env"]["EFFECTIVE_BASE"], context),
-                "MERGE_GROUP_BASE_SHA": _rollback_rewind_event_expression(
-                    audit["env"]["MERGE_GROUP_BASE_SHA"], context
-                ),
+                **_waiver_ratchet_base_env(audit, context),
             },
             capture_output=True, text=True,
         )
@@ -8799,8 +8950,11 @@ def test_validation_waiver_audit_is_exhaustively_partitioned_across_matrix() -> 
 
     assert "matrix.shard == needs.shards.outputs.first" not in audit_step
     assert "needs.shards.outputs.first" not in audit_step
-    assert '--partition-key "${{ matrix.shard }}"' in audit_step
-    assert "--partition-keys-json '${{ needs.shards.outputs.matrix }}'" in audit_step
+    assert 'SHADOW_SHARD: ${{ matrix.shard }}' in audit_step
+    assert 'AUDIT_PARTITION_KEYS_JSON: ${{ needs.shards.outputs.matrix }}' in audit_step
+    assert '--partition-key "$SHADOW_SHARD"' in audit_step
+    assert '--partition-keys-json "$AUDIT_PARTITION_KEYS_JSON"' in audit_step
+    assert "${{" not in audit_step.split("\n        run: |", 1)[1]
     # rulespec-us names the worker count its legs run today (the encoder's
     # default on 4-CPU runners); no leg is singled out, because round-robin
     # partitions move the expensive tariff chapters between legs.
@@ -8949,12 +9103,6 @@ def run_waiver_audit_cli(
         supervisor.chmod(0o755)
         encoder.chmod(0o755)
         shell = shell.replace("/opt/axiom-verification", str(protected))
-        for expression, value in (
-            ("${{ inputs.python-version }}", "3.14"),
-            ("${{ matrix.shard }}", shard),
-            ("${{ needs.shards.outputs.matrix }}", '["uk", "uk-ashford"]'),
-        ):
-            shell = shell.replace(expression, value)
         assert "${{" not in shell
         env = {
             **os.environ,
@@ -8962,6 +9110,9 @@ def run_waiver_audit_cli(
             "GITHUB_WORKSPACE": str(workspace),
             "AXIOM_DEPENDENCY_ROOT": str(root / "dependencies with spaces"),
             "AXIOM_COMPOSE_REF": "",
+            "PYTHON_VERSION": "3.14",
+            "SHADOW_SHARD": shard,
+            "AUDIT_PARTITION_KEYS_JSON": '["uk", "uk-ashford"]',
             "PROTECTED_RUNTIME": str(protected),
             "AUDIT_CALLS": str(calls),
             "AUDIT_CAPABILITY": capability,
@@ -9548,6 +9699,9 @@ def main() -> None:
     test_release_object_fetch_retries_transient_failures_and_still_verifies_over_https()
     test_protected_base_placement_reruns_the_same_way_with_its_credentials()
     print("pinned corpus placement: 15 regression checks passed")
+    test_waiver_ratchet_rejects_invalid_ledger_schema()
+    test_waiver_ratchet_metadata_comparisons_are_type_strict()
+    test_waiver_ratchet_growth_entry_shape_property()
     test_release_pin_companion_requires_strict_retirement()
     test_release_pin_companion_accepts_exact_staged_consumption()
     run_rollback_rewind_tests()
