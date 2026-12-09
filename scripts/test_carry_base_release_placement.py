@@ -269,5 +269,44 @@ class Wiring(unittest.TestCase):
         )
 
 
+    def test_floor_only_change_never_places(self) -> None:
+        found = {step.get("name"): step for step in steps()}
+        run = found["Reject manual RuleSpec changes"]["run"]
+        place = run.index("carry-base-release-placement.py\" place")
+        guard = run.rindex('if [ "${ENCODER_FLOOR_ONLY:-false}" != "true" ]; then', 0, place)
+        self.assertNotIn("\n          fi\n", run[guard:place])
+        script = run[run.index("# carry-base-release-placement-start"):run.index("# carry-base-release-placement-end")]
+        for floor_only, placed in (("true", False), ("false", True), ("", True)):
+            probe = "python() { echo PLACED; }\nsudo() { :; }\n" + script
+            result = subprocess.run(
+                ["bash", "-c", "set -euo pipefail\n" + probe],
+                env={**os.environ, "ENCODER_FLOOR_ONLY": floor_only, "RUNNER_TEMP": "/nonexistent", "BASE_RULESPEC_ROOT": "b", "GITHUB_WORKSPACE": "h", "BASE_DEPENDENCY_ROOT": "bd", "AXIOM_DEPENDENCY_ROOT": "hd"},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual("PLACED" in result.stdout, placed, floor_only)
+
+
+    def test_removal_runs_when_a_record_exists_and_skips_without_one(self) -> None:
+        found = {step.get("name"): step for step in steps()}
+        run = found["Reject manual RuleSpec changes"]["run"]
+        script = run[run.index("# carry-base-release-removal-start"):run.index("# carry-base-release-removal-end")]
+        with tempfile.TemporaryDirectory() as tmp:
+            record = Path(tmp) / "record.json"
+            for exists in (True, False):
+                if exists:
+                    record.write_text("{}")
+                elif record.exists():
+                    record.unlink()
+                probe = "python() { echo REMOVED; }\nsudo() { :; }\n" + f'carry_record="{record}"\n' + script
+                result = subprocess.run(
+                    ["bash", "-c", "set -euo pipefail\n" + probe],
+                    env={**os.environ, "RUNNER_TEMP": tmp, "AXIOM_DEPENDENCY_ROOT": "hd"},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual("REMOVED" in result.stdout, exists)
+
+
 if __name__ == "__main__":
     unittest.main()

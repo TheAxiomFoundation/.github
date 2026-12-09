@@ -7308,19 +7308,26 @@ jobs:
           # when the head guard sees the protected base's release A. Place it
           # (no-op unless the protected base turns the carry on and the corpus
           # pin moves), run the head guard, then remove exactly what was placed.
+          # A floor-only change compares the PR workspace with itself
+          # (BASE_RULESPEC_ROOT is the workspace), so the switch would be read
+          # from the head: never place then.
           carry_record="$RUNNER_TEMP/carry-base-release-placed.json"
-          python -I "$RUNNER_TEMP/carry-base-release-placement.py" place \
-            "$BASE_RULESPEC_ROOT" "$GITHUB_WORKSPACE" \
-            "$BASE_DEPENDENCY_ROOT/axiom-corpus" "$AXIOM_DEPENDENCY_ROOT/axiom-corpus" "$carry_record"
-          sudo "$(command -v python)" -I /opt/axiom-dependency-integrity/check.py refresh-corpus
+          if [ "${ENCODER_FLOOR_ONLY:-false}" != "true" ]; then
+            python -I "$RUNNER_TEMP/carry-base-release-placement.py" place \
+              "$BASE_RULESPEC_ROOT" "$GITHUB_WORKSPACE" \
+              "$BASE_DEPENDENCY_ROOT/axiom-corpus" "$AXIOM_DEPENDENCY_ROOT/axiom-corpus" "$carry_record"
+            sudo "$(command -v python)" -I /opt/axiom-dependency-integrity/check.py refresh-corpus
+          fi
           # carry-base-release-placement-end
           head_status=0
           run_generated_guard /opt/axiom-verification "$GITHUB_WORKSPACE" "$AXIOM_DEPENDENCY_ROOT" "$GITHUB_SHA" --all --json \
             > "$RUNNER_TEMP/generated-guard-head.json" || head_status=$?
           # carry-base-release-removal-start
-          python -I "$RUNNER_TEMP/carry-base-release-placement.py" remove \
-            "$AXIOM_DEPENDENCY_ROOT/axiom-corpus" "$carry_record"
-          sudo "$(command -v python)" -I /opt/axiom-dependency-integrity/check.py refresh-corpus
+          if [ -f "$carry_record" ]; then
+            python -I "$RUNNER_TEMP/carry-base-release-placement.py" remove \
+              "$AXIOM_DEPENDENCY_ROOT/axiom-corpus" "$carry_record"
+            sudo "$(command -v python)" -I /opt/axiom-dependency-integrity/check.py refresh-corpus
+          fi
           # carry-base-release-removal-end
           python -I - "$RUNNER_TEMP/generated-guard-base.json" "$base_status" \
             "$RUNNER_TEMP/generated-guard-head.json" "$head_status" \
