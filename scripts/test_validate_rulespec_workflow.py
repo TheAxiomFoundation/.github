@@ -5148,6 +5148,13 @@ def test_import_selection_preserves_enforcement_wiring() -> None:
     assert jobs["validate"]["timeout-minutes"] == 240
     assert audit["env"]["SHADOW_SHARD"] == "${{ matrix.shard }}"
     assert audit["env"]["AUDIT_PARTITION_KEYS_JSON"] == "${{ needs.shards.outputs.matrix }}"
+    # The run block reads these from the step environment, so bind each
+    # name to the expression it must carry.
+    assert audit["env"]["PYTHON_VERSION"] == "${{ inputs.python-version }}"
+    assert audit["env"]["EVENT_NAME"] == "${{ github.event_name }}"
+    assert audit["env"]["PR_BASE_SHA"] == "${{ github.event.pull_request.base.sha }}"
+    assert audit["env"]["PUSH_BEFORE_SHA"] == "${{ github.event.before }}"
+    assert 'python${PYTHON_VERSION}/site-packages"' in audit["run"]
     assert '--partition-key "$SHADOW_SHARD"' in audit["run"]
     assert '--partition-keys-json "$AUDIT_PARTITION_KEYS_JSON"' in audit["run"]
     complete = jobs["validate-complete"]
