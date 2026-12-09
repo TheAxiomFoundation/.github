@@ -6836,6 +6836,232 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Stage the carry base-release placement
+        if: ${{ inputs.run-generated-guard && matrix.shard == needs.shards.outputs.first }}
+        shell: bash
+        # The corpus attestation carry (axiom-encode corpus_attestation_carry.py)
+        # reads the protected base's release A from the head guard's corpus
+        # root. "Reject manual RuleSpec changes" places A's release object and
+        # A-only provisions files there before the head guard and removes them
+        # after it. A separate file because one step script has a size limit.
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/carry-base-release-placement.py" <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import shutil
+          import sys
+          import tomllib
+          from pathlib import Path, PurePosixPath
+
+          # Corpus attestation carry (axiom-encode corpus_attestation_carry.py) reads
+          # the protected base's corpus release A from the head guard's corpus root:
+          # releases/<A>/<sha>.json and A's provisions files. The head corpus holds
+          # only the pinned release B, so without this placement the carry is never
+          # active in CI. This places A's release object and A-only provisions files
+          # from the protected-base corpus (already fetched, content-addressed and
+          # placed by "Prepare protected-base manifest audit") and records exactly what
+          # it created so that "remove" takes it away after the head guard.
+          #
+          # It never overwrites: a path that exists in the head corpus must already
+          # hold the same bytes, or the placement refuses. It authenticates nothing;
+          # the encoder verifies A's signature and every artifact digest itself.
+
+          SWITCH_KEY = "corpus_attestation_carry"
+          SWITCH_ON = "verified-carry"
+          PROVISIONS_PREFIX = "data/corpus/provisions/"
+          MAX_OBJECT_BYTES = 128 * 1024 * 1024
+
+
+          def refuse(reason):
+              raise SystemExit("CarryBaseReleasePlacement: " + reason)
+
+
+          def sha256_file(path):
+              digest = hashlib.sha256()
+              with open(path, "rb") as handle:
+                  for block in iter(lambda: handle.read(1 << 20), b""):
+                      digest.update(block)
+              return digest.hexdigest()
+
+
+          def regular_file(root, relative):
+              """root / relative when it is a regular file reached without symlinks."""
+              current = root
+              for part in PurePosixPath(relative).parts:
+                  current = current / part
+                  if current.is_symlink():
+                      refuse(f"symlink on the path {relative}")
+              if not current.is_file():
+                  return None
+              return current
+
+
+          def safe_relative(path):
+              if not isinstance(path, str) or not path or path.startswith("/") or "\\" in path:
+                  refuse(f"invalid artifact path {path!r}")
+              parts = PurePosixPath(path).parts
+              if any(part in ("", ".", "..") for part in parts):
+                  refuse(f"invalid artifact path {path!r}")
+              return path
+
+
+          def read_toml(path):
+              if path.is_symlink() or not path.is_file():
+                  return None
+              try:
+                  return tomllib.loads(path.read_text(encoding="utf-8"))
+              except (OSError, ValueError):
+                  refuse(f"cannot read {path.name}")
+
+
+          def release_pin(rules):
+              table = (read_toml(rules / ".axiom/toolchain.toml") or {}).get("toolchain", {})
+              name = table.get("axiom_corpus_release")
+              sha = table.get("axiom_corpus_release_content_sha256")
+              if not isinstance(name, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) is None:
+                  refuse("invalid corpus release name")
+              if not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{64}", sha) is None:
+                  refuse("invalid corpus release content sha256")
+              return name, sha
+
+
+          def make_parents(head_corpus, relative, created_dirs):
+              current = head_corpus
+              for part in PurePosixPath(relative).parts[:-1]:
+                  current = current / part
+                  if current.is_symlink():
+                      refuse(f"symlink on the path {relative}")
+                  if not current.exists():
+                      current.mkdir()
+                      created_dirs.append(str(current.relative_to(head_corpus)))
+                  elif not current.is_dir():
+                      refuse(f"not a directory on the path {relative}")
+
+
+          def place_file(source, head_corpus, relative, expected_sha, placed, created_dirs):
+              existing = regular_file(head_corpus, relative)
+              if existing is not None:
+                  if sha256_file(existing) != expected_sha:
+                      refuse(f"{relative} exists in the head corpus with other bytes")
+                  return
+              if (head_corpus / relative).exists():
+                  refuse(f"{relative} exists in the head corpus and is not a regular file")
+              make_parents(head_corpus, relative, created_dirs)
+              destination = head_corpus / relative
+              with open(source, "rb") as reader, open(destination, "xb") as writer:
+                  shutil.copyfileobj(reader, writer)
+              if sha256_file(destination) != expected_sha:
+                  destination.unlink()
+                  refuse(f"{relative} changed while it was copied")
+              placed.append({"path": relative, "sha256": expected_sha})
+
+
+          def place(base_rules, head_rules, base_corpus, head_corpus, record):
+              result = {"placed": [], "created_dirs": [], "reason": ""}
+
+              def finish(reason):
+                  result["reason"] = reason
+                  record.write_text(json.dumps(result, sort_keys=True) + "\n")
+                  print("Carry base-release placement: " + reason)
+
+              switch = (read_toml(base_rules / ".axiom/workflow-toolchain.toml") or {}).get(
+                  "workflow_toolchain", {}
+              ).get(SWITCH_KEY)
+              if switch != SWITCH_ON:
+                  return finish("the protected base does not turn the carry on; nothing placed")
+              base_release = release_pin(base_rules)
+              head_release = release_pin(head_rules)
+              if base_release == head_release:
+                  return finish("the change does not move the corpus pin; nothing placed")
+              name, sha = base_release
+              object_relative = f"releases/{name}/{sha}.json"
+              source = regular_file(base_corpus, object_relative)
+              if source is None:
+                  refuse("the protected-base corpus holds no release object for the base pin")
+              if source.stat().st_size > MAX_OBJECT_BYTES:
+                  refuse("the base release object is too large")
+              raw = source.read_bytes()
+              try:
+                  release = json.loads(raw)
+              except ValueError:
+                  refuse("the base release object is not JSON")
+              if not isinstance(release, dict) or not isinstance(release.get("content"), dict):
+                  refuse("the base release object has no content")
+              canonical = json.dumps(
+                  release["content"], sort_keys=True, separators=(",", ":"), ensure_ascii=True
+              ).encode()
+              if (
+                  release.get("release") != name
+                  or release.get("content_sha256") != sha
+                  or hashlib.sha256(canonical).hexdigest() != sha
+              ):
+                  refuse("the base release object does not match the base pin")
+              artifacts = release["content"].get("artifacts")
+              if not isinstance(artifacts, list):
+                  refuse("the base release object lists no artifacts")
+              placed, created_dirs = result["placed"], result["created_dirs"]
+              try:
+                  place_file(source, head_corpus, object_relative, hashlib.sha256(raw).hexdigest(), placed, created_dirs)
+                  missing = 0
+                  for artifact in artifacts:
+                      if not isinstance(artifact, dict) or artifact.get("artifact_class") != "provisions":
+                          continue
+                      relative = safe_relative(artifact.get("path"))
+                      if not relative.startswith(PROVISIONS_PREFIX):
+                          refuse(f"provisions artifact outside {PROVISIONS_PREFIX}: {relative}")
+                      expected = artifact.get("sha256")
+                      if not isinstance(expected, str) or re.fullmatch(r"[0-9a-f]{64}", expected) is None:
+                          refuse(f"invalid sha256 for {relative}")
+                      base_file = regular_file(base_corpus, relative)
+                      if base_file is None:
+                          # Not placed in the base corpus: the carry then cannot
+                          # resolve it and refuses those manifests itself.
+                          missing += 1
+                          continue
+                      if sha256_file(base_file) != expected:
+                          refuse(f"{relative} in the protected-base corpus does not match release {name}")
+                      place_file(base_file, head_corpus, relative, expected, placed, created_dirs)
+              except BaseException:
+                  record.write_text(json.dumps(result, sort_keys=True) + "\n")
+                  raise
+              finish(
+                  f"placed release {name} and {len(placed) - 1 if placed else 0} provisions file(s) "
+                  f"absent from the head corpus; {missing} base artifact(s) not available"
+              )
+
+
+          def remove(head_corpus, record):
+              if record.is_symlink() or not record.is_file():
+                  return
+              data = json.loads(record.read_text())
+              for item in reversed(data.get("placed", [])):
+                  relative = safe_relative(item["path"])
+                  path = regular_file(head_corpus, relative)
+                  if path is None:
+                      continue
+                  if sha256_file(path) != item["sha256"]:
+                      refuse(f"{relative} changed after placement")
+                  path.unlink()
+              for relative in reversed(data.get("created_dirs", [])):
+                  path = head_corpus / safe_relative(relative)
+                  if path.is_dir() and not path.is_symlink() and not any(path.iterdir()):
+                      path.rmdir()
+              record.unlink()
+              print(f"Carry base-release placement: removed {len(data.get('placed', []))} placed file(s)")
+
+
+          if __name__ == "__main__":
+              action = sys.argv[1] if len(sys.argv) > 1 else ""
+              if action == "place" and len(sys.argv) == 7:
+                  place(*(Path(arg) for arg in sys.argv[2:6]), Path(sys.argv[6]))
+              elif action == "remove" and len(sys.argv) == 4:
+                  remove(Path(sys.argv[2]), Path(sys.argv[3]))
+              else:
+                  refuse("usage: place BASE_RULES HEAD_RULES BASE_CORPUS HEAD_CORPUS RECORD | remove HEAD_CORPUS RECORD")
+          PY
       - name: Reject manual RuleSpec changes
         if: ${{ inputs.run-generated-guard && matrix.shard == needs.shards.outputs.first }}
         shell: bash
@@ -7077,9 +7303,25 @@ jobs:
           fi
           fi
           # encoder-floor-ratchet-end
+          # carry-base-release-placement-start
+          # A pin change can be admitted by the corpus attestation carry only
+          # when the head guard sees the protected base's release A. Place it
+          # (no-op unless the protected base turns the carry on and the corpus
+          # pin moves), run the head guard, then remove exactly what was placed.
+          carry_record="$RUNNER_TEMP/carry-base-release-placed.json"
+          python -I "$RUNNER_TEMP/carry-base-release-placement.py" place \
+            "$BASE_RULESPEC_ROOT" "$GITHUB_WORKSPACE" \
+            "$BASE_DEPENDENCY_ROOT/axiom-corpus" "$AXIOM_DEPENDENCY_ROOT/axiom-corpus" "$carry_record"
+          sudo "$(command -v python)" -I /opt/axiom-dependency-integrity/check.py refresh-corpus
+          # carry-base-release-placement-end
           head_status=0
           run_generated_guard /opt/axiom-verification "$GITHUB_WORKSPACE" "$AXIOM_DEPENDENCY_ROOT" "$GITHUB_SHA" --all --json \
             > "$RUNNER_TEMP/generated-guard-head.json" || head_status=$?
+          # carry-base-release-removal-start
+          python -I "$RUNNER_TEMP/carry-base-release-placement.py" remove \
+            "$AXIOM_DEPENDENCY_ROOT/axiom-corpus" "$carry_record"
+          sudo "$(command -v python)" -I /opt/axiom-dependency-integrity/check.py refresh-corpus
+          # carry-base-release-removal-end
           python -I - "$RUNNER_TEMP/generated-guard-base.json" "$base_status" \
             "$RUNNER_TEMP/generated-guard-head.json" "$head_status" \
             "$BASE_RULESPEC_ROOT" "$GITHUB_WORKSPACE" "$BASE_DEPENDENCY_ROOT" "$AXIOM_DEPENDENCY_ROOT" <<'PYRATCHET'
