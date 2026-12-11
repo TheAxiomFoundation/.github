@@ -6836,6 +6836,99 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Check staged re-pin manifest allowances
+        if: ${{ inputs.run-generated-guard && matrix.shard == needs.shards.outputs.first }}
+        shell: bash
+        env:
+          # Unsupported events retain each gate's original comparison base.
+          EFFECTIVE_BASE: ${{ (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && steps.rollback_rewind.outputs.effective_base || '' }}
+        run: |
+          set -euo pipefail
+          unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
+          python -I /opt/axiom-dependency-integrity/check.py verify
+
+          # The same comparison base as the generated guard (kept identical;
+          # scripts/test_repin_allowance_workflow.py compares the blocks).
+          # repin-allowance-base-ref-start
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base_ref="${{ github.event.pull_request.base.sha }}"
+          elif [ "${{ github.event_name }}" = "merge_group" ]; then
+            base_ref="${{ github.event.merge_group.base_sha }}"
+          elif [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            base_ref="${{ github.event.before }}"
+          else
+            # schedule and workflow_dispatch carry no base SHA. The supervised
+            # guard's trusted git wrapper accepts only HEAD, main, origin/main,
+            # or a full 40-hex commit (never HEAD~1), so resolve the parent to
+            # its exact commit here. Checkout uses fetch-depth: 0.
+            base_ref="$(git rev-parse --verify 'HEAD~1^{commit}')"
+          fi
+          if [[ ! "$base_ref" =~ ^[0-9a-f]{40}$ ]] || [ "$base_ref" = "0000000000000000000000000000000000000000" ]; then
+            echo "GeneratedGuardBaseRef: base ref must be an exact 40-hex commit, got '$base_ref'" >&2
+            exit 1
+          fi
+          # Only supported events receive the inline proof's output. Other
+          # events, including pull_request_target and merge_group, retain the
+          # original comparison base resolved above.
+          if [ -n "${EFFECTIVE_BASE:-}" ]; then
+            if [[ ! "$EFFECTIVE_BASE" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "GeneratedGuardBaseRef: effective base must be an exact commit" >&2
+              exit 1
+            fi
+            base_ref="$EFFECTIVE_BASE"
+          fi
+          # repin-allowance-base-ref-end
+
+          # repin-allowance-start
+          # Staged one-time manifest allowances of a corpus re-pin
+          # (axiom-encode repin-allowance). Both record files and toolchains
+          # are read from Git objects: the protected base at $base_ref and
+          # the validated commit. check-change keeps records immutable, lets a
+          # new record be staged only while its from_release is pinned (expiry
+          # within 30 days), reports a spent record as an outstanding debt
+          # (warning) that only the change replacing its manifest may clear,
+          # and fails every change after the expiry. The manifest audit
+          # ratchet below asks the same command which added issues the
+          # protected base's record admits.
+          allowance_path=".axiom/repin-manifest-allowances.yaml"
+          REPIN_ALLOWANCE_DIR="$RUNNER_TEMP/repin-allowance"
+          rm -rf "$REPIN_ALLOWANCE_DIR"
+          mkdir -p "$REPIN_ALLOWANCE_DIR"
+          cat > "$REPIN_ALLOWANCE_DIR/run.sh" <<RUNALLOWANCE
+          set -euo pipefail
+          python -I /opt/axiom-dependency-integrity/check.py verify
+          exec /opt/axiom-verification/axiom-encode-signing-supervisor \\
+            --trusted-signing-roots /opt/axiom-verification/signing-trust-roots.json \\
+            --trusted-python-runtime-root /opt/axiom-verification/python \\
+            --trusted-python-import-root "/opt/axiom-verification/python/lib/python${{ inputs.python-version }}/site-packages" \\
+            --trusted-python-package-root "/opt/axiom-verification/python/lib/python${{ inputs.python-version }}/site-packages/axiom_encode" \\
+            -- /opt/axiom-verification/axiom-encode repin-allowance "\$@"
+          RUNALLOWANCE
+          allowance_args=()
+          for side in base head; do
+            if [ "$side" = base ]; then revision="$base_ref"; else revision="$GITHUB_SHA"; fi
+            git -C "$GITHUB_WORKSPACE" show "$revision:.axiom/toolchain.toml" > "$REPIN_ALLOWANCE_DIR/$side-toolchain.toml"
+            entry="$(git -C "$GITHUB_WORKSPACE" ls-tree "$revision" -- "$allowance_path")"
+            if [ -z "$entry" ]; then
+              continue
+            fi
+            if [[ ! "$entry" =~ ^100644\ blob\  ]]; then
+              echo "::error::Re-pin allowance: $allowance_path must be a regular file" >&2
+              exit 1
+            fi
+            git -C "$GITHUB_WORKSPACE" show "$revision:$allowance_path" > "$REPIN_ALLOWANCE_DIR/$side.yaml"
+            allowance_args+=(--"$side"-allowances "$REPIN_ALLOWANCE_DIR/$side.yaml")
+          done
+          git -C "$GITHUB_WORKSPACE" diff --name-only -z --no-renames "$base_ref" "$GITHUB_SHA" \
+            | python -I -c 'import json, sys; print(json.dumps([p for p in sys.stdin.buffer.read().decode("utf-8").split("\0") if p]))' \
+            > "$REPIN_ALLOWANCE_DIR/changed.json"
+          if [ ${#allowance_args[@]} -gt 0 ]; then
+            bash "$REPIN_ALLOWANCE_DIR/run.sh" check-change "${allowance_args[@]}" \
+              --head-toolchain "$REPIN_ALLOWANCE_DIR/head-toolchain.toml" \
+              --changed-files-json "$REPIN_ALLOWANCE_DIR/changed.json"
+          fi
+          # repin-allowance-end
+
       - name: Stage the carry base-release placement
         if: ${{ inputs.run-generated-guard && matrix.shard == needs.shards.outputs.first }}
         shell: bash
@@ -7080,6 +7173,8 @@ jobs:
           BASE_ENCODER_REF: ${{ needs.shards.outputs.base_axiom_encode_ref }}
           HEAD_ENCODER_REF: ${{ needs.shards.outputs.verifier_encode_ref }}
           # Unsupported events retain each gate's original comparison base.
+          # Written by "Check staged re-pin manifest allowances"; read by the ratchet.
+          REPIN_ALLOWANCE_DIR: ${{ runner.temp }}/repin-allowance
           EFFECTIVE_BASE: ${{ (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && steps.rollback_rewind.outputs.effective_base || '' }}
         run: |
           set -euo pipefail
@@ -7389,6 +7484,55 @@ jobs:
           after = issue_set(sys.argv[3], sys.argv[4], sys.argv[6], sys.argv[8])
           inherited = after & before
           added = after - before
+
+          # repin-allowance-admission-start
+          # A record staged in the protected base (read from Git by the step
+          # above, never from the pull request) may admit exactly its listed
+          # issues of its manifest in the three-file re-pin it names. The
+          # encoder decides (axiom-encode repin-allowance admit); any failure
+          # admits nothing. Only single literal diagnostics are admissible.
+          def staged_allowance_admitted(added):
+              import os
+              import subprocess
+              directory = Path(os.environ.get("REPIN_ALLOWANCE_DIR", "/nonexistent"))
+              base_record = directory / "base.yaml"
+              if not added or not base_record.is_file() or base_record.is_symlink():
+                  return set()
+              literal = {key[0][1]: key for key in added if len(key) == 1 and key[0][0] == "literal"}
+              (directory / "added.json").write_text(json.dumps(sorted(literal)))
+              head_record = directory / "head.yaml"
+              command = [
+                  "bash", str(directory / "run.sh"), "admit",
+                  "--base-allowances", str(base_record),
+                  "--base-toolchain", str(directory / "base-toolchain.toml"),
+                  "--head-toolchain", str(directory / "head-toolchain.toml"),
+                  "--changed-files-json", str(directory / "changed.json"),
+                  "--added-issues-json", str(directory / "added.json"),
+              ]
+              if head_record.is_file() and not head_record.is_symlink():
+                  command += ["--head-allowances", str(head_record)]
+              result = subprocess.run(command, capture_output=True, text=True)
+              if result.returncode != 0:
+                  print("Re-pin allowance admission failed; nothing admitted:", result.stderr.strip(), file=sys.stderr)
+                  return set()
+              try:
+                  payload = json.loads(result.stdout)
+                  admitted = payload["admitted"]
+                  reasons = payload.get("reasons", [])
+              except (ValueError, KeyError, TypeError):
+                  print("Re-pin allowance admission returned no result; nothing admitted.", file=sys.stderr)
+                  return set()
+              for reason in reasons if isinstance(reasons, list) else []:
+                  print(f"Re-pin allowance: {reason}")
+              if not isinstance(admitted, list):
+                  return set()
+              chosen = {literal[text] for text in admitted if isinstance(text, str) and text in literal}
+              for key in sorted(chosen):
+                  print(f"Admitted by the staged re-pin allowance (open debt until the replacement lands): {key!r}")
+              return chosen
+
+          added -= staged_allowance_admitted(added)
+          # repin-allowance-admission-end
           print(f"Inherited manifest audit issues: {len(inherited)} (information)")
           for issue in sorted(inherited):
               print(f"  {issue!r}")

@@ -47,5 +47,7 @@ jobs:
         run: python scripts/test_pin_bump_manifest_workflow.py
       - name: Test the carry base-release placement
         run: python scripts/test_carry_base_release_placement.py
+      - name: Test the staged re-pin manifest allowance
+        run: python scripts/test_repin_allowance_workflow.py
       - name: Test locked protected site-packages
         run: python scripts/test_locked_site_packages_workflow.py
