@@ -24,6 +24,7 @@ WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/validate-rul
 STEP = "Reject manual RuleSpec changes"
 CHECK = "Check staged re-pin manifest allowances"
 RECORD = ".axiom/repin-manifest-allowances.yaml"
+MANIFEST_PATH = ".axiom/encoding-manifests/us/regulations/7-cfr/273/4.json"
 ISSUE = ".axiom/encoding-manifests/us/regulations/7-cfr/273/4.json source_attestation.row does not match"
 OTHER = ".axiom/encoding-manifests/us/regulations/7-cfr/273/4.json source_attestation.source_sha256 does not match"
 
@@ -98,7 +99,15 @@ class WorkflowShape(unittest.TestCase):
 class LifecycleBlock(unittest.TestCase):
     """Run the step's block in a scratch repository with a stub encoder."""
 
-    def run_block(self, base_record: bytes | None, head_record: bytes | None, *, symlink=False):
+    def run_block(
+        self,
+        base_record: bytes | None,
+        head_record: bytes | None,
+        *,
+        symlink=False,
+        event="pull_request",
+        manifest: bytes | None = None,
+    ):
         tmp = Path(tempfile.mkdtemp())
         repo = tmp / "repo"
         repo.mkdir()
@@ -113,6 +122,9 @@ class LifecycleBlock(unittest.TestCase):
         git(repo, "commit", "-qm", "base")
         base = git(repo, "rev-parse", "HEAD")
         (repo / ".axiom/toolchain.toml").write_text('[toolchain]\naxiom_corpus_release = "b"\n')
+        if manifest is not None:
+            (repo / MANIFEST_PATH).parent.mkdir(parents=True, exist_ok=True)
+            (repo / MANIFEST_PATH).write_bytes(manifest)
         if (repo / RECORD).exists():
             (repo / RECORD).unlink()
         if head_record is not None:
@@ -125,9 +137,13 @@ class LifecycleBlock(unittest.TestCase):
         head = git(repo, "rev-parse", "HEAD")
         block = between(step_run(CHECK), "# repin-allowance-start", "# repin-allowance-end")
         block = block.replace("${{ inputs.python-version }}", "3.13")
+        block = block.replace("${{ github.event_name }}", event)
+        self.assertNotIn("${{", block)
         script = (
             "set -euo pipefail\n"
-            f'bash() {{ printf "%s\\n" "$@" > "{tmp}/called"; }}\n'
+            f'bash() {{ if [ "$2" = manifests ]; then echo {MANIFEST_PATH}; '
+            f'printf "%s\\n" "$@" > "{tmp}/listed"; return; fi; '
+            f'printf "%s\\n" "$@" > "{tmp}/called"; }}\n'
             f'base_ref="{base}"\nGITHUB_SHA="{head}"\nGITHUB_WORKSPACE="{repo}"\nRUNNER_TEMP="{tmp}"\n' + block
         )
         result = subprocess.run(["/bin/bash", "-c", script], cwd=repo, capture_output=True, text=True)
@@ -164,6 +180,33 @@ class LifecycleBlock(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("must be a regular file", result.stderr)
 
+    def test_named_manifests_are_read_from_the_validated_commit(self) -> None:
+        tmp, result = self.run_block(b"base\n", b"head\n", manifest=b"stale manifest\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        folder = tmp / "repin-allowance"
+        self.assertEqual((folder / "head-manifests" / MANIFEST_PATH).read_bytes(), b"stale manifest\n")
+        listed = (tmp / "listed").read_text().split("\n")
+        self.assertEqual(listed[1], "manifests")
+        self.assertIn(str(folder / "base.yaml"), listed)
+        called = (tmp / "called").read_text().split("\n")
+        self.assertIn("--base-toolchain", called)
+        self.assertIn("--head-manifest-root", called)
+
+    def test_an_absent_manifest_is_not_invented(self) -> None:
+        tmp, result = self.run_block(b"base\n", b"head\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((tmp / "repin-allowance" / "head-manifests" / MANIFEST_PATH).exists())
+
+    def test_pull_request_target_with_a_record_is_refused(self) -> None:
+        _tmp, result = self.run_block(b"base\n", b"head\n", event="pull_request_target")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pull_request_target", result.stderr)
+
+    def test_pull_request_target_without_a_record_is_untouched(self) -> None:
+        tmp, result = self.run_block(None, None, event="pull_request_target")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((tmp / "called").exists())
+
 
 class RatchetAdmission(unittest.TestCase):
     """Run the ratchet's Python with a stub encoder command."""
@@ -196,6 +239,7 @@ class RatchetAdmission(unittest.TestCase):
         self.assertEqual(json.loads((tmp / "repin-allowance/added.json").read_text()), [ISSUE])
         argv = (tmp / "argv").read_text().split("\n")
         self.assertEqual(argv[0], "admit")
+        self.assertIn("--head-manifest-root", argv)
 
     def test_an_issue_the_encoder_does_not_admit_fails(self) -> None:
         _tmp, result = self.run_ratchet([ISSUE, OTHER], [ISSUE])
@@ -211,6 +255,7 @@ class RatchetAdmission(unittest.TestCase):
         _tmp, result = self.run_ratchet([ISSUE], [ISSUE], encoder_status=2)
         self.assertEqual(result.returncode, 1)
         self.assertIn("nothing admitted", result.stderr)
+        self.assertIn("merge group of one", result.stderr)
 
     def test_an_unparseable_encoder_answer_admits_nothing(self) -> None:
         _tmp, result = self.run_ratchet([ISSUE], [ISSUE], encoder_out="not json")

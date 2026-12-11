@@ -6881,15 +6881,13 @@ jobs:
 
           # repin-allowance-start
           # Staged one-time manifest allowances of a corpus re-pin
-          # (axiom-encode repin-allowance). Both record files and toolchains
-          # are read from Git objects: the protected base at $base_ref and
-          # the validated commit. check-change keeps records immutable, lets a
-          # new record be staged only while its from_release is pinned (expiry
-          # within 30 days), reports a spent record as an outstanding debt
-          # (warning) that only the change replacing its manifest may clear,
-          # and fails every change after the expiry. The manifest audit
-          # ratchet below asks the same command which added issues the
-          # protected base's record admits.
+          # (axiom-encode repin-allowance). Record files, toolchains and the
+          # named manifests are read from Git objects: the protected base at
+          # $base_ref and the validated commit. check-change enforces the
+          # record lifecycle (staging, immutability with one guarded renewal,
+          # visible debt, clearing once the manifest is replaced, no pin move
+          # back, failure after expiry). The manifest audit ratchet asks the
+          # same command which added issues the protected base's record admits.
           allowance_path=".axiom/repin-manifest-allowances.yaml"
           REPIN_ALLOWANCE_DIR="$RUNNER_TEMP/repin-allowance"
           rm -rf "$REPIN_ALLOWANCE_DIR"
@@ -6919,13 +6917,39 @@ jobs:
             git -C "$GITHUB_WORKSPACE" show "$revision:$allowance_path" > "$REPIN_ALLOWANCE_DIR/$side.yaml"
             allowance_args+=(--"$side"-allowances "$REPIN_ALLOWANCE_DIR/$side.yaml")
           done
+          if [ ${#allowance_args[@]} -gt 0 ] && [ "${{ github.event_name }}" = "pull_request_target" ]; then
+            # The checked-out commit of pull_request_target is not the
+            # validated head; a record is never evaluated there.
+            echo "::error::Re-pin allowance: pull_request_target cannot evaluate re-pin allowance records" >&2
+            exit 1
+          fi
+          mkdir -p "$REPIN_ALLOWANCE_DIR/head-manifests"
+          if [ ${#allowance_args[@]} -gt 0 ]; then
+            manifest_args=()
+            for side in base head; do
+              if [ -f "$REPIN_ALLOWANCE_DIR/$side.yaml" ]; then
+                manifest_args+=(--allowances "$REPIN_ALLOWANCE_DIR/$side.yaml")
+              fi
+            done
+            # Exact paths, validated by the encoder's parser.
+            bash "$REPIN_ALLOWANCE_DIR/run.sh" manifests "${manifest_args[@]}" > "$REPIN_ALLOWANCE_DIR/manifests.txt"
+            while IFS= read -r manifest; do
+              [ -n "$manifest" ] || continue
+              entry="$(git -C "$GITHUB_WORKSPACE" ls-tree "$GITHUB_SHA" -- "$manifest")"
+              if [[ "$entry" =~ ^100644\ blob\  ]]; then
+                mkdir -p "$REPIN_ALLOWANCE_DIR/head-manifests/$(dirname "$manifest")"
+                git -C "$GITHUB_WORKSPACE" show "$GITHUB_SHA:$manifest" > "$REPIN_ALLOWANCE_DIR/head-manifests/$manifest"
+              fi
+            done < "$REPIN_ALLOWANCE_DIR/manifests.txt"
+          fi
           git -C "$GITHUB_WORKSPACE" diff --name-only -z --no-renames "$base_ref" "$GITHUB_SHA" \
             | python -I -c 'import json, sys; print(json.dumps([p for p in sys.stdin.buffer.read().decode("utf-8").split("\0") if p]))' \
             > "$REPIN_ALLOWANCE_DIR/changed.json"
           if [ ${#allowance_args[@]} -gt 0 ]; then
             bash "$REPIN_ALLOWANCE_DIR/run.sh" check-change "${allowance_args[@]}" \
+              --base-toolchain "$REPIN_ALLOWANCE_DIR/base-toolchain.toml" \
               --head-toolchain "$REPIN_ALLOWANCE_DIR/head-toolchain.toml" \
-              --changed-files-json "$REPIN_ALLOWANCE_DIR/changed.json"
+              --head-manifest-root "$REPIN_ALLOWANCE_DIR/head-manifests"
           fi
           # repin-allowance-end
 
@@ -7508,12 +7532,14 @@ jobs:
                   "--head-toolchain", str(directory / "head-toolchain.toml"),
                   "--changed-files-json", str(directory / "changed.json"),
                   "--added-issues-json", str(directory / "added.json"),
+                  "--head-manifest-root", str(directory / "head-manifests"),
               ]
               if head_record.is_file() and not head_record.is_symlink():
                   command += ["--head-allowances", str(head_record)]
               result = subprocess.run(command, capture_output=True, text=True)
               if result.returncode != 0:
                   print("Re-pin allowance admission failed; nothing admitted:", result.stderr.strip(), file=sys.stderr)
+                  print("A re-pin with a staged allowance must be a merge group of one: only its three files may change.", file=sys.stderr)
                   return set()
               try:
                   payload = json.loads(result.stdout)
