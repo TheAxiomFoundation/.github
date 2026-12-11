@@ -25,6 +25,8 @@ STEP = "Reject manual RuleSpec changes"
 CHECK = "Check staged re-pin manifest allowances"
 RECORD = ".axiom/repin-manifest-allowances.yaml"
 MANIFEST_PATH = ".axiom/encoding-manifests/us/regulations/7-cfr/273/4.json"
+# sha256 of rulespec-us .axiom/repin-manifest-allowances.yaml (7 CFR 273.4).
+LISTED = "940ecdf849bf8bcf510995ab8fa03b65f7a2b8dc6eb67875e4ca08e366142b44"
 ISSUE = ".axiom/encoding-manifests/us/regulations/7-cfr/273/4.json source_attestation.row does not match"
 OTHER = ".axiom/encoding-manifests/us/regulations/7-cfr/273/4.json source_attestation.source_sha256 does not match"
 
@@ -211,7 +213,16 @@ class LifecycleBlock(unittest.TestCase):
 class RatchetAdmission(unittest.TestCase):
     """Run the ratchet's Python with a stub encoder command."""
 
-    def run_ratchet(self, added, admitted, *, base_record=True, encoder_status=0, encoder_out=None):
+    def run_ratchet(
+        self,
+        added,
+        admitted,
+        *,
+        base_record=True,
+        encoder_status=0,
+        encoder_out=None,
+        listed=LISTED,
+    ):
         tmp = Path(tempfile.mkdtemp())
         folder = tmp / "repin-allowance"
         folder.mkdir()
@@ -228,7 +239,7 @@ class RatchetAdmission(unittest.TestCase):
             [sys.executable, "-I", "-", str(tmp / "base.json"), "0", str(tmp / "head.json"),
              "1" if added else "0", "/base", "/head", "/bdeps", "/hdeps"],
             input=ratchet_script(), capture_output=True, text=True,
-            env={**os.environ, "REPIN_ALLOWANCE_DIR": str(folder)},
+            env={**os.environ, "REPIN_ALLOWANCE_DIR": str(folder), "REPIN_ALLOWANCE_RECORD_SHA256S": listed},
         )  # fmt: skip
         return tmp, result
 
@@ -240,6 +251,7 @@ class RatchetAdmission(unittest.TestCase):
         argv = (tmp / "argv").read_text().split("\n")
         self.assertEqual(argv[0], "admit")
         self.assertIn("--head-manifest-root", argv)
+        self.assertEqual(argv[argv.index("--allowed-record-sha256") + 1], LISTED)
 
     def test_an_issue_the_encoder_does_not_admit_fails(self) -> None:
         _tmp, result = self.run_ratchet([ISSUE, OTHER], [ISSUE])
@@ -270,6 +282,16 @@ class RatchetAdmission(unittest.TestCase):
         tmp, result = self.run_ratchet([issue], [issue])
         self.assertEqual(result.returncode, 1)
         self.assertEqual(json.loads((tmp / "repin-allowance/added.json").read_text()), [])
+
+    def test_without_a_listed_digest_nothing_is_admitted(self) -> None:
+        for listed in ("", "not-a-digest", LISTED + " zz"):
+            tmp, result = self.run_ratchet([ISSUE], [ISSUE], listed=listed)
+            self.assertEqual(result.returncode, 1)
+            self.assertFalse((tmp / "argv").exists())
+
+    def test_the_listed_digest_is_the_real_record(self) -> None:
+        env = step(STEP)["env"]["REPIN_ALLOWANCE_RECORD_SHA256S"]
+        self.assertEqual(env.split(), [LISTED])
 
     def test_no_new_issue_never_calls_the_encoder(self) -> None:
         tmp, result = self.run_ratchet([], [])

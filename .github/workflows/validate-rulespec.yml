@@ -7199,6 +7199,12 @@ jobs:
           # Unsupported events retain each gate's original comparison base.
           # Written by "Check staged re-pin manifest allowances"; read by the ratchet.
           REPIN_ALLOWANCE_DIR: ${{ runner.temp }}/repin-allowance
+          # The only re-pin allowance record files the ratchet may honour, by
+          # sha256 of the whole file (one record per file). Adding one takes a
+          # reviewed change here plus a validator-ref move in the RuleSpec
+          # repository. 940ecdf8...: rulespec-us, 7 CFR 273.4, re-pin to
+          # us-rulespec-2026-12-09-co-ccap-mn-msa, expires 2027-01-10.
+          REPIN_ALLOWANCE_RECORD_SHA256S: "940ecdf849bf8bcf510995ab8fa03b65f7a2b8dc6eb67875e4ca08e366142b44"
           EFFECTIVE_BASE: ${{ (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && steps.rollback_rewind.outputs.effective_base || '' }}
         run: |
           set -euo pipefail
@@ -7536,6 +7542,12 @@ jobs:
               ]
               if head_record.is_file() and not head_record.is_symlink():
                   command += ["--head-allowances", str(head_record)]
+              listed = os.environ.get("REPIN_ALLOWANCE_RECORD_SHA256S", "").split()
+              if not listed or any(re.fullmatch(r"[0-9a-f]{64}", digest) is None for digest in listed):
+                  print("Re-pin allowance: no valid listed record digest; nothing admitted.", file=sys.stderr)
+                  return set()
+              for digest in listed:
+                  command += ["--allowed-record-sha256", digest]
               result = subprocess.run(command, capture_output=True, text=True)
               if result.returncode != 0:
                   print("Re-pin allowance admission failed; nothing admitted:", result.stderr.strip(), file=sys.stderr)
