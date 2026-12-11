@@ -4,7 +4,7 @@
 
 | Lane | Last main commit | Open PRs | Corpus release | Encoder ref | Repository Checks |
 | --- | --- | ---: | --- | --- | --- |
-| [us](https://github.com/TheAxiomFoundation/rulespec-us) | 2026-12-09 — Merge pull request #3546 from TheAxiomFoundation/hub/money-atom-ratchet | 333 | us-rulespec-2026-10-29-ecfr-section-text | ${{ | success |
+| [us](https://github.com/TheAxiomFoundation/rulespec-us) | 2026-12-10 — Merge pull request #3550 from TheAxiomFoundation/train/2026-12-09-reviewed | 223 | us-rulespec-2026-10-29-ecfr-section-text | ${{ | queued |
 | [nz](https://github.com/TheAxiomFoundation/rulespec-nz) | 2026-12-09 — Merge pull request #217 from TheAxiomFoundation/nzhub/fg-reg55-candidate | 23 | nz-rulespec-2026-10-23-amendment-markers | fa0da5e834214052cc8d9d381e25ff409dd1062f | success |
 | [uk](https://github.com/TheAxiomFoundation/rulespec-uk) | 2026-12-08 — Merge pull request #543 from TheAxiomFoundation/axiom/signed-backfill-uk-43062073363-1 | 38 | uk-rulespec-2026-11-02-uc-retirement-pension-income | fa0da5e834214052cc8d9d381e25ff409dd1062f | failure |
 | [be](https://github.com/TheAxiomFoundation/rulespec-be) | 2026-12-02 — Merge pull request #152 from TheAxiomFoundation/openfisca-parameter-export | 3 | be-rulespec-2026-07-10 | b9d376684cfb5e86202daa3451b8fc716703ed19 | success |
