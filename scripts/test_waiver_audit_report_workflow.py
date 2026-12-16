@@ -135,10 +135,78 @@ def test_partial_and_empty_output_keep_the_audit_status() -> None:
             assert run["files"]["audit.json"] == stdout
 
 
-def test_output_printed_before_the_audit_dies_is_already_on_standard_output() -> None:
-    run = run_block(0, audit='cat "$RUNNER_TEMP/out.txt"; kill -TERM $$; sleep 5')
-    assert run["result"].returncode != 0
-    assert run["result"].stdout == REPORT
+def start_block(root: Path, audit: str) -> subprocess.Popen:
+    prelude = (
+        "set -euo pipefail\n"
+        "partition_args=(--p k); restate_args=(--r); shadow_args=(--s v)\n"
+        "protected_base=p; audit_changed_paths=c\n"
+        f"run_waiver_audit() {{ {audit}; }}\n"
+    )
+    return subprocess.Popen(
+        [BASH, "-c", prelude + block()],
+        env={
+            "PATH": "/usr/bin:/bin",
+            "RUNNER_TEMP": str(root),
+            "GITHUB_WORKSPACE": "w",
+            "AXIOM_DEPENDENCY_ROOT": "d",
+            "EVENT_NAME": "pull_request",
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+
+
+def test_output_reaches_standard_output_while_the_audit_still_runs() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        gate = root / "gate"
+        process = start_block(
+            root, f'echo first; while [ ! -e "{gate}" ]; do sleep 0.05; done; echo second; return 41'
+        )
+        try:
+            # The audit cannot end before the gate exists, so this line is live.
+            assert process.stdout.readline() == "first\n"
+            assert process.poll() is None
+            gate.write_text("")
+            rest, _ = process.communicate(timeout=30)
+        finally:
+            if process.poll() is None:
+                process.kill()
+        assert rest == "second\n" and process.returncode == 41
+        assert (root / "waiver-audit-report/audit.json").read_text() == "first\nsecond\n"
+
+
+def test_output_before_the_step_is_killed_is_already_on_standard_output() -> None:
+    import os
+    import signal
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        process = start_block(root, "echo first; sleep 60")
+        try:
+            assert process.stdout.readline() == "first\n"
+            # The whole process tree of the step, as a step timeout ends it.
+            os.killpg(process.pid, signal.SIGKILL)
+            process.communicate(timeout=30)
+        finally:
+            if process.poll() is None:
+                process.kill()
+        assert process.returncode != 0
+
+
+def test_a_report_file_that_cannot_be_opened_changes_nothing() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        folder = root / "waiver-audit-report"
+        folder.mkdir()
+        # A directory where the report file must be: tee cannot open it.
+        (folder / "audit.json").mkdir()
+        for status in (0, 41):
+            process = start_block(root, f"echo report; return {status}")
+            out, _ = process.communicate(timeout=30)
+            assert out == "report\n" and process.returncode == status
 
 
 def test_empty_argument_arrays_pass_no_argument() -> None:
@@ -181,7 +249,7 @@ def test_the_upload_never_gates_and_keeps_clear_of_the_shadow_collector() -> Non
     upload = step(UPLOAD)
     assert upload["if"] == "${{ always() && github.event_name == 'pull_request' }}"
     assert upload["continue-on-error"] is True
-    assert upload["timeout-minutes"] == 5
+    assert upload["timeout-minutes"] == 2
     assert "run" not in upload
     assert upload["uses"].startswith("actions/upload-artifact@") and len(upload["uses"].split("@")[1]) == 40
     assert upload["with"] == {
