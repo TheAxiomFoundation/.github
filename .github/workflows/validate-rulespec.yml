@@ -67,6 +67,18 @@ on:
         required: false
         type: number
         default: 1
+      leg-start-order:
+        description: >-
+          Optional space-separated shard names to start first, in this order.
+          It changes only the order of the validation matrix, so that the
+          longest legs do not wait behind max-parallel shorter ones. It never
+          adds or removes a leg: a name that is not a selected shard is
+          ignored, and every other selected shard follows in its usual order.
+          The first-shard steps and the waiver audit partition do not depend
+          on this order.
+        required: false
+        type: string
+        default: ""
       import-aware-selection:
         description: >-
           Opt in to PR jurisdiction selection using base and head module
@@ -2282,6 +2294,7 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
           HEAD_SHA: ${{ github.sha }}
           IMPORT_AWARE_SELECTION: ${{ inputs.import-aware-selection }}
+          LEG_START_ORDER: ${{ inputs.leg-start-order }}
           VERIFIER_SCOPE_DROP: ${{ steps.verifier_scope.outputs.scope_drop }}
           VERIFIER_SCOPE_ADD: ${{ steps.verifier_scope.outputs.scope_add }}
           DRIFT_TARGETS: ${{ inputs.drift-targets }}
@@ -3565,7 +3578,25 @@ jobs:
               echo "caller-roots-mode=$roots_mode"
             } >> "$GITHUB_OUTPUT"
           fi
-          matrix=$(printf '%s\n' "${shards[@]}" | python3 -I -c 'import json,sys; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')
+          # Order only: the named legs start first. The set of legs is
+          # unchanged (checked below), `first` stays ${shards[0]}, and the
+          # waiver audit sorts its partition keys itself.
+          matrix=$(printf '%s\n' "${shards[@]}" | LEG_START_ORDER="$LEG_START_ORDER" python3 -I -c '
+          import json, os, re, sys
+          shards = [l.strip() for l in sys.stdin if l.strip()]
+          raw = os.environ.get("LEG_START_ORDER", "")
+          names = raw.split()
+          if any(re.fullmatch(r"[A-Za-z0-9_.-]+", name) is None for name in names):
+              raise SystemExit("leg-start-order must hold shard names separated by spaces")
+          if len(set(names)) != len(names):
+              raise SystemExit("leg-start-order must not repeat a shard name")
+          present = set(shards)
+          head = [name for name in names if name in present]
+          ordered = head + [shard for shard in shards if shard not in set(head)]
+          if sorted(ordered) != sorted(shards) or len(ordered) != len(shards):
+              raise SystemExit("leg-start-order changed the set of legs")
+          print(json.dumps(ordered))
+          ')
           {
             echo "matrix=$matrix"
             echo "first=${shards[0]}"
