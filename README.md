@@ -70,6 +70,10 @@ accept the flag. A bootstrap repository with no content yet leaves it off. A
 pull request that only adds or changes this input runs this step in
 `full-caller-inputs` mode.
 
+Every other pull request runs the changed-file step, which makes the same two
+checks on the modules it changes. A changed module that defines outputs but is
+missing from the classifier's report fails.
+
 Pin the reusable workflow itself by commit SHA. The workflow accepts no mutable
 dependency refs: each dependency input must be a full commit SHA, and the
 checked-out commit must be an ancestor of that repository's remotely advertised

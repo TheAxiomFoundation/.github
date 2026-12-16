@@ -353,21 +353,30 @@ def test_belgium_remains_skipped() -> None:
         assert result.status == 0 and "skipped for Belgium" in result.stdout
 
 
+def step_condition(step: str) -> str:
+    return re.search(r"if: \$\{\{ (.+) \}\}\n", step).group(1)
+
+
 def test_gate_wiring_matches_the_push_gate() -> None:
     assert '--root "$GITHUB_WORKSPACE" \\\n            --json > "$coverage_json"' in GATE_STEP
-    assert (
-        "if: ${{ github.event_name == 'pull_request' && "
-        "steps.validation_targets.outputs.mode != 'full-toolchain-bump' }}"
-    ) in GATE_STEP
-    push = step_source(WORKFLOW_TEXT, PUSH_STEP, "Checkout changed-file oracle coverage classifier")
-    assert (
-        "if: ${{ github.event_name != 'pull_request' || "
-        "steps.validation_targets.outputs.mode == 'full-toolchain-bump' }}"
-    ) in push
+    push = step_source(WORKFLOW_TEXT, PUSH_STEP, "Reserve oracle coverage staging directory")
+    # Every run goes through exactly one of the two gates.
+    mode = "steps.validation_targets.outputs.mode"
+    assert step_condition(GATE_STEP) == (
+        f"github.event_name == 'pull_request' && {mode} != 'full-toolchain-bump' "
+        f"&& {mode} != 'full-caller-inputs'"
+    )
+    assert step_condition(push) == (
+        f"github.event_name != 'pull_request' || {mode} == 'full-toolchain-bump' "
+        f"|| {mode} == 'full-caller-inputs'"
+    )
     assert '--root "$GITHUB_WORKSPACE"' in push
     # The changed-file gate enforces exactly the push gate's statuses. Adding
     # a --fail-on flag to the push gate must come with the matching check here.
+    # --fail-on-empty is the caller's choice for a whole repository; here a
+    # changed module that matches no report item already fails.
     assert set(re.findall(r"--fail-on-[a-z-]+", push)) == {
+        "--fail-on-empty",
         "--fail-on-unmapped",
         "--fail-on-untested-comparable",
     }
