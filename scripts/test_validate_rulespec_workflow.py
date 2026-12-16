@@ -9219,7 +9219,7 @@ def test_validation_jobs_are_bounded_in_time_and_parallelism() -> None:
         strategy = validate["strategy"]
         # Only the current workflow runs the partitioned waiver ratchet,
         # whose 210-minute step sets its job limit.
-        assert validate["timeout-minutes"] == {WORKFLOW: 240, legacy: 180}[path], path.name
+        assert validate["timeout-minutes"] == {WORKFLOW: 242, legacy: 180}[path], path.name
         assert strategy["fail-fast"] is False, path.name
         assert strategy["max-parallel"] == 20, path.name
         # Two concurrent runs of one repository must leave hosted runners for
