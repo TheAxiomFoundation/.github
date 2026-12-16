@@ -449,6 +449,7 @@ class EarlierReleaseObjects(Placement):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("0 earlier release object(s) available", result.stdout)
         self.assertIn("placed release release-a and 1 provisions file(s)", result.stdout)
+        self.assertTrue(Path(str(self.record) + ".placed").is_file())
         result = self.run_script("remove", str(self.head_corpus), str(self.record))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.head_corpus / "releases/release-r").read_bytes(), b"in the way")
@@ -458,6 +459,45 @@ class EarlierReleaseObjects(Placement):
         result = self.place()
         self.assertIn("placed release release-a and 1 provisions file(s)", result.stdout)
         self.assertIn("1 earlier release object(s) available", result.stdout)
+
+    def test_a_directory_made_for_an_object_that_was_left_out_sets_the_marker(self) -> None:
+        """Nothing is placed, but a directory was made: the integrity refresh must run."""
+        for path, data in A_FILES.items():
+            target = self.head_corpus / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        obj = self.head_corpus / f"releases/release-a/{self.a_sha}.json"
+        obj.parent.mkdir(parents=True)
+        obj.write_bytes(self.a_raw)
+        self.add("release-r", *earlier_object("release-r"))
+        # The copy of the earlier object fails after its directory was made.
+        source = self.script.read_text()
+        lines = source.splitlines(keepends=True)
+        at = [i for i, line in enumerate(lines) if line.strip() == "shutil.copyfileobj(reader, writer)"]
+        self.assertEqual(len(at), 1)
+        indent = lines[at[0]][: len(lines[at[0]]) - len(lines[at[0]].lstrip())]
+        lines[at[0]:at[0]] = [
+            f"{indent}if 'release-r' in relative:\n",
+            f"{indent}    raise OSError('disk')\n",
+        ]
+        broken = self.root / "runner" / "broken-placement.py"
+        broken.write_text("".join(lines))
+        base = rules(self.root / "base-rules", "release-a", self.a_sha, "verified-carry")
+        head = rules(self.root / "head-rules", "release-b", "b" * 64, "verified-carry")
+        result = subprocess.run(
+            [sys.executable, "-I", str(broken), "place", str(base), str(head),
+             str(self.base_corpus), str(self.head_corpus), str(self.record)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("0 earlier release object(s) available", result.stdout)
+        record = json.loads(self.record.read_text())
+        self.assertEqual(record["placed"], [])
+        self.assertEqual(record["created_dirs"], ["releases/release-r"])
+        self.assertTrue(Path(str(self.record) + ".placed").is_file())
+        result = self.run_script("remove", str(self.head_corpus), str(self.record))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.head_corpus / "releases/release-r").exists())
 
     def test_a_head_path_with_the_same_bytes_counts_and_is_not_removed(self) -> None:
         raw, sha = earlier_object("release-r")
@@ -563,10 +603,11 @@ class EarlierReleaseFetch(unittest.TestCase):
         namespace = {
             "json": json, "os": os, "re": re, "sys": sys, "Path": Path, "hashlib": hashlib,
             "tempfile": tempfile, "subprocess": fake, "registry": registry,
-            "command": ["curl", "--retry", "5", "--retry-all-errors"],
+            "command": ["curl", "--retry", "5", "--retry-all-errors", "--header", "apikey: SECRET-KEY-VALUE"],
             "repo": self.rules, "corpus": self.corpus, "base_pin": ("release-a", "a" * 64),
         }
         exec(audit_block("# carry-earlier-release-fetch-start", "# carry-earlier-release-fetch-end"), namespace)
+        self.namespace = namespace
         environment = {"RELEASE_BASE_URL": "https://example.invalid", "BASE_CORPUS_REF": "2" * 40,
                        "GITHUB_STEP_SUMMARY": str(summary) if summary else ""}
         previous = {key: os.environ.get(key) for key in environment}
@@ -621,6 +662,45 @@ class EarlierReleaseFetch(unittest.TestCase):
         curls = [call for call in calls if call[0] == "curl"]
         self.assertEqual(len(curls), 2)
         self.assertTrue(all("--retry-all-errors" not in call and "--retry" in call for call in curls))
+
+    def test_a_failed_fetch_never_prints_the_command_with_the_registry_key(self) -> None:
+        import contextlib
+        import io
+
+        self.manifest("us/missing.json", "release-m", "f" * 64)
+        self.manifest("us/r.json", "release-r", "e" * 64)
+        summary = self.root / "summary.md"
+        captured = io.StringIO()
+        with contextlib.redirect_stderr(captured):
+            self.fetch({"release-r": json.loads(earlier_object("release-r")[0])}, summary=summary)
+        printed = captured.getvalue() + summary.read_text()
+        self.assertIn("release-m not available (CalledProcessError, exit status 22)", printed)
+        self.assertIn("release-r not available (ValueError, content digest mismatch)", printed)
+        self.assertNotIn("SECRET-KEY-VALUE", printed)
+        self.assertNotIn("apikey", printed)
+        self.assertNotIn("curl", printed)
+
+    def test_base_manifests_that_cannot_be_read_never_fail_the_audit(self) -> None:
+        import contextlib
+        import io
+
+        self.manifest("us/r.json", "release-r", "e" * 64)
+        real_walk = os.walk
+
+        def broken(*_args, **_kwargs):
+            raise OSError("unreadable")
+
+        os.walk = broken
+        try:
+            captured = io.StringIO()
+            with contextlib.redirect_stderr(captured):
+                self.fetch({})
+        finally:
+            os.walk = real_walk
+        self.assertIn("base manifests not read (OSError); none fetched", captured.getvalue())
+        self.assertEqual(
+            json.loads((self.corpus / "releases/carry-earlier-releases.json").read_text())["objects"], []
+        )
 
     def test_an_object_whose_commit_is_not_in_the_protected_corpus_history_is_left_out(self) -> None:
         raw, sha = earlier_object("release-r")

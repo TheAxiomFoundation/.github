@@ -6412,6 +6412,13 @@ jobs:
           # The inventory names exactly the objects this step fetched and
           # checked. The placement places those and no other object.
           earlier_inventory = []
+          # The only error texts that are printed: fixed words of this script.
+          EARLIER_REASONS = frozenset({
+              "the registry did not return exactly one row",
+              "not a release object of that name",
+              "content digest mismatch",
+              "invalid provenance commit",
+          })
           # Plain --retry repeats only transient errors. A missing object
           # (404) is final and is not requested again.
           earlier_command = [item for item in command if item != "--retry-all-errors"]
@@ -6421,9 +6428,16 @@ jobs:
               # Visible in the log, as an annotation and in the step summary: a
               # release that base manifests attest was not placed, so the carry
               # refuses those manifests.
+              # Never print the error itself: a failed curl call's message is
+              # its whole command line, with the registry key header.
+              detail = type(error).__name__
+              if isinstance(error, subprocess.CalledProcessError):
+                  detail += f", exit status {error.returncode}"
+              elif isinstance(error, ValueError) and str(error) in EARLIER_REASONS:
+                  detail += f", {error}"
               text = (f"Carry earlier releases: {earlier_name} not available "
-                      f"({type(error).__name__}); manifests attested to it are not carried")
-              print(text + f": {error}", file=sys.stderr)
+                      f"({detail}); manifests attested to it are not carried")
+              print(text, file=sys.stderr)
               print(f"::warning::{text}", file=sys.stderr)
               try:
                   summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -6434,7 +6448,13 @@ jobs:
                   pass
 
 
-          for earlier_name, earlier_sha in earlier_releases(repo):
+          try:
+              earlier_named = earlier_releases(repo)
+          except Exception as error:  # optional: never fail the audit
+              earlier_named = []
+              print(f"Carry earlier releases: base manifests not read ({type(error).__name__}); none fetched",
+                    file=sys.stderr)
+          for earlier_name, earlier_sha in earlier_named:
               try:
                   if registry:
                       earlier_url = (f"{registry.rstrip('/')}/rest/v1/release_objects?select=release_object"
@@ -7169,8 +7189,9 @@ jobs:
               except BaseException:
                   record.write_text(json.dumps(result, sort_keys=True) + "\n")
                   raise
-              if placed:
+              if placed or created_dirs:
                   # Tells the step that the head corpus changed (integrity refresh).
+                  # A directory made for an object that was then left out counts.
                   Path(str(record) + ".placed").write_text("")
               finish(
                   f"placed release {name} and {provisions} provisions file(s) "
