@@ -6088,15 +6088,26 @@ jobs:
           fi
           # waiver-shadow-end
           # waiver-audit-report-start
-          # Keep the audit's --json report as a file, so that a tool reads
-          # the report (axiom-encode validation-waivers restate) and nobody
-          # parses it out of the step log. The audit, its arguments, its
-          # standard output and its exit status do not change: the report is
-          # printed after the audit ends, as the audit prints it, and the
-          # step ends with the audit's status.
-          audit_report_dir="$RUNNER_TEMP/waiver-audit-report"
-          mkdir -p "$audit_report_dir"
-          if run_waiver_audit \
+          # On pull requests, keep a copy of the audit's --json report as a
+          # file, so that a tool reads the report (axiom-encode
+          # validation-waivers restate) and nobody parses it out of the step
+          # log. Report only: the audit, its arguments, its live standard
+          # output and the step's exit status do not change. The copy is a
+          # tee beside the stream; a copy that cannot be made or written is
+          # ignored (tee keeps copying to standard output), and pipefail
+          # gives the step the audit's status.
+          audit_report_file=/dev/null
+          if [ "${EVENT_NAME:-}" = "pull_request" ] \
+            && mkdir -p "$RUNNER_TEMP/waiver-audit-report" 2>/dev/null; then
+            audit_report_file="$RUNNER_TEMP/waiver-audit-report/audit.json"
+            # Which run wrote the report: a re-run that fails before this
+            # step leaves the earlier attempt's artifact in place.
+            printf '{"repository": "%s", "run_id": "%s", "run_attempt": "%s", "head_sha": "%s", "shard": "%s"}\n' \
+              "${GITHUB_REPOSITORY:-}" "${GITHUB_RUN_ID:-}" "${GITHUB_RUN_ATTEMPT:-}" \
+              "${PR_HEAD_SHA:-}" "${SHADOW_SHARD:-}" \
+              > "$RUNNER_TEMP/waiver-audit-report/run-identity.json" 2>/dev/null || true
+          fi
+          run_waiver_audit \
             --json \
             --root "$GITHUB_WORKSPACE" \
             --corpus-path "${AXIOM_DEPENDENCY_ROOT}/axiom-corpus" \
@@ -6106,13 +6117,7 @@ jobs:
             "${restate_args[@]}" \
             "${shadow_args[@]}" \
             --axiom-rules-engine-path "${AXIOM_DEPENDENCY_ROOT}/axiom-rules-engine" \
-            > "$audit_report_dir/audit.json"; then
-            audit_status=0
-          else
-            audit_status=$?
-          fi
-          cat "$audit_report_dir/audit.json"
-          exit "$audit_status"
+            | { tee "$audit_report_file" 2>/dev/null || true; }
           # waiver-audit-report-end
 
       - name: Upload incremental waiver shadow record
@@ -6142,6 +6147,8 @@ jobs:
         # (waiver-shadow-*).
         if: ${{ always() && github.event_name == 'pull_request' }}
         continue-on-error: true
+        # Bounded: a slow artifact service must not use up the job's time.
+        timeout-minutes: 5
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: waiver-audit-report-${{ matrix.shard }}
