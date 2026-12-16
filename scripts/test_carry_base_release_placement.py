@@ -312,8 +312,13 @@ class Wiring(unittest.TestCase):
                 self.assertEqual("REMOVED" in result.stdout, exists)
 
 
-def earlier_object(name: str, marker: str = "x") -> tuple[bytes, str]:
-    content = {"artifacts": [], "git": {"commit": "3" * 40}, "marker": marker}
+def earlier_object(name: str, marker: str = "x", files: dict[str, bytes] | None = None,
+                   artifacts: list | None = None) -> tuple[bytes, str]:
+    rows = [
+        {"artifact_class": "provisions", "path": path, "sha256": digest(data)}
+        for path, data in (files or {}).items()
+    ] + [{"artifact_class": "sources", "path": "data/corpus/sources/y", "sha256": "0" * 64}]
+    content = {"artifacts": rows if artifacts is None else artifacts, "git": {"commit": "3" * 40}, "marker": marker}
     sha = digest(json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode())
     return json.dumps({"release": name, "content_sha256": sha, "content": content}).encode(), sha
 
@@ -498,6 +503,68 @@ class EarlierReleaseObjects(Placement):
         result = self.run_script("remove", str(self.head_corpus), str(self.record))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.head_corpus / "releases/release-r").exists())
+
+    R_FILES = {
+        "data/corpus/provisions/us/regulation/r-only.jsonl": b'{"row": "r"}\n',
+        "data/corpus/provisions/us/regulation/a-only.jsonl": A_FILES["data/corpus/provisions/us/regulation/a-only.jsonl"],
+        "data/corpus/provisions/us/statute/shared.jsonl": A_FILES["data/corpus/provisions/us/statute/shared.jsonl"],
+        "data/corpus/provisions/us/guidance/not-fetched.jsonl": b'{"row": "missing"}\n',
+        "data/corpus/provisions/us/guidance/other-bytes.jsonl": b'{"row": "signed"}\n',
+    }
+
+    def add_with_provisions(self) -> None:
+        self.add("release-r", *earlier_object("release-r", files=self.R_FILES))
+        for path, data in (
+            ("data/corpus/provisions/us/regulation/r-only.jsonl", self.R_FILES["data/corpus/provisions/us/regulation/r-only.jsonl"]),
+            ("data/corpus/provisions/us/guidance/other-bytes.jsonl", b"not the signed bytes"),
+        ):
+            target = self.base_corpus / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+
+    def test_provisions_of_an_inventory_release_are_placed_checked_and_removed(self) -> None:
+        self.add_with_provisions()
+        before = self.head_files()
+        result = self.place()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1 earlier release object(s) available, with 1 of their provisions file(s) placed", result.stdout)
+        added = self.head_files() - before
+        # r-only is placed; a-only came with the base pin; shared was there;
+        # not-fetched is absent from the base corpus; other-bytes is not the signed bytes.
+        self.assertIn("data/corpus/provisions/us/regulation/r-only.jsonl", added)
+        self.assertNotIn("data/corpus/provisions/us/guidance/not-fetched.jsonl", added)
+        self.assertNotIn("data/corpus/provisions/us/guidance/other-bytes.jsonl", added)
+        record = json.loads(self.record.read_text())
+        self.assertEqual(record["earlier_release_provisions"], 1)
+        result = self.run_script("remove", str(self.head_corpus), str(self.record))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.head_files(), before)
+
+    def test_an_earlier_provisions_file_never_replaces_head_bytes(self) -> None:
+        self.add_with_provisions()
+        target = self.head_corpus / "data/corpus/provisions/us/regulation/r-only.jsonl"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"head bytes")
+        result = self.place()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("with 0 of their provisions file(s) placed", result.stdout)
+        self.assertEqual(target.read_bytes(), b"head bytes")
+        self.run_script("remove", str(self.head_corpus), str(self.record))
+        self.assertEqual(target.read_bytes(), b"head bytes")
+
+    def test_a_release_with_an_unsafe_artifact_row_is_left_out_whole(self) -> None:
+        for index, row in enumerate((
+            {"artifact_class": "provisions", "path": "data/corpus/provisions/../../x.jsonl", "sha256": "1" * 64},
+            {"artifact_class": "provisions", "path": "/etc/passwd", "sha256": "1" * 64},
+            {"artifact_class": "provisions", "path": "data/corpus/sources/x.jsonl", "sha256": "1" * 64},
+            {"artifact_class": "provisions", "path": "data/corpus/provisions/us/a.jsonl", "sha256": "xyz"},
+        )):
+            name = f"release-u{index}"
+            self.add(name, *earlier_object(name, str(index), artifacts=[row]))
+        result = self.place()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("0 earlier release object(s) available", result.stdout)
+        self.assertEqual(self.release_paths(), {f"releases/release-a/{self.a_sha}.json"})
 
     def test_a_head_path_with_the_same_bytes_counts_and_is_not_removed(self) -> None:
         raw, sha = earlier_object("release-r")
@@ -726,6 +793,78 @@ class EarlierReleaseFetch(unittest.TestCase):
         self.assertEqual(
             json.loads((self.corpus / "releases/carry-earlier-releases.json").read_text())["objects"], []
         )
+
+
+class EarlierReleaseProvisionsFetch(unittest.TestCase):
+    """The base audit places each inventory release's provisions; a failure is a warning."""
+
+    def run_block(self, inventory, *, fail: str = "", locks: bool = True):
+        found = {step.get("name"): step for step in steps()}
+        run = found["Prepare protected-base manifest audit"]["run"]
+        start, end = "# carry-earlier-release-provisions-start", "# carry-earlier-release-provisions-end"
+        self.assertEqual((run.count(start), run.count(end)), (1, 1))
+        script = run.split(start, 1)[1].split(end, 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            corpus = root / "deps/axiom-corpus"
+            (corpus / "releases").mkdir(parents=True)
+            if locks:
+                (corpus / ".axiom/corpus-locks").mkdir(parents=True)
+            if inventory is not None:
+                (corpus / "releases/carry-earlier-releases.json").write_text(
+                    inventory if isinstance(inventory, str) else json.dumps(inventory)
+                )
+            tools = root / "bin"
+            tools.mkdir()
+            (tools / "python").symlink_to(sys.executable)
+            calls = root / "calls.txt"
+            prelude = (
+                "set -euo pipefail\n"
+                f'base_dependencies="{root}/deps"\n'
+                f'place_with_retries() {{ echo "$*" >> "{calls}"; case "$*" in *"{fail or "NEVER"}"*) return 1;; esac; return 0; }}\n'
+            )
+            result = subprocess.run(
+                ["bash", "-c", prelude + script + "\necho reached-the-end\n"],
+                env={"PATH": f"{tools}:/usr/bin:/bin"}, capture_output=True, text=True,
+            )
+            return result, calls.read_text().splitlines() if calls.exists() else []
+
+    def entry(self, name: str, sha: str = "a" * 64) -> dict:
+        return {"release": name, "content_sha256": sha, "file_sha256": "f" * 64}
+
+    def test_each_inventory_release_is_fetched_with_the_base_pin_s_command(self) -> None:
+        result, calls = self.run_block({"schema": "s", "objects": [self.entry("release-r"), self.entry("release-q", "b" * 64)]})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0].startswith("checkpoint_base_corpus base_corpus_fetch_with_credentials corpus-fetch --corpus-path "))
+        self.assertTrue(calls[0].endswith("/deps/axiom-corpus --release release-r --content-sha256 " + "a" * 64))
+        self.assertTrue(calls[1].endswith("--release release-q --content-sha256 " + "b" * 64))
+        self.assertIn("reached-the-end", result.stdout)
+
+    def test_a_failed_fetch_is_a_warning_and_the_next_release_is_still_fetched(self) -> None:
+        result, calls = self.run_block(
+            {"objects": [self.entry("release-r"), self.entry("release-q", "b" * 64)]}, fail="release-r"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("::warning::Carry earlier releases: provisions of release-r not placed", result.stdout)
+        self.assertIn("provisions of release-q are in the protected-base corpus", result.stdout)
+        self.assertIn("reached-the-end", result.stdout)
+
+    def test_no_inventory_no_locks_or_bad_entries_fetch_nothing(self) -> None:
+        bad = {"objects": [self.entry("../x"), self.entry("release-r", "xyz"), {"release": "release-r"},
+                           self.entry("--upload-pack=x"), self.entry("a b")]}
+        for inventory, locks in ((None, True), ({"objects": [self.entry("release-r")]}, False),
+                                 ("{not json", True), ("[]", True), (bad, True), ({"objects": []}, True)):
+            result, calls = self.run_block(inventory, locks=locks)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(calls, [], (inventory, locks))
+            self.assertIn("reached-the-end", result.stdout)
+
+    def test_at_most_eight_releases_are_fetched(self) -> None:
+        result, calls = self.run_block({"objects": [self.entry(f"release-r{i}") for i in range(12)]})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(calls), 8)
 
 
 if __name__ == "__main__":
