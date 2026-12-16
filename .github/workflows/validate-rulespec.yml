@@ -6412,6 +6412,28 @@ jobs:
           # The inventory names exactly the objects this step fetched and
           # checked. The placement places those and no other object.
           earlier_inventory = []
+          # Plain --retry repeats only transient errors. A missing object
+          # (404) is final and is not requested again.
+          earlier_command = [item for item in command if item != "--retry-all-errors"]
+
+
+          def earlier_unavailable(earlier_name, error):
+              # Visible in the log, as an annotation and in the step summary: a
+              # release that base manifests attest was not placed, so the carry
+              # refuses those manifests.
+              text = (f"Carry earlier releases: {earlier_name} not available "
+                      f"({type(error).__name__}); manifests attested to it are not carried")
+              print(text + f": {error}", file=sys.stderr)
+              print(f"::warning::{text}", file=sys.stderr)
+              try:
+                  summary = os.environ.get("GITHUB_STEP_SUMMARY")
+                  if summary:
+                      with open(summary, "a", encoding="utf-8") as handle:
+                          handle.write(f"- {text}\n")
+              except Exception:
+                  pass
+
+
           for earlier_name, earlier_sha in earlier_releases(repo):
               try:
                   if registry:
@@ -6421,7 +6443,7 @@ jobs:
                       earlier_url = f"{os.environ['RELEASE_BASE_URL'].rstrip('/')}/releases/{earlier_name}/{earlier_sha}.json"
                   with tempfile.TemporaryDirectory() as scratch:
                       downloaded = Path(scratch) / "release.json"
-                      subprocess.run([*command, "--output", str(downloaded), earlier_url], check=True)
+                      subprocess.run([*earlier_command, "--output", str(downloaded), earlier_url], check=True)
                       earlier = json.loads(downloaded.read_bytes())
                   if registry:
                       if not isinstance(earlier, list) or len(earlier) != 1 or not isinstance(earlier[0], dict):
@@ -6448,9 +6470,7 @@ jobs:
                       "file_sha256": hashlib.sha256(earlier_text.encode()).hexdigest()})
                   print(f"Carry earlier releases: fetched {earlier_name}", file=sys.stderr)
               except Exception as error:  # optional: never fail the audit
-                  print(f"Carry earlier releases: {earlier_name} not available "
-                        f"({type(error).__name__}: {error}); manifests attested to it are not carried",
-                        file=sys.stderr)
+                  earlier_unavailable(earlier_name, error)
           try:
               (corpus / "releases").mkdir(parents=True, exist_ok=True)
               (corpus / "releases" / "carry-earlier-releases.json").write_text(
@@ -7140,6 +7160,7 @@ jobs:
                       if sha256_file(base_file) != expected:
                           refuse(f"{relative} in the protected-base corpus does not match release {name}")
                       place_file(base_file, head_corpus, relative, expected, placed, created_dirs)
+                  provisions = max(len(placed) - 1, 0)
                   earlier = 0
                   for relative, file_sha in earlier_release_objects(base_corpus, base_release, head_release):
                       if place_optional(base_corpus, head_corpus, relative, file_sha, placed, created_dirs):
@@ -7152,7 +7173,7 @@ jobs:
                   # Tells the step that the head corpus changed (integrity refresh).
                   Path(str(record) + ".placed").write_text("")
               finish(
-                  f"placed release {name} and {len(placed) - 1 if placed else 0} provisions file(s) "
+                  f"placed release {name} and {provisions} provisions file(s) "
                   f"absent from the head corpus; {missing} base artifact(s) not available; "
                   f"{earlier} earlier release object(s) available"
               )
@@ -7218,7 +7239,15 @@ jobs:
                       return False
               if target.exists():
                   return target.is_file() and sha256_file(target) == file_sha
-              place_file(base_corpus / relative, head_corpus, relative, file_sha, placed, created_dirs)
+              try:
+                  place_file(base_corpus / relative, head_corpus, relative, file_sha, placed, created_dirs)
+              except (SystemExit, OSError):
+                  # place_file refuses by SystemExit (a path that is not a
+                  # directory, bytes that changed while copied). Optional: the
+                  # object is left out, and nothing half-written stays.
+                  if target.is_file() and not target.is_symlink() and sha256_file(target) != file_sha:
+                      target.unlink()
+                  return False
               return True
 
 

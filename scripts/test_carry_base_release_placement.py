@@ -440,6 +440,25 @@ class EarlierReleaseObjects(Placement):
         self.assertEqual(target.read_bytes(), b"other")
         self.assertFalse((self.head_corpus / "releases/release-a").exists())
 
+    def test_a_head_path_that_cannot_take_the_object_leaves_it_out(self) -> None:
+        raw, sha = earlier_object("release-r")
+        self.add("release-r", raw, sha)
+        # A file where the release's directory must be: place_file refuses.
+        (self.head_corpus / "releases/release-r").write_bytes(b"in the way")
+        result = self.place()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("0 earlier release object(s) available", result.stdout)
+        self.assertIn("placed release release-a and 1 provisions file(s)", result.stdout)
+        result = self.run_script("remove", str(self.head_corpus), str(self.record))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.head_corpus / "releases/release-r").read_bytes(), b"in the way")
+
+    def test_the_message_counts_provisions_files_and_earlier_objects_apart(self) -> None:
+        self.add("release-r", *earlier_object("release-r"))
+        result = self.place()
+        self.assertIn("placed release release-a and 1 provisions file(s)", result.stdout)
+        self.assertIn("1 earlier release object(s) available", result.stdout)
+
     def test_a_head_path_with_the_same_bytes_counts_and_is_not_removed(self) -> None:
         raw, sha = earlier_object("release-r")
         relative = self.add("release-r", raw, sha)
@@ -476,6 +495,7 @@ class EarlierReleaseFetch(unittest.TestCase):
         self._tmp.cleanup()
 
     def manifest(self, relative: str, release, sha) -> None:
+        self.wanted = {**getattr(self, "wanted", {}), release: sha}
         path = self.rules / ".axiom/encoding-manifests" / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"source_attestation": {
@@ -509,7 +529,7 @@ class EarlierReleaseFetch(unittest.TestCase):
             self.manifest(f"us/{index}.json", f"release-r{index}", "b" * 64)
         self.assertEqual(self.derive(), [])
 
-    def fetch(self, served: dict[str, dict], ancestor: bool = True):
+    def fetch(self, served: dict[str, dict], ancestor: bool = True, registry: str = "", summary: Path | None = None):
         import hashlib
         import re
         import types
@@ -523,6 +543,13 @@ class EarlierReleaseFetch(unittest.TestCase):
                     raise subprocess.CalledProcessError(1, command)
                 return None
             url, output = command[-1], Path(command[command.index("--output") + 1])
+            if registry:
+                assert url.startswith(registry + "/rest/v1/release_objects?select=release_object&release_name=eq."), url
+                name = url.split("release_name=eq.", 1)[1].split("&", 1)[0]
+                assert url.endswith(f"&content_sha256=eq.{self.wanted[name]}&limit=2"), url
+                rows = [{"release_object": served[name]}] if name in served else []
+                output.write_text(json.dumps(rows))
+                return None
             name = url.rsplit("/", 2)[-2]
             if name not in served:
                 raise subprocess.CalledProcessError(22, command)
@@ -535,11 +562,13 @@ class EarlierReleaseFetch(unittest.TestCase):
         )
         namespace = {
             "json": json, "os": os, "re": re, "sys": sys, "Path": Path, "hashlib": hashlib,
-            "tempfile": tempfile, "subprocess": fake, "command": ["curl"], "registry": "",
+            "tempfile": tempfile, "subprocess": fake, "registry": registry,
+            "command": ["curl", "--retry", "5", "--retry-all-errors"],
             "repo": self.rules, "corpus": self.corpus, "base_pin": ("release-a", "a" * 64),
         }
         exec(audit_block("# carry-earlier-release-fetch-start", "# carry-earlier-release-fetch-end"), namespace)
-        environment = {"RELEASE_BASE_URL": "https://example.invalid", "BASE_CORPUS_REF": "2" * 40}
+        environment = {"RELEASE_BASE_URL": "https://example.invalid", "BASE_CORPUS_REF": "2" * 40,
+                       "GITHUB_STEP_SUMMARY": str(summary) if summary else ""}
         previous = {key: os.environ.get(key) for key in environment}
         os.environ.update(environment)
         try:
@@ -574,6 +603,24 @@ class EarlierReleaseFetch(unittest.TestCase):
             "file_sha256": digest(object_file.read_bytes())}])
         ancestry = [call for call in calls if call[0] == "git"]
         self.assertEqual(ancestry, [["git", "-C", str(self.corpus), "merge-base", "--is-ancestor", "3" * 40, "2" * 40]])
+
+    def test_the_registry_route_fetches_by_name_and_digest_and_reports_a_miss(self) -> None:
+        good_raw, good_sha = earlier_object("release-r")
+        self.manifest("us/r.json", "release-r", good_sha)
+        self.manifest("us/missing.json", "release-m", "f" * 64)
+        summary = self.root / "summary.md"
+        calls = self.fetch({"release-r": json.loads(good_raw)}, registry="https://registry.invalid", summary=summary)
+        inventory = json.loads((self.corpus / "releases/carry-earlier-releases.json").read_text())
+        self.assertEqual([item["release"] for item in inventory["objects"]], ["release-r"])
+        self.assertEqual(
+            json.loads((self.corpus / f"releases/release-r/{good_sha}.json").read_text()), json.loads(good_raw)
+        )
+        # A miss is visible in the step summary, and no call retries every error.
+        self.assertIn("release-m not available", summary.read_text())
+        self.assertNotIn("release-r", summary.read_text())
+        curls = [call for call in calls if call[0] == "curl"]
+        self.assertEqual(len(curls), 2)
+        self.assertTrue(all("--retry-all-errors" not in call and "--retry" in call for call in curls))
 
     def test_an_object_whose_commit_is_not_in_the_protected_corpus_history_is_left_out(self) -> None:
         raw, sha = earlier_object("release-r")
