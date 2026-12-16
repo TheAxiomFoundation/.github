@@ -307,9 +307,10 @@ jobs:
           # rollback-metadata-end
 
       - name: Install the rollback ledger parser
-        # Parser unavailability must refuse rewind while retaining the ordinary
-        # comparison base. Install only a hash-pinned wheel, outside candidate
-        # code, into this job's interpreter.
+        # The proof reads the rollback ledger only when the rewind window
+        # changes it. Then a missing parser must refuse the rewind and keep the
+        # ordinary comparison base. Install only a hash-pinned wheel, outside
+        # candidate code, into this job's interpreter.
         continue-on-error: true
         working-directory: ${{ runner.temp }}
         run: &rollback-ledger-parser-install |
