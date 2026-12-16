@@ -5145,10 +5145,7 @@ def test_import_selection_preserves_enforcement_wiring() -> None:
     audit = steps["Enforce validation waiver ratchet"]
     assert first not in audit.get("if", "")
     assert audit["timeout-minutes"] == 210
-    # 240 for the checks, plus the bound of the report-only audit report upload.
-    report_upload_bound = steps["Upload validation waiver audit report"]["timeout-minutes"]
-    assert report_upload_bound == 2
-    assert jobs["validate"]["timeout-minutes"] == 240 + report_upload_bound
+    assert jobs["validate"]["timeout-minutes"] == 240
     assert audit["env"]["SHADOW_SHARD"] == "${{ matrix.shard }}"
     assert audit["env"]["AUDIT_PARTITION_KEYS_JSON"] == "${{ needs.shards.outputs.matrix }}"
     # The run block reads these from the step environment, so bind each
@@ -9219,7 +9216,7 @@ def test_validation_jobs_are_bounded_in_time_and_parallelism() -> None:
         strategy = validate["strategy"]
         # Only the current workflow runs the partitioned waiver ratchet,
         # whose 210-minute step sets its job limit.
-        assert validate["timeout-minutes"] == {WORKFLOW: 242, legacy: 180}[path], path.name
+        assert validate["timeout-minutes"] == {WORKFLOW: 240, legacy: 180}[path], path.name
         assert strategy["fail-fast"] is False, path.name
         assert strategy["max-parallel"] == 20, path.name
         # Two concurrent runs of one repository must leave hosted runners for

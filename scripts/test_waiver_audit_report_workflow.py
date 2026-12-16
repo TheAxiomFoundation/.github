@@ -271,9 +271,9 @@ def test_the_upload_never_gates_and_keeps_clear_of_the_shadow_collector() -> Non
     assert upload["if"] == "${{ always() && github.event_name == 'pull_request' }}"
     assert upload["continue-on-error"] is True
     assert upload["timeout-minutes"] == 2
-    # The job's limit reserves the upload's bound on top of the checks' 240.
+    # The job limit is not changed by this step.
     job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["validate"]
-    assert job["timeout-minutes"] == 240 + upload["timeout-minutes"]
+    assert job["timeout-minutes"] == 240
     assert "run" not in upload
     assert upload["uses"].startswith("actions/upload-artifact@") and len(upload["uses"].split("@")[1]) == 40
     assert upload["with"] == {

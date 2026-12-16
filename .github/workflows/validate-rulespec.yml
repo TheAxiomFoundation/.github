@@ -3590,11 +3590,8 @@ jobs:
     # 1,298 green rulespec-us legs took p50 23, p99 131, max 153 minutes.
     # A hung leg must not hold its runner for six hours: rulespec-us#1431
     # held 52 runners for 3.5-6 hours in three runs and starved the org.
-    # The limit is the waiver ratchet step's 210 minutes plus setup, plus the
-    # 2 minutes that the report-only "Upload validation waiver audit report"
-    # step may take, so that upload does not come out of the time the checks
-    # had before it existed.
-    timeout-minutes: 242
+    # The limit is the waiver ratchet step's 210 minutes plus setup.
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       # The org plan runs at most 60 hosted jobs at once, and rulespec-us
@@ -6150,8 +6147,11 @@ jobs:
         # (waiver-shadow-*).
         if: ${{ always() && github.event_name == 'pull_request' }}
         continue-on-error: true
-        # Bounded, and the job's limit reserves these 2 minutes, so a slow
-        # artifact service does not use up the time of the checks.
+        # Bounded to 2 minutes inside the job's existing limit. A leg that
+        # has less than that left when it reaches this step can lose it to a
+        # slow artifact service; the bound limits that, it cannot remove it
+        # (the shadow upload before this step has the same exposure, with no
+        # bound). The job limit is not changed here.
         timeout-minutes: 2
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
