@@ -7791,10 +7791,19 @@ def test_merge_group_runs_the_full_gate_and_reports_the_required_check() -> None
     assert shadow_upload["if"] == shadow_upload_if
     assert shadow_upload["continue-on-error"] is True
     assert "run" not in shadow_upload
+    # The same exception, with the same properties, for the report-only
+    # upload of the validation waiver audit report.
+    report_upload = steps["Upload validation waiver audit report"]
+    assert report_upload["if"] == shadow_upload_if
+    assert report_upload["continue-on-error"] is True
+    assert "run" not in report_upload
     event_conditions = {
         strict_if: None,
         changed_if: None,
-        shadow_upload_if: ("validate", "Upload incremental waiver shadow record"),
+        shadow_upload_if: {
+            ("validate", "Upload incremental waiver shadow record"),
+            ("validate", "Upload validation waiver audit report"),
+        },
     }
     for job_name, job in jobs.items():
         for step in job.get("steps", []):
@@ -7802,7 +7811,7 @@ def test_merge_group_runs_the_full_gate_and_reports_the_required_check() -> None
             if "github." in condition:
                 assert condition in event_conditions, (job_name, step.get("name"), condition)
                 only = event_conditions[condition]
-                assert only is None or only == (job_name, step.get("name")), (job_name, step.get("name"))
+                assert only is None or (job_name, step.get("name")) in only, (job_name, step.get("name"))
     # The queue waits for the required context `validate / validate` (caller
     # job `validate`, aggregate job named `validate`). It must report for every
     # event and every matrix result, or a queued entry waits until the timeout.

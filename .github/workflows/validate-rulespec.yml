@@ -6087,7 +6087,16 @@ jobs:
             fi
           fi
           # waiver-shadow-end
-          run_waiver_audit \
+          # waiver-audit-report-start
+          # Keep the audit's --json report as a file, so that a tool reads
+          # the report (axiom-encode validation-waivers restate) and nobody
+          # parses it out of the step log. The audit, its arguments, its
+          # standard output and its exit status do not change: the report is
+          # printed after the audit ends, as the audit prints it, and the
+          # step ends with the audit's status.
+          audit_report_dir="$RUNNER_TEMP/waiver-audit-report"
+          mkdir -p "$audit_report_dir"
+          if run_waiver_audit \
             --json \
             --root "$GITHUB_WORKSPACE" \
             --corpus-path "${AXIOM_DEPENDENCY_ROOT}/axiom-corpus" \
@@ -6096,7 +6105,15 @@ jobs:
             "${partition_args[@]}" \
             "${restate_args[@]}" \
             "${shadow_args[@]}" \
-            --axiom-rules-engine-path "${AXIOM_DEPENDENCY_ROOT}/axiom-rules-engine"
+            --axiom-rules-engine-path "${AXIOM_DEPENDENCY_ROOT}/axiom-rules-engine" \
+            > "$audit_report_dir/audit.json"; then
+            audit_status=0
+          else
+            audit_status=$?
+          fi
+          cat "$audit_report_dir/audit.json"
+          exit "$audit_status"
+          # waiver-audit-report-end
 
       - name: Upload incremental waiver shadow record
         # Report only; never gates. One artifact per leg for the
@@ -6114,6 +6131,24 @@ jobs:
           if-no-files-found: warn
           overwrite: true
           retention-days: 30
+
+      - name: Upload validation waiver audit report
+        # Report only; never gates. One artifact per leg, on pull requests,
+        # also when the audit failed (a drifted fingerprint is the case the
+        # report is needed for). continue-on-error: an artifact-service
+        # failure or a name clash on a re-run must never turn the required
+        # leg red. A leg that failed before the ratchet uploads nothing.
+        # The artifact name does not match the shadow collector's pattern
+        # (waiver-shadow-*).
+        if: ${{ always() && github.event_name == 'pull_request' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: waiver-audit-report-${{ matrix.shard }}
+          path: ${{ runner.temp }}/waiver-audit-report/
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 7
 
       - name: Prepare protected-base manifest audit
         if: ${{ needs.shards.outputs.dependency_pins_changed == 'true' && matrix.shard == needs.shards.outputs.first }}
