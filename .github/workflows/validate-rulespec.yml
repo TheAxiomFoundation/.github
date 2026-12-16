@@ -5618,6 +5618,8 @@ jobs:
           AUDIT_PARTITION_KEYS_JSON: ${{ needs.shards.outputs.matrix }}
           SHADOW_SHARD: ${{ matrix.shard }}
           SHADOW_VERIFIER_MODE: ${{ needs.shards.outputs.encoder_verifier }}
+          # The verifier commit, for the audit report's run identity only.
+          AUDIT_VERIFIER_REF: ${{ needs.shards.outputs.verifier_encode_ref }}
           HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
           MIGRATION_AUTHORIZED: ${{ steps.migration_authorization.outputs.authorized }}
           MIGRATION_CANDIDATE: ${{ steps.migration_authorization.outputs.candidate }}
@@ -6087,6 +6089,32 @@ jobs:
             fi
           fi
           # waiver-shadow-end
+          # waiver-audit-report-start
+          # On pull requests, keep a copy of the audit's --json report as a
+          # file, so that a tool reads the report (axiom-encode
+          # validation-waivers restate) and nobody parses it out of the step
+          # log. Report only: the audit, its arguments, its live standard
+          # output and the step's exit status do not change. The copy is a
+          # tee beside the stream; a copy that cannot be made or written is
+          # ignored (tee keeps copying to standard output), and pipefail
+          # gives the step the audit's status.
+          audit_report_file=/dev/null
+          if [ "${EVENT_NAME:-}" = "pull_request" ] \
+            && mkdir -p "$RUNNER_TEMP/waiver-audit-report" 2>/dev/null; then
+            audit_report_file="$RUNNER_TEMP/waiver-audit-report/audit.json"
+            # Which run wrote the report: a re-run that fails before this
+            # step leaves the earlier attempt's artifact in place. A label
+            # written by this same job, not evidence: it tells runs apart.
+            # JSON is written by Python so that no value needs escaping.
+            python -I -c 'import json, os, sys
+          keys = {"repository": "GITHUB_REPOSITORY", "run_id": "GITHUB_RUN_ID",
+                  "run_attempt": "GITHUB_RUN_ATTEMPT", "head_sha": "PR_HEAD_SHA",
+                  "github_sha": "GITHUB_SHA", "verifier_ref": "AUDIT_VERIFIER_REF",
+                  "shard": "SHADOW_SHARD"}
+          values = {key: os.environ.get(name, "") for key, name in keys.items()}
+          open(sys.argv[1], "w").write(json.dumps({k: v for k, v in values.items() if v}, sort_keys=True) + "\n")' \
+              "$RUNNER_TEMP/waiver-audit-report/run-identity.json" 2>/dev/null || true
+          fi
           run_waiver_audit \
             --json \
             --root "$GITHUB_WORKSPACE" \
@@ -6096,7 +6124,9 @@ jobs:
             "${partition_args[@]}" \
             "${restate_args[@]}" \
             "${shadow_args[@]}" \
-            --axiom-rules-engine-path "${AXIOM_DEPENDENCY_ROOT}/axiom-rules-engine"
+            --axiom-rules-engine-path "${AXIOM_DEPENDENCY_ROOT}/axiom-rules-engine" \
+            | { tee "$audit_report_file" 2>/dev/null || true; }
+          # waiver-audit-report-end
 
       - name: Upload incremental waiver shadow record
         # Report only; never gates. One artifact per leg for the
@@ -6114,6 +6144,30 @@ jobs:
           if-no-files-found: warn
           overwrite: true
           retention-days: 30
+
+      - name: Upload validation waiver audit report
+        # Report only; never gates. One artifact per leg, on pull requests,
+        # also when the audit failed (a drifted fingerprint is the case the
+        # report is needed for). continue-on-error: an artifact-service
+        # failure or a name clash on a re-run must never turn the required
+        # leg red. A leg that failed before the ratchet uploads nothing.
+        # The artifact name does not match the shadow collector's pattern
+        # (waiver-shadow-*).
+        if: ${{ always() && github.event_name == 'pull_request' }}
+        continue-on-error: true
+        # Bounded to 2 minutes inside the job's existing limit. A leg that
+        # has less than that left when it reaches this step can lose it to a
+        # slow artifact service; the bound limits that, it cannot remove it
+        # (the shadow upload before this step has the same exposure, with no
+        # bound). The job limit is not changed here.
+        timeout-minutes: 2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: waiver-audit-report-${{ matrix.shard }}
+          path: ${{ runner.temp }}/waiver-audit-report/
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 7
 
       - name: Prepare protected-base manifest audit
         if: ${{ needs.shards.outputs.dependency_pins_changed == 'true' && matrix.shard == needs.shards.outputs.first }}
