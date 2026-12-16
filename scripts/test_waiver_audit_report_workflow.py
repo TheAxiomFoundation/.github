@@ -175,7 +175,8 @@ def stop_group(process: subprocess.Popen) -> None:
 
     try:
         os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
+        # Already gone (macOS reports a group of dead processes as not permitted).
         pass
     process.wait(timeout=30)
 
