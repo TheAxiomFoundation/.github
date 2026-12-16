@@ -5145,7 +5145,10 @@ def test_import_selection_preserves_enforcement_wiring() -> None:
     audit = steps["Enforce validation waiver ratchet"]
     assert first not in audit.get("if", "")
     assert audit["timeout-minutes"] == 210
-    assert jobs["validate"]["timeout-minutes"] == 240
+    # 240 for the checks, plus the bound of the report-only audit report upload.
+    report_upload_bound = steps["Upload validation waiver audit report"]["timeout-minutes"]
+    assert report_upload_bound == 2
+    assert jobs["validate"]["timeout-minutes"] == 240 + report_upload_bound
     assert audit["env"]["SHADOW_SHARD"] == "${{ matrix.shard }}"
     assert audit["env"]["AUDIT_PARTITION_KEYS_JSON"] == "${{ needs.shards.outputs.matrix }}"
     # The run block reads these from the step environment, so bind each

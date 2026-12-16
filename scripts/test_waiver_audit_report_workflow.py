@@ -158,6 +158,28 @@ def start_block(root: Path, audit: str) -> subprocess.Popen:
     )
 
 
+def read_line(process: subprocess.Popen, seconds: float = 20.0) -> str | None:
+    """One line of standard output, or None when none arrives in time."""
+    import threading
+
+    box: list[str] = []
+    reader = threading.Thread(target=lambda: box.append(process.stdout.readline()), daemon=True)
+    reader.start()
+    reader.join(seconds)
+    return box[0] if box else None
+
+
+def stop_group(process: subprocess.Popen) -> None:
+    import os
+    import signal
+
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait(timeout=30)
+
+
 def test_output_reaches_standard_output_while_the_audit_still_runs() -> None:
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -167,13 +189,13 @@ def test_output_reaches_standard_output_while_the_audit_still_runs() -> None:
         )
         try:
             # The audit cannot end before the gate exists, so this line is live.
-            assert process.stdout.readline() == "first\n"
+            # A deferred report gives no line in time, and the test fails.
+            assert read_line(process) == "first\n"
             assert process.poll() is None
             gate.write_text("")
             rest, _ = process.communicate(timeout=30)
         finally:
-            if process.poll() is None:
-                process.kill()
+            stop_group(process)
         assert rest == "second\n" and process.returncode == 41
         assert (root / "waiver-audit-report/audit.json").read_text() == "first\nsecond\n"
 
@@ -186,13 +208,12 @@ def test_output_before_the_step_is_killed_is_already_on_standard_output() -> Non
         root = Path(directory)
         process = start_block(root, "echo first; sleep 60")
         try:
-            assert process.stdout.readline() == "first\n"
+            assert read_line(process) == "first\n"
             # The whole process tree of the step, as a step timeout ends it.
             os.killpg(process.pid, signal.SIGKILL)
             process.communicate(timeout=30)
         finally:
-            if process.poll() is None:
-                process.kill()
+            stop_group(process)
         assert process.returncode != 0
 
 
@@ -250,6 +271,9 @@ def test_the_upload_never_gates_and_keeps_clear_of_the_shadow_collector() -> Non
     assert upload["if"] == "${{ always() && github.event_name == 'pull_request' }}"
     assert upload["continue-on-error"] is True
     assert upload["timeout-minutes"] == 2
+    # The job's limit reserves the upload's bound on top of the checks' 240.
+    job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["validate"]
+    assert job["timeout-minutes"] == 240 + upload["timeout-minutes"]
     assert "run" not in upload
     assert upload["uses"].startswith("actions/upload-artifact@") and len(upload["uses"].split("@")[1]) == 40
     assert upload["with"] == {
