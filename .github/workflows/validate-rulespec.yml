@@ -5618,6 +5618,8 @@ jobs:
           AUDIT_PARTITION_KEYS_JSON: ${{ needs.shards.outputs.matrix }}
           SHADOW_SHARD: ${{ matrix.shard }}
           SHADOW_VERIFIER_MODE: ${{ needs.shards.outputs.encoder_verifier }}
+          # The verifier commit, for the audit report's run identity only.
+          AUDIT_VERIFIER_REF: ${{ needs.shards.outputs.verifier_encode_ref }}
           HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
           MIGRATION_AUTHORIZED: ${{ steps.migration_authorization.outputs.authorized }}
           MIGRATION_CANDIDATE: ${{ steps.migration_authorization.outputs.candidate }}
@@ -6101,11 +6103,17 @@ jobs:
             && mkdir -p "$RUNNER_TEMP/waiver-audit-report" 2>/dev/null; then
             audit_report_file="$RUNNER_TEMP/waiver-audit-report/audit.json"
             # Which run wrote the report: a re-run that fails before this
-            # step leaves the earlier attempt's artifact in place.
-            printf '{"repository": "%s", "run_id": "%s", "run_attempt": "%s", "head_sha": "%s", "shard": "%s"}\n' \
-              "${GITHUB_REPOSITORY:-}" "${GITHUB_RUN_ID:-}" "${GITHUB_RUN_ATTEMPT:-}" \
-              "${PR_HEAD_SHA:-}" "${SHADOW_SHARD:-}" \
-              > "$RUNNER_TEMP/waiver-audit-report/run-identity.json" 2>/dev/null || true
+            # step leaves the earlier attempt's artifact in place. A label
+            # written by this same job, not evidence: it tells runs apart.
+            # JSON is written by Python so that no value needs escaping.
+            python -I -c 'import json, os, sys
+          keys = {"repository": "GITHUB_REPOSITORY", "run_id": "GITHUB_RUN_ID",
+                  "run_attempt": "GITHUB_RUN_ATTEMPT", "head_sha": "PR_HEAD_SHA",
+                  "github_sha": "GITHUB_SHA", "verifier_ref": "AUDIT_VERIFIER_REF",
+                  "shard": "SHADOW_SHARD"}
+          values = {key: os.environ.get(name, "") for key, name in keys.items()}
+          open(sys.argv[1], "w").write(json.dumps({k: v for k, v in values.items() if v}, sort_keys=True) + "\n")' \
+              "$RUNNER_TEMP/waiver-audit-report/run-identity.json" 2>/dev/null || true
           fi
           run_waiver_audit \
             --json \

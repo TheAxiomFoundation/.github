@@ -61,6 +61,9 @@ def run_block(
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         (root / "out.txt").write_text(stdout)
+        tools = root / "bin"
+        tools.mkdir()
+        (tools / "python").symlink_to(sys.executable)
         if blocked:
             # A file where the report directory must be: mkdir fails.
             (root / "waiver-audit-report").write_text("in the way\n")
@@ -74,8 +77,10 @@ def run_block(
         result = subprocess.run(
             [BASH, "-c", prelude + block()],
             env={
-                "PATH": "/usr/bin:/bin",
+                "PATH": f"{tools}:/usr/bin:/bin",
                 "RUNNER_TEMP": str(root),
+                "GITHUB_SHA": "b" * 40,
+                "AUDIT_VERIFIER_REF": "c" * 40,
                 "GITHUB_WORKSPACE": str(root / "work space"),
                 "AXIOM_DEPENDENCY_ROOT": str(root / "deps"),
                 "AUDIT_STATUS": str(status),
@@ -108,6 +113,8 @@ def test_the_copy_equals_the_audit_output_and_the_status_is_kept() -> None:
             "run_id": "7",
             "run_attempt": "2",
             "head_sha": "a" * 40,
+            "github_sha": "b" * 40,
+            "verifier_ref": "c" * 40,
             "shard": "us-ks",
         }
 
@@ -260,7 +267,29 @@ def test_the_audit_is_called_once_with_the_arguments_it_had_before() -> None:
     # The audit pipeline is the last command: the step ends with its status.
     assert text.rstrip().endswith('| { tee "$audit_report_file" 2>/dev/null || true; }')
     assert run.split(END, 1)[1].strip() == ""
-    assert step(RATCHET)["env"]["PR_HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
+    ratchet = step(RATCHET)
+    assert ratchet["env"]["PR_HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
+    assert ratchet["env"]["AUDIT_VERIFIER_REF"] == "${{ needs.shards.outputs.verifier_encode_ref }}"
+    # Without pipefail a failed audit would end green through tee.
+    assert ratchet["shell"] == "bash"
+    assert run.lstrip().startswith("set -euo pipefail\n")
+
+
+def test_without_pipefail_the_block_would_hide_a_failed_audit() -> None:
+    """Why the assertion above matters: the same block, pipefail off."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        prelude = (
+            "set -eu\npartition_args=(--p k); restate_args=(--r); shadow_args=(--s v)\n"
+            "protected_base=p; audit_changed_paths=c\nrun_waiver_audit() { echo r; return 41; }\n"
+        )
+        result = subprocess.run(
+            [BASH, "-c", prelude + block()],
+            env={"PATH": "/usr/bin:/bin", "RUNNER_TEMP": str(root), "GITHUB_WORKSPACE": "w",
+                 "AXIOM_DEPENDENCY_ROOT": "d", "EVENT_NAME": "pull_request"},
+            capture_output=True, text=True,
+        )
+        assert result.returncode == 0  # the failure is lost: pipefail is required
 
 
 def test_the_upload_never_gates_and_keeps_clear_of_the_shadow_collector() -> None:
