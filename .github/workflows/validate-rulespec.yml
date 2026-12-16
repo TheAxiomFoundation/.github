@@ -6328,7 +6328,53 @@ jobs:
           if (not isinstance(name, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) is None
               or not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{64}", sha) is None):
               raise SystemExit("ManifestAuditError: invalid protected-base corpus release pins")
+          base_pin = (name, sha)
           registry = os.environ["RELEASE_REGISTRY_URL"]
+          # carry-earlier-release-fetch-start
+          # Earlier releases of the pin line (axiom-encode corpus attestation
+          # carry, earlier-release rule): every (release, content sha256) that a
+          # signed manifest of the PROTECTED BASE attests, other than the base
+          # pin. The pull request selects nothing. Their objects are fetched
+          # below by the same content address and ancestry checks as the base
+          # pin's. An object that cannot be fetched or checked is left out: the
+          # carry then refuses those manifests. Nothing here authenticates a
+          # signature; the encoder does.
+          MAX_EARLIER_RELEASES = 8
+          MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+
+
+          def earlier_releases(rules):
+              found = set()
+              root = rules / ".axiom/encoding-manifests"
+              if root.is_symlink() or not root.is_dir():
+                  return []
+              for directory, directories, files in os.walk(root, followlinks=False):
+                  directories.sort()
+                  for filename in sorted(files):
+                      path = Path(directory) / filename
+                      if not filename.endswith(".json") or path.is_symlink() or not path.is_file():
+                          continue
+                      if path.stat().st_size > MAX_MANIFEST_BYTES:
+                          continue
+                      try:
+                          manifest = json.loads(path.read_bytes())
+                      except ValueError:
+                          continue
+                      attestation = manifest.get("source_attestation") if isinstance(manifest, dict) else None
+                      if not isinstance(attestation, dict):
+                          continue
+                      release = attestation.get("corpus_release")
+                      digest = attestation.get("corpus_release_content_sha256")
+                      if (isinstance(release, str) and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", release)
+                              and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+                              and (release, digest) != base_pin):
+                          found.add((release, digest))
+              if len(found) > MAX_EARLIER_RELEASES:
+                  print(f"Carry earlier releases: {len(found)} named, above the bound of "
+                        f"{MAX_EARLIER_RELEASES}; none fetched", file=sys.stderr)
+                  return []
+              return sorted(found)
+          # carry-earlier-release-fetch-end
           # Retries as in "Fetch pinned signed corpus release object". curl only
           # discards a failed partial transfer it wrote with --output, so the
           # response goes to a file, never a pipe.
@@ -6362,6 +6408,43 @@ jobs:
           destination = corpus / "releases" / name / f"{sha}.json"
           destination.parent.mkdir(parents=True, exist_ok=True)
           destination.write_text(json.dumps(response) + "\n")
+          # carry-earlier-release-objects-start
+          for earlier_name, earlier_sha in earlier_releases(repo):
+              try:
+                  if registry:
+                      earlier_url = (f"{registry.rstrip('/')}/rest/v1/release_objects?select=release_object"
+                                     f"&release_name=eq.{earlier_name}&content_sha256=eq.{earlier_sha}&limit=2")
+                  else:
+                      earlier_url = f"{os.environ['RELEASE_BASE_URL'].rstrip('/')}/releases/{earlier_name}/{earlier_sha}.json"
+                  with tempfile.TemporaryDirectory() as scratch:
+                      downloaded = Path(scratch) / "release.json"
+                      subprocess.run([*command, "--output", str(downloaded), earlier_url], check=True)
+                      earlier = json.loads(downloaded.read_bytes())
+                  if registry:
+                      if not isinstance(earlier, list) or len(earlier) != 1 or not isinstance(earlier[0], dict):
+                          raise ValueError("the registry did not return exactly one row")
+                      earlier = earlier[0].get("release_object")
+                  if (not isinstance(earlier, dict) or earlier.get("release") != earlier_name
+                          or not isinstance(earlier.get("content"), dict)):
+                      raise ValueError("not a release object of that name")
+                  earlier_actual = hashlib.sha256(json.dumps(
+                      earlier["content"], sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+                  if earlier_actual != earlier_sha or earlier.get("content_sha256") != earlier_sha:
+                      raise ValueError("content digest mismatch")
+                  earlier_commit = earlier["content"].get("git", {}).get("commit", "")
+                  if re.fullmatch(r"[0-9a-f]{40}", earlier_commit) is None:
+                      raise ValueError("invalid provenance commit")
+                  subprocess.run(["git", "-C", str(corpus), "merge-base", "--is-ancestor",
+                                  earlier_commit, os.environ["BASE_CORPUS_REF"]], check=True)
+                  earlier_file = corpus / "releases" / earlier_name / f"{earlier_sha}.json"
+                  earlier_file.parent.mkdir(parents=True, exist_ok=True)
+                  earlier_file.write_text(json.dumps(earlier) + "\n")
+                  print(f"Carry earlier releases: fetched {earlier_name}", file=sys.stderr)
+              except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
+                  print(f"Carry earlier releases: {earlier_name} not available "
+                        f"({type(error).__name__}: {error}); manifests attested to it are not carried",
+                        file=sys.stderr)
+          # carry-earlier-release-objects-end
           print(name, sha)
           PYBASECORPUS
           read -r base_release_name base_release_sha256 < "$audit_root/base-release.txt"
@@ -7043,6 +7126,12 @@ jobs:
                       if sha256_file(base_file) != expected:
                           refuse(f"{relative} in the protected-base corpus does not match release {name}")
                       place_file(base_file, head_corpus, relative, expected, placed, created_dirs)
+                  earlier = 0
+                  for relative, file_sha in earlier_release_objects(base_corpus, base_release, head_release):
+                      place_file(base_corpus / relative, head_corpus, relative, file_sha, placed, created_dirs)
+                      earlier += 1
+                  result["earlier_release_objects"] = earlier
+                  result["base_release_commit"] = release["content"].get("git", {}).get("commit", "")
               except BaseException:
                   record.write_text(json.dumps(result, sort_keys=True) + "\n")
                   raise
@@ -7051,8 +7140,55 @@ jobs:
                   Path(str(record) + ".placed").write_text("")
               finish(
                   f"placed release {name} and {len(placed) - 1 if placed else 0} provisions file(s) "
-                  f"absent from the head corpus; {missing} base artifact(s) not available"
+                  f"absent from the head corpus; {missing} base artifact(s) not available; "
+                  f"{earlier} earlier release object(s)"
               )
+
+
+          EARLIER_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+          MAX_EARLIER_RELEASES = 8
+
+
+          def earlier_release_objects(base_corpus, base_release, head_release):
+              """Release objects in the protected-base corpus besides the two pins.
+
+              "Prepare protected-base manifest audit" fetched them, by content
+              address, for the releases that protected-base manifests attest
+              (the carry's earlier-release rule). Returns (relative path, sha256
+              of the file) for each object whose content digest equals its file
+              name. Their provisions files are not placed: a file such a
+              manifest attests is available only when the base pin holds it at
+              the same sha256 (then it is placed with the base pin's files).
+              """
+              root = base_corpus / "releases"
+              if root.is_symlink() or not root.is_dir():
+                  return []
+              found = []
+              for directory in sorted(root.iterdir()):
+                  name = directory.name
+                  if directory.is_symlink() or not directory.is_dir() or EARLIER_NAME.fullmatch(name) is None:
+                      continue
+                  for file in sorted(directory.iterdir()):
+                      sha = file.name.removesuffix(".json")
+                      if (file.is_symlink() or not file.is_file() or not file.name.endswith(".json")
+                              or re.fullmatch(r"[0-9a-f]{64}", sha) is None
+                              or (name, sha) in (base_release, head_release)):
+                          continue
+                      if file.stat().st_size > MAX_OBJECT_BYTES:
+                          continue
+                      raw = file.read_bytes()
+                      try:
+                          release = json.loads(raw)
+                          canonical = json.dumps(
+                              release["content"], sort_keys=True, separators=(",", ":"), ensure_ascii=True
+                          ).encode()
+                      except (ValueError, KeyError, TypeError):
+                          continue
+                      if (release.get("release") != name or release.get("content_sha256") != sha
+                              or hashlib.sha256(canonical).hexdigest() != sha):
+                          continue
+                      found.append((f"releases/{name}/{sha}.json", hashlib.sha256(raw).hexdigest()))
+              return found[:MAX_EARLIER_RELEASES] if len(found) <= MAX_EARLIER_RELEASES else []
 
 
           def remove(head_corpus, record):
@@ -7345,6 +7481,33 @@ jobs:
             if [ -f "$carry_record.placed" ]; then
               sudo "$(command -v python)" -I /opt/axiom-dependency-integrity/check.py refresh-corpus
             fi
+            # carry-base-release-commit-start
+            # The carry's earlier-release rule proves the selector lineage from
+            # the selector files at the commit the base pin's signed object
+            # names. The head corpus checkout is shallow, so fetch that exact
+            # commit (objects only; no ref, no checkout change). The commit is
+            # read from the record the placement wrote from the content-checked
+            # base object. A fetch that fails is not an error here: the encoder
+            # then cannot read the commit and refuses those manifests.
+            base_release_commit="$(python -I -c 'import json,re,sys
+          try:
+              commit = json.load(open(sys.argv[1])).get("base_release_commit", "")
+          except (OSError, ValueError, AttributeError):
+              commit = ""
+          print(commit if isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit) else "")' "$carry_record" 2>/dev/null || true)"
+            carry_commit_fetched=false
+            if [[ "$base_release_commit" =~ ^[0-9a-f]{40}$ ]] \
+              && ! git -C "$AXIOM_DEPENDENCY_ROOT/axiom-corpus" cat-file -e "${base_release_commit}^{commit}" 2>/dev/null; then
+              if git -C "$AXIOM_DEPENDENCY_ROOT/axiom-corpus" fetch --quiet --no-tags --depth=1 origin "$base_release_commit"; then
+                carry_commit_fetched=true
+              else
+                echo "Carry base-release placement: could not fetch corpus commit $base_release_commit; earlier releases are not carried" >&2
+              fi
+            fi
+            if [ "$carry_commit_fetched" = true ]; then
+              sudo "$(command -v python)" -I /opt/axiom-dependency-integrity/check.py refresh-corpus
+            fi
+            # carry-base-release-commit-end
           fi
           # carry-base-release-placement-end
           head_status=0

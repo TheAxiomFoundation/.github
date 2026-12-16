@@ -312,5 +312,267 @@ class Wiring(unittest.TestCase):
                 self.assertEqual("REMOVED" in result.stdout, exists)
 
 
+def earlier_object(name: str, marker: str = "x") -> tuple[bytes, str]:
+    content = {"artifacts": [], "git": {"commit": "3" * 40}, "marker": marker}
+    sha = digest(json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode())
+    return json.dumps({"release": name, "content_sha256": sha, "content": content}).encode(), sha
+
+
+class EarlierReleaseObjects(Placement):
+    """Earlier release objects that the protected-base corpus holds are placed too."""
+
+    def add(self, name: str, raw: bytes, sha: str) -> str:
+        path = self.base_corpus / f"releases/{name}/{sha}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+        return f"releases/{name}/{sha}.json"
+
+    def test_an_earlier_object_is_placed_recorded_and_removed(self) -> None:
+        raw, sha = earlier_object("release-r")
+        relative = self.add("release-r", raw, sha)
+        before = self.head_files()
+        result = self.place()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1 earlier release object(s)", result.stdout)
+        self.assertEqual((self.head_corpus / relative).read_bytes(), raw)
+        record = json.loads(self.record.read_text())
+        self.assertEqual(record["earlier_release_objects"], 1)
+        self.assertEqual(record["base_release_commit"], "1" * 40)
+        self.assertIn({"path": relative, "sha256": digest(raw)}, record["placed"])
+        result = self.run_script("remove", str(self.head_corpus), str(self.record))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.head_files(), before)
+        self.assertFalse((self.head_corpus / "releases/release-r").exists())
+
+    def test_objects_that_do_not_check_are_not_placed(self) -> None:
+        raw, sha = earlier_object("release-r")
+        self.add("release-r", raw, "c" * 64)  # content digest is not the file name
+        self.add("release-x", raw, sha)  # names another release
+        self.add("Release_Bad", *earlier_object("Release_Bad"))  # not a release name
+        (self.base_corpus / "releases/release-q").mkdir(parents=True)
+        (self.base_corpus / "releases/release-q" / ("d" * 64 + ".json")).write_text("{not json")
+        outside = self.root / "outside"
+        outside.mkdir()
+        good_raw, good_sha = earlier_object("release-s")
+        (outside / f"{good_sha}.json").write_bytes(good_raw)
+        (self.base_corpus / "releases/release-s").symlink_to(outside, target_is_directory=True)
+        result = self.place()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("0 earlier release object(s)", result.stdout)
+        placed = {item["path"] for item in json.loads(self.record.read_text())["placed"]}
+        self.assertEqual(
+            {path for path in placed if path.startswith("releases/")},
+            {f"releases/release-a/{self.a_sha}.json"},
+        )
+
+    def test_the_head_pin_object_is_not_an_earlier_release(self) -> None:
+        raw, sha = earlier_object("release-b")
+        self.add("release-b", raw, sha)
+        result = self.place(head_release=("release-b", sha))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("0 earlier release object(s)", result.stdout)
+
+    def test_more_objects_than_the_bound_places_none(self) -> None:
+        for index in range(9):
+            self.add(f"release-r{index}", *earlier_object(f"release-r{index}", str(index)))
+        result = self.place()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("0 earlier release object(s)", result.stdout)
+
+    def test_an_earlier_object_never_overwrites_other_bytes(self) -> None:
+        raw, sha = earlier_object("release-r")
+        relative = self.add("release-r", raw, sha)
+        target = self.head_corpus / relative
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"other")
+        result = self.place()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exists in the head corpus with other bytes", result.stderr)
+        self.assertEqual(target.read_bytes(), b"other")
+
+
+def audit_block(start: str, end: str) -> str:
+    import textwrap
+
+    found = {step.get("name"): step for step in steps()}
+    run = found["Prepare protected-base manifest audit"]["run"]
+    assert run.count(start) == 1 and run.count(end) == 1
+    return textwrap.dedent(run.split(start, 1)[1].split(end, 1)[0])
+
+
+class EarlierReleaseFetch(unittest.TestCase):
+    """The base audit derives earlier releases from base manifests and fetches them."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.rules = self.root / "rules"
+        self.corpus = self.root / "corpus"
+        self.corpus.mkdir()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def manifest(self, relative: str, release, sha) -> None:
+        path = self.rules / ".axiom/encoding-manifests" / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"source_attestation": {
+            "corpus_release": release, "corpus_release_content_sha256": sha}}))
+
+    def derive(self, base_pin=("release-a", "a" * 64)):
+        import re
+
+        namespace = {"json": json, "os": os, "re": re, "sys": sys, "Path": Path, "base_pin": base_pin}
+        exec(audit_block("# carry-earlier-release-fetch-start", "# carry-earlier-release-fetch-end"), namespace)
+        return namespace["earlier_releases"](self.rules)
+
+    def test_only_valid_releases_of_base_manifests_other_than_the_pin(self) -> None:
+        self.manifest("us/a.json", "release-a", "a" * 64)  # the base pin
+        self.manifest("us/r.json", "release-r", "b" * 64)
+        self.manifest("us/r2.json", "release-r", "b" * 64)  # same release again
+        self.manifest("us/bad-name.json", "../release-x", "c" * 64)
+        self.manifest("us/bad-sha.json", "release-y", "xyz")
+        self.manifest("us/none.json", None, None)
+        (self.rules / ".axiom/encoding-manifests/us/broken.json").write_text("{not json")
+        (self.rules / ".axiom/encoding-manifests/us/list.json").write_text("[]")
+        outside = self.root / "outside.json"
+        outside.write_text(json.dumps({"source_attestation": {
+            "corpus_release": "release-z", "corpus_release_content_sha256": "d" * 64}}))
+        (self.rules / ".axiom/encoding-manifests/us/link.json").symlink_to(outside)
+        self.assertEqual(self.derive(), [("release-r", "b" * 64)])
+
+    def test_no_manifest_directory_and_too_many_releases_give_none(self) -> None:
+        self.assertEqual(self.derive(), [])
+        for index in range(9):
+            self.manifest(f"us/{index}.json", f"release-r{index}", "b" * 64)
+        self.assertEqual(self.derive(), [])
+
+    def fetch(self, served: dict[str, dict], ancestor: bool = True):
+        import hashlib
+        import re
+        import types
+
+        calls = []
+
+        def run(command, check=False, **_kwargs):
+            calls.append(command)
+            if command[0] == "git":
+                if not ancestor:
+                    raise subprocess.CalledProcessError(1, command)
+                return None
+            url, output = command[-1], Path(command[command.index("--output") + 1])
+            name = url.rsplit("/", 2)[-2]
+            if name not in served:
+                raise subprocess.CalledProcessError(22, command)
+            output.write_text(json.dumps(served[name]))
+            return None
+
+        fake = types.SimpleNamespace(
+            run=run, SubprocessError=subprocess.SubprocessError,
+            CalledProcessError=subprocess.CalledProcessError,
+        )
+        namespace = {
+            "json": json, "os": os, "re": re, "sys": sys, "Path": Path, "hashlib": hashlib,
+            "tempfile": tempfile, "subprocess": fake, "command": ["curl"], "registry": "",
+            "repo": self.rules, "corpus": self.corpus, "base_pin": ("release-a", "a" * 64),
+        }
+        exec(audit_block("# carry-earlier-release-fetch-start", "# carry-earlier-release-fetch-end"), namespace)
+        environment = {"RELEASE_BASE_URL": "https://example.invalid", "BASE_CORPUS_REF": "2" * 40}
+        previous = {key: os.environ.get(key) for key in environment}
+        os.environ.update(environment)
+        try:
+            exec(audit_block("# carry-earlier-release-objects-start", "# carry-earlier-release-objects-end"), namespace)
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        return calls
+
+    def test_a_checked_object_is_written_and_others_are_left_out(self) -> None:
+        good_raw, good_sha = earlier_object("release-r")
+        other_raw, other_sha = earlier_object("release-o", "o")
+        self.manifest("us/r.json", "release-r", good_sha)
+        self.manifest("us/wrong-digest.json", "release-w", "e" * 64)
+        self.manifest("us/missing.json", "release-m", "f" * 64)
+        self.manifest("us/renamed.json", "release-n", other_sha)
+        calls = self.fetch({
+            "release-r": json.loads(good_raw),
+            "release-w": json.loads(good_raw) | {"release": "release-w"},
+            "release-n": json.loads(other_raw),
+        })
+        written = sorted(str(p.relative_to(self.corpus)) for p in self.corpus.rglob("*.json"))
+        self.assertEqual(written, [f"releases/release-r/{good_sha}.json"])
+        self.assertEqual(json.loads((self.corpus / written[0]).read_text()), json.loads(good_raw))
+        ancestry = [call for call in calls if call[0] == "git"]
+        self.assertEqual(ancestry, [["git", "-C", str(self.corpus), "merge-base", "--is-ancestor", "3" * 40, "2" * 40]])
+
+    def test_an_object_whose_commit_is_not_in_the_protected_corpus_history_is_left_out(self) -> None:
+        raw, sha = earlier_object("release-r")
+        self.manifest("us/r.json", "release-r", sha)
+        self.fetch({"release-r": json.loads(raw)}, ancestor=False)
+        self.assertEqual(list(self.corpus.rglob("*.json")), [])
+
+
+class BaseReleaseCommit(unittest.TestCase):
+    """The head corpus repository gets the commit the base pin signs, objects only."""
+
+    def run_block(self, record: dict | None, *, present: bool, fetch_ok: bool = True):
+        found = {step.get("name"): step for step in steps()}
+        run = found["Reject manual RuleSpec changes"]["run"]
+        script = run[run.index("# carry-base-release-commit-start"):run.index("# carry-base-release-commit-end")]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools = root / "bin"
+            tools.mkdir()
+            (tools / "python").symlink_to(sys.executable)
+            calls = root / "calls.txt"
+            (tools / "git").write_text(
+                "#!/bin/bash\n"
+                f'echo "git $*" >> "{calls}"\n'
+                f'case "$*" in *cat-file*) exit {0 if present else 1};; *fetch*) exit {0 if fetch_ok else 1};; esac\n'
+            )
+            (tools / "sudo").write_text(f'#!/bin/bash\necho "sudo $*" >> "{calls}"\n')
+            for tool in ("git", "sudo"):
+                (tools / tool).chmod(0o755)
+            record_file = root / "record.json"
+            if record is not None:
+                record_file.write_text(json.dumps(record))
+            result = subprocess.run(
+                ["bash", "-c", "set -euo pipefail\n" + f'carry_record="{record_file}"\n' + script],
+                env={"PATH": f"{tools}:/usr/bin:/bin", "AXIOM_DEPENDENCY_ROOT": str(root / "deps")},
+                capture_output=True, text=True,
+            )
+            return result, calls.read_text().splitlines() if calls.exists() else []
+
+    def test_a_missing_commit_is_fetched_by_its_object_name_and_the_record_refreshed(self) -> None:
+        commit = "1" * 40
+        result, calls = self.run_block({"base_release_commit": commit}, present=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(calls), 3, calls)
+        self.assertIn(f"cat-file -e {commit}^{{commit}}", calls[0])
+        self.assertTrue(calls[1].endswith(f"fetch --quiet --no-tags --depth=1 origin {commit}"), calls[1])
+        self.assertIn("check.py refresh-corpus", calls[2])
+
+    def test_a_present_commit_is_not_fetched(self) -> None:
+        result, calls = self.run_block({"base_release_commit": "1" * 40}, present=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(calls), 1, calls)
+
+    def test_a_failed_fetch_is_not_an_error_and_refreshes_nothing(self) -> None:
+        result, calls = self.run_block({"base_release_commit": "1" * 40}, present=False, fetch_ok=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("could not fetch corpus commit", result.stderr)
+        self.assertFalse(any("sudo" in call for call in calls), calls)
+
+    def test_no_record_or_no_valid_commit_runs_no_git_command(self) -> None:
+        for record in (None, {}, {"base_release_commit": "main"}, {"base_release_commit": "1" * 39},
+                       {"base_release_commit": "--upload-pack=x"}, ["x"]):
+            result, calls = self.run_block(record, present=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(calls, [], record)
+
+
 if __name__ == "__main__":
     unittest.main()
