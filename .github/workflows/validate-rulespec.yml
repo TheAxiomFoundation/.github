@@ -6695,17 +6695,19 @@ jobs:
                       print(name, sha)
           except Exception:
               pass' "$earlier_inventory" 2>/dev/null || true)"
-            while read -r earlier_name earlier_sha; do
+            # The list is read on descriptor 3 and the command gets no input, so
+            # nothing the command runs can consume the rest of the list.
+            while read -r earlier_name earlier_sha <&3; do
               [ -n "$earlier_name" ] && [ -n "$earlier_sha" ] || continue
               if place_with_retries checkpoint_base_corpus base_corpus_fetch_with_credentials corpus-fetch \
                 --corpus-path "$base_dependencies/axiom-corpus" \
                 --release "$earlier_name" \
-                --content-sha256 "$earlier_sha"; then
+                --content-sha256 "$earlier_sha" < /dev/null; then
                 echo "Carry earlier releases: provisions of $earlier_name are in the protected-base corpus."
               else
                 echo "::warning::Carry earlier releases: provisions of $earlier_name not placed; manifests attested to it are not carried"
               fi
-            done <<< "$earlier_list"
+            done 3<<< "$earlier_list"
           fi
           # carry-earlier-release-provisions-end
           sudo "$(command -v python)" -I /opt/axiom-dependency-integrity/check.py refresh-base-corpus

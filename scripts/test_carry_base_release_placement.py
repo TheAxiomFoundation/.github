@@ -385,6 +385,48 @@ class EarlierReleaseObjects(Placement):
         self.assertIn("0 earlier release object(s) available", result.stdout)
         self.assertEqual(self.release_paths(), {f"releases/release-a/{self.a_sha}.json"})
 
+    def test_an_inventory_object_is_checked_again_against_its_own_name_and_digest(self) -> None:
+        """The inventory's file digest is right; the object is not what its path says."""
+        raw, sha = earlier_object("release-r")
+        # The object's content digest is not the file name.
+        self.add("release-r", raw, "c" * 64)
+        # The object names another release.
+        self.add("release-x", raw, sha)
+        # content_sha256 inside the object is not the file name (content digest is).
+        edited = json.loads(raw) | {"content_sha256": "d" * 64}
+        self.add("release-y", json.dumps(edited | {"release": "release-y"}).encode(), sha)
+        # The content was edited; the name and content_sha256 fields still match the path.
+        stale = json.loads(raw)
+        stale["content"]["marker"] = "edited after signing"
+        self.add("release-r", json.dumps(stale).encode(), sha)
+        self.assertEqual(json.loads((self.base_corpus / f"releases/release-r/{sha}.json").read_text())["content_sha256"], sha)
+        result = self.place()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("0 earlier release object(s) available", result.stdout)
+        self.assertEqual(self.release_paths(), {f"releases/release-a/{self.a_sha}.json"})
+
+    def test_a_base_file_with_other_bytes_is_not_copied_at_all(self) -> None:
+        """The source is checked before anything is made in the head corpus."""
+        self.add_with_provisions()
+        result = self.place()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = json.loads(self.record.read_text())
+        self.assertNotIn("data/corpus/provisions/us/guidance", record["created_dirs"])
+        self.assertFalse((self.head_corpus / "data/corpus/provisions/us/guidance").exists())
+
+    def test_an_earlier_provisions_file_reached_through_a_symlink_is_not_placed(self) -> None:
+        path = "data/corpus/provisions/us/manual/linked.jsonl"
+        data = b'{"row": "linked"}\n'
+        self.add("release-r", *earlier_object("release-r", files={path: data}))
+        outside = self.root / "outside-provisions"
+        outside.mkdir()
+        (outside / "linked.jsonl").write_bytes(data)
+        (self.base_corpus / "data/corpus/provisions/us/manual").symlink_to(outside, target_is_directory=True)
+        result = self.place()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1 earlier release object(s) available, with 0 of their provisions file(s) placed", result.stdout)
+        self.assertFalse((self.head_corpus / path).exists())
+
     def test_an_object_reached_through_a_symlink_is_not_placed(self) -> None:
         raw, sha = earlier_object("release-s")
         outside = self.root / "outside"
@@ -821,7 +863,9 @@ class EarlierReleaseProvisionsFetch(unittest.TestCase):
             prelude = (
                 "set -euo pipefail\n"
                 f'base_dependencies="{root}/deps"\n'
-                f'place_with_retries() {{ echo "$*" >> "{calls}"; case "$*" in *"{fail or "NEVER"}"*) return 1;; esac; return 0; }}\n'
+                # The stand-in reads its standard input to the end, as a real
+                # command may: the loop must not hand it the list.
+                f'place_with_retries() {{ cat > /dev/null; echo "$*" >> "{calls}"; case "$*" in *"{fail or "NEVER"}"*) return 1;; esac; return 0; }}\n'
             )
             result = subprocess.run(
                 ["bash", "-c", prelude + script + "\necho reached-the-end\n"],
