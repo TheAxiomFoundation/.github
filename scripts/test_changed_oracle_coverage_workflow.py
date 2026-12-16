@@ -1,32 +1,27 @@
 #!/usr/bin/env python3
 """Exercise validate-rulespec.yml's changed-file PolicyEngine oracle coverage gate.
 
-The gate runs ``axiom-encode oracle-coverage --root "$GITHUB_WORKSPACE" --json``
-and keeps report items for the pull request's changed RuleSpec modules. The
-classifier reports ``items[].file`` relative to the root it was given, so the
-filter must anchor on the report's ``root`` rather than assume a layout. Until
-this test existed the filter keyed on ``<repo>/<path>`` while the hardened
-workflow's exact-checkout root yields repo-relative paths: every pull request
-passed with "0 output(s)" and unmapped outputs only failed on main after merge
-(rulespec-et PR #15, rulespec-rw c10b566).
+The filter matches selected atomic modules to ``items[].file`` relative to the
+report's ``root``. The fixtures exercise both checkout-relative paths and paths
+that include the repository name when the root is the checkout's parent.
 
-Invariants checked for every generated scenario:
+In the generated scenarios, "changed" means selected for coverage.
 
-* Specification: the gate fails iff a changed module that defines executable
+* The gate fails if and only if a changed module that defines executable
   outputs matched no report item, or a matched item is unmapped, or a matched
   item is comparable but untested. Otherwise it passes and reports the number
   of matched outputs.
-* No vacuous pass: a passing gate matched at least one item for every changed
+* A passing gate matched at least one item for every changed
   module that defines executable outputs.
-* Layout invariance: the verdict is identical whether the classifier ran on
+* The verdict is identical whether the classifier ran on
   the exact checkout (repo-relative paths) or on the parent workspace
   (``<repo>/...`` paths, the nested rulespec-us/rulespec-us layout).
-* Isolation: items for unchanged modules and for sibling checkouts never
+* Items for unselected modules and for sibling checkouts never
   change the verdict.
-* Push-gate parity (differential): when every module changed and every module
-  was classified, the gate agrees with the whole-repository push gate
-  (``--fail-on-unmapped --fail-on-untested-comparable``).
-* Legacy parity (differential): on the parent-workspace layout, where
+* When every module changed and was classified, compare with the encoder's
+  whole-repository decision when installed. The standalone CI job uses a
+  reference model of the same two flags.
+* On the parent-workspace layout, where
   validate-rulespec-legacy-pending-safe.yml keeps its ``<repo>/<path>`` keys,
   the gate and the legacy filter pick the same items and reach the same
   verdict for the statuses both handle alike.
@@ -39,13 +34,19 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
+from importlib.util import find_spec
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
+
+from test_validate_rulespec_workflow import run_validation_targets, selection_workflow
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/validate-rulespec.yml"
@@ -179,7 +180,7 @@ def run_gate(
         return Result(status, stdout.getvalue(), stderr.getvalue())
 
 
-def et_pr15_fixture(base: Path, root_kind: str, status: str, tested: bool = True):
+def five_output_fixture(base: Path, root_kind: str, status: str, tested: bool = True):
     workspace, root = layout(base, "rulespec-et", root_kind)
     names = [f"output_{index}" for index in range(5)]
     write_module(workspace, ET_MODULE, [{"name": name, "kind": "derived"} for name in names])
@@ -194,9 +195,88 @@ def et_pr15_fixture(base: Path, root_kind: str, status: str, tested: bool = True
 # --- Example regressions -------------------------------------------------
 
 
-def test_rulespec_et_pr15_unmapped_outputs_fail_on_the_pull_request() -> None:
+def test_nested_programs_module_reaches_changed_coverage() -> None:
+    module = "il/statutes/programs/benefit.yaml"
+    paths = [module, "il/programs/benefit.yaml", "programs/benefit.yaml"]
+    # Explicit roots put both ProgramSpec locations in scope for the selector.
+    mode, selected, companions = run_validation_targets(
+        dict.fromkeys(paths, ""), roots="il programs", roots_input="il programs"
+    )
     with tempfile.TemporaryDirectory() as temp:
-        workspace, root, items = et_pr15_fixture(Path(temp), "exact", "unmapped")
+        workspace, root = layout(Path(temp), "rulespec-il", "exact")
+        for path in paths:
+            (workspace / path).parent.mkdir(parents=True, exist_ok=True)
+            (workspace / path).touch()
+        report = [item(module, "il:statutes/programs/benefit#output_0", "unmapped")]
+        result = run_gate(workspace, root=root, items=report, changed=selected)
+    assert (mode, selected, companions) == ("changed", [module], []), (selected, result)
+    assert result.status == 1 and "#output_0: unmapped" in result.stderr, result
+
+
+def guard_program_spec_path():
+    """Load the workflow's own predicate and its jurisdiction expression."""
+    steps = selection_workflow(WORKFLOW_TEXT)["jobs"]["shards"]["steps"]
+    guard = next(s["run"] for s in steps if "def program_spec_path(" in s.get("run", ""))
+    jurisdiction = next(line for line in guard.splitlines() if line.startswith("JURISDICTION ="))
+    predicate = guard[guard.index("def program_spec_path("):guard.index("def encoded_module_path(")]
+    namespace = {"re": re}
+    exec(jurisdiction + "\n" + predicate, namespace)
+    return namespace["program_spec_path"]
+
+
+@settings(max_examples=12, deadline=None, database=None)
+@example("0", 1)
+@given(st.text(alphabet="ab09_-", min_size=1, max_size=8), st.integers(1, 4))
+def test_programs_exclusions_match_guard(suffix: str, depth: int) -> None:
+    directories = [
+        "il/statutes", "programs", "il/programs", "il/programs/nested",
+        "il/statutes/programs", "statutes/programs",
+        "us-ca-1_x/programs", "uk--x/programs", f"fr-{suffix}/programs",
+        "il/statutes/" + "part/" * depth + "programs",
+    ]
+    # Distinct stems prevent one find loop from adding the other loop's file.
+    modules = [f"{directory}/benefit.yaml" for directory in directories]
+    companions = [f"{directory}/other.test.yml" for directory in directories]
+    program_spec_path = guard_program_spec_path()
+    expected = sorted(path for path in modules if not program_spec_path(path))
+    expected_tests = sorted(path for path in companions if not program_spec_path(path))
+    steps = selection_workflow(WORKFLOW_TEXT)["jobs"]["validate"]["steps"]
+    selector = next(s for s in steps if s.get("id") == "validation_targets")
+    money = next(s for s in steps if s.get("name") == "Require money proof atoms")
+    source = selector["run"]
+    functions = source[source.index("rulespec_file_list="):source.index("classify_toolchain_change()")]
+    source = money["run"]
+    scan = source[source.index("atomic_roots=()"):source.index('if [ "${#money_atom_files[@]}"')]
+    roots = " ".join(sorted({path.split("/")[0] for path in modules}))
+    with tempfile.TemporaryDirectory() as temp:
+        for path in modules + companions:
+            target = Path(temp) / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.touch()
+
+        def run(step: dict, script: str, *paths: str) -> list[str]:
+            return subprocess.run(
+                ["bash", "-euc", script, "bash", *paths], cwd=temp,
+                text=True, check=True, capture_output=True,
+                env={**os.environ, **step["env"], "RUNNER_TEMP": temp,
+                     "VALIDATE_ROOTS": roots, "VALIDATE_ROOTS_INPUT": roots},
+            ).stdout.splitlines()
+
+        run(selector, functions + 'for path do add_rulespec_target "$path"; done', *modules)
+        direct = sorted((Path(temp) / "rulespec-files.txt").read_text().splitlines())
+        run(selector, functions + "add_all_rulespec_targets")
+        full = sorted((Path(temp) / "rulespec-files.txt").read_text().splitlines())
+        tests = sorted((Path(temp) / "rulespec-test-files.txt").read_text().splitlines())
+        atoms = sorted(run(money, scan + 'printf "%s\\n" "${money_atom_files[@]}"'))
+    assert direct == expected, (direct, expected)
+    assert full == expected, (full, expected)
+    assert tests == expected_tests, (tests, expected_tests)
+    assert atoms == expected, (atoms, expected)
+
+
+def test_checkout_relative_unmapped_outputs_fail_on_the_pull_request() -> None:
+    with tempfile.TemporaryDirectory() as temp:
+        workspace, root, items = five_output_fixture(Path(temp), "exact", "unmapped")
         # The pre-fix key set never intersected repo-relative report paths.
         assert not {f"rulespec-et/{ET_MODULE}"} & {entry["file"] for entry in items}
         result = run_gate(workspace, root=root.resolve(), items=items, changed=[ET_MODULE])
@@ -208,7 +288,7 @@ def test_rulespec_et_pr15_unmapped_outputs_fail_on_the_pull_request() -> None:
 def test_parent_workspace_root_gives_the_same_verdict() -> None:
     for status, expected in (("unmapped", 1), ("comparable", 0)):
         with tempfile.TemporaryDirectory() as temp:
-            workspace, root, items = et_pr15_fixture(Path(temp), "parent", status)
+            workspace, root, items = five_output_fixture(Path(temp), "parent", status)
             assert items[0]["file"] == f"rulespec-et/{ET_MODULE}"
             result = run_gate(workspace, root=root.resolve(), items=items, changed=[ET_MODULE])
             assert result.status == expected, result
@@ -218,7 +298,7 @@ def test_parent_workspace_root_gives_the_same_verdict() -> None:
 
 def test_sibling_checkout_items_never_match() -> None:
     with tempfile.TemporaryDirectory() as temp:
-        workspace, root, items = et_pr15_fixture(Path(temp), "parent", "comparable")
+        workspace, root, items = five_output_fixture(Path(temp), "parent", "comparable")
         # A sibling rulespec-us symlink in the parent workspace contributes
         # items whose path differs from a changed file only in its first part.
         sibling = [
@@ -253,14 +333,14 @@ def test_unresolved_root_spelling_is_accepted() -> None:
         real.mkdir()
         link = Path(temp) / "link"
         link.symlink_to(real, target_is_directory=True)
-        workspace, root, items = et_pr15_fixture(link, "exact", "comparable")
+        workspace, root, items = five_output_fixture(link, "exact", "comparable")
         result = run_gate(workspace, root=root, items=items, changed=[ET_MODULE])
         assert result.status == 0, result
 
 
 def test_untested_comparable_fails() -> None:
     with tempfile.TemporaryDirectory() as temp:
-        workspace, root, items = et_pr15_fixture(Path(temp), "exact", "comparable", tested=False)
+        workspace, root, items = five_output_fixture(Path(temp), "exact", "comparable", tested=False)
         result = run_gate(workspace, root=root.resolve(), items=items, changed=[ET_MODULE])
         assert result.status == 1, result
         assert "comparable but not covered by companion tests" in result.stderr
@@ -269,14 +349,14 @@ def test_untested_comparable_fails() -> None:
 def test_statuses_outside_the_push_gate_do_not_fail() -> None:
     for status in ("known_not_comparable", "pending_classification", "incomplete_comparable"):
         with tempfile.TemporaryDirectory() as temp:
-            workspace, root, items = et_pr15_fixture(Path(temp), "exact", status, tested=False)
+            workspace, root, items = five_output_fixture(Path(temp), "exact", status, tested=False)
             result = run_gate(workspace, root=root.resolve(), items=items, changed=[ET_MODULE])
             assert result.status == 0, (status, result)
 
 
 def test_changed_module_missing_from_report_fails_loudly() -> None:
     with tempfile.TemporaryDirectory() as temp:
-        workspace, root, items = et_pr15_fixture(Path(temp), "exact", "comparable")
+        workspace, root, items = five_output_fixture(Path(temp), "exact", "comparable")
         for report_items in ([], [dict(entry, file=f"rulespec-et/{entry['file']}") for entry in items]):
             result = run_gate(workspace, root=root.resolve(), items=report_items, changed=[ET_MODULE])
             assert result.status == 1, result
@@ -320,7 +400,7 @@ def test_executable_kinds_and_counts_match_the_classifier() -> None:
 
 def test_unchanged_module_items_do_not_gate_the_pull_request() -> None:
     with tempfile.TemporaryDirectory() as temp:
-        workspace, root, items = et_pr15_fixture(Path(temp), "exact", "comparable")
+        workspace, root, items = five_output_fixture(Path(temp), "exact", "comparable")
         write_module(workspace, "et/statutes/old.yaml", [{"name": "x", "kind": "derived"}])
         stale = [item("et/statutes/old.yaml", "et:statutes/old#x", "unmapped")]
         result = run_gate(workspace, root=root.resolve(), items=items + stale, changed=[ET_MODULE])
@@ -329,7 +409,7 @@ def test_unchanged_module_items_do_not_gate_the_pull_request() -> None:
 
 def test_report_root_must_be_stated_and_contain_the_workspace() -> None:
     with tempfile.TemporaryDirectory() as temp, tempfile.TemporaryDirectory() as other:
-        workspace, _, items = et_pr15_fixture(Path(temp), "exact", "comparable")
+        workspace, _, items = five_output_fixture(Path(temp), "exact", "comparable")
         missing = run_gate(workspace, root=None, items=items, changed=[ET_MODULE])
         assert missing.status == 1 and "coverage report has no root" in missing.stderr
         elsewhere = run_gate(workspace, root=Path(other).resolve(), items=items, changed=[ET_MODULE])
@@ -450,12 +530,37 @@ def expected_verdict(scenario: dict) -> tuple[int, int]:
     return (1 if failed else 0), matched
 
 
-def push_gate_fails(items: list[dict]) -> bool:
-    """axiom-encode oracle-coverage --fail-on-unmapped --fail-on-untested-comparable."""
+def reference_push_gate_fails(items: list[dict]) -> bool:
+    """Reference model for the two push flags when axiom-encode is absent."""
     return any(
         entry["status"] == "unmapped" or (entry["status"] == "comparable" and not entry["tested"])
         for entry in items
     )
+
+
+def encoder_push_status(root: Path, items: list[dict]) -> int:
+    """Supply generated items, leaving report aggregation and the decision to the tools."""
+    from axiom_encode import cli
+    from axiom_oracles.bridges import coverage
+
+    outputs = [
+        coverage.PolicyEngineCoverageItem(
+            **entry, rule_name=entry["legal_id"].split("#")[-1], kind="derived", program="fixture"
+        )
+        for entry in items
+    ]
+    args = SimpleNamespace(
+        root=root, oracle="policyengine", program=None, json=True,
+        fail_on_unmapped=True, fail_on_untested_comparable=True,
+    )
+    with patch.object(coverage, "_iter_policyengine_coverage_items", return_value=outputs):
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                cli.cmd_oracle_coverage(args)
+            except SystemExit as exc:
+                assert exc.code in (0, 1), exc.code
+                return exc.code
+    raise AssertionError("oracle-coverage --json did not return an exit status")
 
 
 def passed_outputs(result: Result) -> int | None:
@@ -501,7 +606,11 @@ def test_property_agrees_with_push_gate_when_everything_changed(scenario: dict) 
     with tempfile.TemporaryDirectory() as temp:
         workspace, root, items, changed = build(Path(temp), scenario, "exact")
         result = run_gate(workspace, root=root, items=items, changed=changed)
-    assert (result.status == 1) == push_gate_fails(items), (scenario, result)
+        if find_spec("axiom_encode") is None:
+            expected = int(reference_push_gate_fails(items))
+        else:
+            expected = encoder_push_status(root, items)
+    assert result.status == expected, (scenario, result, expected)
 
 
 # Statuses both filters treat alike: the legacy filter also refuses

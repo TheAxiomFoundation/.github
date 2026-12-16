@@ -70,9 +70,17 @@ accept the flag. A bootstrap repository with no content yet leaves it off. A
 pull request that only adds or changes this input runs this step in
 `full-caller-inputs` mode.
 
-Every other pull request runs the changed-file step, which makes the same two
-checks on the modules it changes. A changed module that defines outputs but is
-missing from the classifier's report fails.
+In other `pull_request` modes, the changed-file step checks the selected
+atomic modules for unmapped outputs and comparable outputs without tests.
+It also fails if a selected module defines executable outputs but has no
+report item. A changed companion test selects its module. Revalidating
+importers can select unchanged modules too. An empty selection passes, and
+Belgium skips this filter.
+
+Changing only the corpus release or its content hash does not trigger
+whole-repository oracle coverage. The same applies to changing only the
+encoder floor (`axiom_encode_ref`) when `encoder-verifier` is `main` and the
+generated guard is enabled.
 
 Pin the reusable workflow itself by commit SHA. The workflow accepts no mutable
 dependency refs: each dependency input must be a full commit SHA, and the

@@ -6527,6 +6527,9 @@ jobs:
         id: validation_targets
         shell: bash
         env:
+          # Mirror program_spec_path in the selector and money-atom scan.
+          # A deeper programs/ directory can contain atomic modules.
+          PROGRAM_SPEC_ROOT_RE: &program-spec-root-re '^([a-z]{2}(-[a-z0-9_]+)*/)?programs/'
           VALIDATE_ROOTS: ${{ steps.resolve_roots.outputs.roots }}
           VALIDATE_ROOTS_INPUT: ${{ needs.shards.outputs.caller-roots-mode || inputs.validate-roots }}
           REVALIDATE_SHARDS: ${{ needs.shards.outputs.revalidate-shards }}
@@ -6557,13 +6560,9 @@ jobs:
 
           add_rulespec_target() {
             local path="$1"
-            case "$path" in
-              # Composition specs (the programs root, canonically nested
-              # under the jurisdiction dir) are axiom-compose inputs, not
-              # atomic RuleSpec modules — the encoder rejects them from
-              # atomic validation by design.
-              */programs/*|programs/*) return ;;
-            esac
+            if [[ "$path" =~ $PROGRAM_SPEC_ROOT_RE ]]; then
+              return 0
+            fi
             if [ "$VALIDATE_ROOTS_INPUT" = "auto" ]; then
               local canonical=false
               local root
@@ -6608,8 +6607,7 @@ jobs:
               for root in $VALIDATE_ROOTS; do
                 if [ -d "$root" ]; then
                   find "$root" -type f \( -name "*.yaml" -o -name "*.yml" \) \
-                    ! -name "*.test.yaml" ! -name "*.test.yml" \
-                    ! -path "*/programs/*"
+                    ! -name "*.test.yaml" ! -name "*.test.yml"
                 fi
               done
             )
@@ -6618,8 +6616,7 @@ jobs:
             done < <(
               for root in $VALIDATE_ROOTS; do
                 if [ -d "$root" ]; then
-                  find "$root" -type f \( -name "*.test.yaml" -o -name "*.test.yml" \) \
-                    ! -path "*/programs/*"
+                  find "$root" -type f \( -name "*.test.yaml" -o -name "*.test.yml" \)
                 fi
               done
             )
@@ -7698,6 +7695,7 @@ jobs:
         if: ${{ inputs.run-money-atom-check && matrix.shard == needs.shards.outputs.first }}
         shell: bash
         env:
+          PROGRAM_SPEC_ROOT_RE: *program-spec-root-re
           VALIDATE_ROOTS: ${{ needs.shards.outputs.caller-validation-roots || needs.shards.outputs.roots }}
           VALIDATE_ROOTS_INPUT: ${{ needs.shards.outputs.caller-roots-mode || inputs.validate-roots }}
         run: |
@@ -7724,11 +7722,13 @@ jobs:
           for root in "${atomic_roots[@]}"; do
             if [ -d "$root" ]; then
               while IFS= read -r path; do
+                if [[ "$path" =~ $PROGRAM_SPEC_ROOT_RE ]]; then
+                  continue
+                fi
                 money_atom_files+=("$path")
               done < <(
                 find "$root" -type f \( -name "*.yaml" -o -name "*.yml" \) \
-                  ! -name "*.test.yaml" ! -name "*.test.yml" \
-                  ! -path "*/programs/*"
+                  ! -name "*.test.yaml" ! -name "*.test.yml"
               )
             fi
           done

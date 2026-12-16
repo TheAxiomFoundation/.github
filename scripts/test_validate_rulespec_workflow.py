@@ -1396,7 +1396,8 @@ def selector_shell_source(source: str) -> str:
 
 
 def run_validation_targets(
-    changes: dict[str, str], *, event: str = "pull_request"
+    changes: dict[str, str], *, event: str = "pull_request", roots: str = "us",
+    roots_input: str = "auto",
 ) -> tuple[str, list[str], list[str]]:
     """Execute the workflow's real selector against a synthetic Git diff."""
     import yaml
@@ -1454,8 +1455,10 @@ def run_validation_targets(
                 "RUNNER_TEMP": str(runner_temp),
                 "GITHUB_ENV": str(runner_temp / "env"),
                 "GITHUB_OUTPUT": str(output),
-                "VALIDATE_ROOTS": "us",
-                "VALIDATE_ROOTS_INPUT": "auto",
+                "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
+                "PROGRAM_SPEC_ROOT_RE": step["env"]["PROGRAM_SPEC_ROOT_RE"],
+                "VALIDATE_ROOTS": roots,
+                "VALIDATE_ROOTS_INPUT": roots_input,
                 "DEPENDENCY_PINS_CHANGED": bound.get("dependency_pins_changed", "false"),
             },
             capture_output=True,
@@ -1889,6 +1892,7 @@ def run_import_aware_selection(
                 "VALIDATE_ROOTS_INPUT": outputs.get("caller-validation-roots") or roots_input,
             })["roots"]
             target_outputs = run(source, f"targets-{shard}", {
+                "PROGRAM_SPEC_ROOT_RE": targets["env"]["PROGRAM_SPEC_ROOT_RE"],
                 "VALIDATE_ROOTS": roots,
                 "VALIDATE_ROOTS_INPUT": outputs.get("caller-roots-mode") or roots_input,
                 "VALIDATION_SHARD": shard,
@@ -6085,6 +6089,7 @@ def pin_only_binding_and_selection(*, literal: bool) -> None:
         selected = subprocess.run(["bash", "-c", source], cwd=fixture.root, env={
             **os.environ, "GITHUB_SHA": head, "RUNNER_TEMP": directory,
             "GITHUB_ENV": str(runner_temp / "env"), "GITHUB_OUTPUT": str(selected_output),
+            "PROGRAM_SPEC_ROOT_RE": select["env"]["PROGRAM_SPEC_ROOT_RE"],
             "VALIDATE_ROOTS": "us", "VALIDATE_ROOTS_INPUT": "auto",
             "DEPENDENCY_PINS_CHANGED": bound["dependency_pins_changed"],
         }, capture_output=True, text=True, timeout=30)
