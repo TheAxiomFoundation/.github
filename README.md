@@ -50,6 +50,26 @@ jobs:
 By default, the workflow validates RuleSpec YAML under `statutes/`,
 `regulations/`, and `policies/`.
 
+The whole-repository oracle coverage step runs the pinned encoder's
+`oracle-coverage` over the checkout with `--fail-on-unmapped` and
+`--fail-on-untested-comparable`. Once a run's earlier checks pass, the step runs
+on the events that protected-input validation accepts. Those events are `push`,
+`schedule` and `workflow_dispatch` on the default branch, `merge_group`,
+`pull_request` in `full-toolchain-bump` or `full-caller-inputs` mode, and
+`pull_request_target`, which checks the default branch's checkout. A report
+with no executable outputs passes unless the caller sets
+`oracle-coverage-fail-on-empty: true`, adding `--fail-on-empty`. Turn it on once
+a correctly routed checkout is expected to produce at least one executable
+output in the coverage report, so that a routing fault that hides every module
+fails the step instead of passing on zero outputs
+([TheAxiomFoundation/axiom-oracles#712](https://github.com/TheAxiomFoundation/axiom-oracles/issues/712)).
+A checkout with no executable output in any module or ProgramSpec (for
+example, every module defines only source relations and no ProgramSpec declares
+an output) reports zero and fails with the flag on. The pinned encoder must
+accept the flag. A bootstrap repository with no content yet leaves it off. A
+pull request that only adds or changes this input runs this step in
+`full-caller-inputs` mode.
+
 Pin the reusable workflow itself by commit SHA. The workflow accepts no mutable
 dependency refs: each dependency input must be a full commit SHA, and the
 checked-out commit must be an ancestor of that repository's remotely advertised
@@ -175,6 +195,148 @@ runtime for slower runners. Side-branch history can be larger, so this is an
 operational budget rather than a guaranteed runtime bound. A timeout never
 admits a rewind: it fails the proof job, skips dependent validation, and makes
 the aggregate check fail.
+
+### Encoder-main verifier
+
+The `encoder-verifier` mode defaults to `pinned`, which keeps the existing
+behavior: `axiom_encode_ref` verifies every pull request. With `main`
+(axiom-encode#2091, #2093, #2095):
+
+- The `shards` job resolves official `TheAxiomFoundation/axiom-encode` `main`
+  once per run (`verifier_encode_ref`). Every matrix leg checks out, attests
+  and runs that exact commit. The guard step runs `axiom-encode
+  verifier-identity` and writes the verifier commit, version and producer
+  floor to the check summary.
+- `axiom_encode_ref` becomes the producer floor. The head guard passes
+  `--encoder-producer-floor <axiom_encode_ref>`: a signed producer is
+  admitted when it is the floor or a first-parent `main` descendant of it.
+  Moving the floor revokes every producer below it; the guard then fails for
+  their manifests until they are re-encoded.
+- A change of `axiom_encode_ref` alone is not a dependency bump. It runs the
+  first shard only (generated guard and whole-repository gates) with no
+  module targets.
+- A change of `known-validation-gaps.yaml` with, at most, the matching
+  `validation_waiver_set_sha256` in `.axiom/toolchain.toml` validates only the
+  modules whose waiver records changed (mode `changed-waiver-ledger`). The
+  waiver audit and generated guard still run on the whole repository.
+  Per-file waiver bindings (axiom-encode#2092) keep the signed manifests of
+  other files admissible.
+- Engine, composer, workflow and corpus pins stay full gates. A corpus pin
+  keeps today's behavior (changed-file mode for a corpus-only toolchain
+  change in the default selector, full targets with import-aware selection):
+  the workflow cannot yet derive the files that cite changed provisions, so
+  citing-file scoping is not done here.
+- The mode is protected configuration: `[workflow_toolchain] encoder_verifier
+  = "main"` in `.axiom/workflow-toolchain.toml`. The `encoder-verifier` input
+  must equal it (a pull request controls its own caller), and changing the key
+  is a full dependency change.
+- A change of the mode (`pinned` to `main`, or back) may also restate the
+  waiver ledger, because the new verifier computes other failure
+  fingerprints for files that are already waived. This is one of the two
+  cases where `known-validation-gaps.yaml` may ride with a dependency
+  change. The other is the corpus release re-pin below, and every other pin
+  change still refuses the ledger. The change may contain only
+  `.axiom/workflow-toolchain.toml`, the caller workflow, the ledger and the
+  matching `validation_waiver_set_sha256`. Three checks apply, and each one
+  fails closed:
+  - "Enforce validation waiver ratchet" rebuilds the head ledger from the
+    protected-base bytes. Only the `fingerprint` value of an `active` record
+    may change (to another `sha256:<64 hex>`), and an entry with an `active`
+    record and no `pending` record may be removed. Owner, issue, expiry,
+    `pending` records, order and comments stay byte-identical. No entry is
+    added. No other pin may move, except the hold and, on a switch to
+    `main`, the floor (forward only). A revert to `pinned` must keep
+    `axiom_encode_ref`, because that commit becomes the verifier.
+  - The supervised waiver audit runs with `--verifier-restate` under the
+    resolved verifier on the whole repository: each restated fingerprint
+    must equal the failure that the verifier observes, and each removed
+    file must pass. So the head ledger has one valid content. A verifier
+    without `--verifier-restate` (before axiom-encode#2101) fails the step.
+  - The generated guard runs on the whole repository for a configuration
+    change. There it applies the same record rule and refuses RuleSpec
+    files, manifests and receipts beside a restate. The ratchet and the
+    audit above do not depend on it.
+  - After a revert to `pinned`, the pinned `axiom_encode_ref` is the
+    verifier. A revert that restates the ledger thus needs a pin at or
+    after axiom-encode#2101; an older pin fails the audit step.
+
+  A restate does not add a waiver, and a file that fails with no waiver
+  still fails the change. It does re-approve the new failure of a file that
+  is already waived, with the same owner, issue and expiry: review the
+  restated failures. `pending` records cannot change, so do not switch the
+  mode while a waiver renewal is staged and not yet consumed. A ledger
+  layout that the rebuild cannot read (flow style, CRLF line ends) is
+  refused; reformat it in an ordinary ledger change first.
+- A corpus release re-pin may also carry the waiver ledger (#152), because a
+  new signed release can resolve waived failures or need a staged approval.
+  The change must contain exactly `.axiom/workflow-toolchain.toml`,
+  `.axiom/toolchain.toml` and `known-validation-gaps.yaml`. The workflow
+  table must have one `axiom_corpus_ref = "<40 lowercase hex>"` line at the
+  base and at the head, and must be byte-identical apart from a different
+  value on that line, so the verifier and every other pin stay as they are.
+  The release identity (`axiom_corpus_release` and
+  `axiom_corpus_release_content_sha256`) must change, and the resolved
+  dependency change must be `axiom_corpus_ref` alone. Anything else, or a
+  configuration that cannot be read, is refused as before. "Enforce
+  validation waiver ratchet" then accepts the ledger only when each
+  protected-base entry is kept exactly, removed, or replaced by exactly
+  `{active: <its protected-base pending record>}`, and at least one entry is
+  removed or consumed. No entry or record may be added or changed any other
+  way. Release authentication, the supervised waiver audit and the head
+  guard still run.
+- A floor-only change runs the head guard with `--all` twice, at the base
+  floor and at the new floor, and fails only on issues that are new at the
+  new floor (the ordinary guard of the pull request's own changes also
+  runs): producers below the new floor are revoked, and the repository's
+  standing issues stay inherited. With `run-generated-guard: false`,
+  floor-only and ledger scoping are off (full dependency bump and default
+  selection).
+- `[workflow_toolchain] encoder_verifier_hold = "<40-hex commit>"`
+  (**required** in `main` mode; refused in `pinned` mode) verifies with that
+  axiom-encode commit. The `main` tip is not accepted: it would let every
+  axiom-encode merge change the verifier of every file with no rules pull
+  request. "Authenticate dependency commits" checks in workflow shell,
+  before any verifier code runs, that the verifier (tip or hold) is on
+  first-parent `main` at or after the floor; "Record the encoder-main
+  verifier" records it. A change of the hold (alone, with the floor or with
+  another pin) is a full dependency bump: every file and every waiver is
+  checked under the new verifier before the change can merge. Only a
+  floor-only change runs the first shard and the guard ratchet with `--all`,
+  because the floor changes no verifier. A hold in `pinned`
+  mode, a missing hold in `main` mode, or a value that is not a full
+  commit, fails.
+- With `import-aware-selection`, a ledger-only change still selects the full
+  matrix: changed waiver records are global validation inputs there.
+- Every change that leaves `main` mode with another `axiom_encode_ref` (a
+  floor-only change, a floor move beside other pins, or a switch from
+  `pinned` to `main`) must move `axiom_encode_ref` forward on first-parent
+  `main`; lowering the floor fails, because it would re-admit revoked
+  producers.
+- Push runs compare with the previous `main` commit, not with the floor
+  change. So that a content pull request signed below a new floor cannot
+  merge after the floor pull request passed, require pull requests to be up
+  to date with `main` (or use a merge queue) before callers use `main` mode.
+- With `main`, every merge to axiom-encode `main` changes verification for
+  every caller in `main` mode at once; the check summary records which
+  verifier ran. Protect axiom-encode `main` (required review) before callers
+  opt in.
+- A full dependency bump (for example an engine pin) in `main` mode audits
+  the base with the base floor encoder and the head with encoder `main`, so
+  the comparison also shows every difference between the floor and `main`.
+- A drift target that does not exist gives a full run.
+- The validate step prints one `RULESPEC_VALIDATION_CHUNK files=N status=S
+  single=PATH|-` line after each worker's log, for callers that turn failures
+  into per-file issues (the validator prints no summary for a one-file chunk),
+  then one `RULESPEC_VALIDATION_CHUNKS total=N` line.
+- Any parse error in the scope step keeps the default selection.
+- `drift-targets` (JSON list of module paths) scopes a `schedule` or
+  `workflow_dispatch` run to those modules and their companions, for the
+  event-driven drift run of axiom-encode#2094. Pull requests ignore it. An
+  invalid list runs every target (`full-drift-fallback`).
+
+`main` needs an axiom-encode `main` that has `verifier-identity` and
+`--encoder-producer-floor` (axiom-encode#2101) and per-file waiver bindings
+(axiom-encode#2097).
 
 ### Import-aware PR selection
 
@@ -306,9 +468,8 @@ index-only metadata retains its existing target behavior.
 Mixed-country roots and non-UTF-8 tracked names also use full targets, covering
 the engine's country/name admission checks. The invalid-name fallback
 conservatively includes derived index paths.
-Revalidated importer legs also run the
-stricter changed-file oracle-coverage check over every atomic module in the
-leg.
+When changed-file oracle coverage runs, it checks every atomic module in a
+revalidated importer leg.
 
 Full-matrix selections report specific reasons. The import-aware classifier logs
 `scope=full (...)` for uncontained graph failures, shared/root paths, toolchain or ledger
@@ -610,7 +771,13 @@ TOML exists now or anywhere in protected history. Manifest checks still run.
 The history scan includes merged branches; shallow or unreadable history fails
 closed. Once TOML has appeared, it must remain a regular blob. An isolated move
 between the canonical extensions is supported while retaining the operative
-call. An initial PR must establish that call; repository creation retains the
+call. Across such a move, the shared validator considers caller inputs unchanged
+only when the same jobs retain the same typed literal scalar inputs, with no
+`${{` in their decoded values. Expressions, aliases or non-scalar input values
+instead trigger full validation. Such a rename needs literal `validate-roots`
+in the rename PR (make them literal in a separate PR first if necessary).
+The check stops if full validation encounters nonliteral roots in either
+revision. An initial PR must establish that call; repository creation retains the
 ruleset's separate `do_not_enforce_on_create` behavior. Restore missing
 established sources on the protected branch before adoption.
 
@@ -655,7 +822,18 @@ configuration paths are rejected even when they supply base inputs. A change
 to an encoder, engine, corpus, composer,
 RuleSpec dependency or shared-validator ref selects `full-toolchain-bump`,
 revalidating every module and companion at the proposed pins before merge.
-A workflow edit that changes no dependency ref keeps changed-file selection.
+A workflow edit with unchanged caller inputs and dependency pins keeps the
+ordinary target selector, including its full-target fallback when import-aware
+selection is enabled. Adding, removing, or changing an input to the
+canonical validator call selects `full-caller-inputs` unless the selector already
+chose `full-toolchain-bump`. This includes activating a staged composer
+pin, deactivating it, or moving the input between validator calls. The workflow
+selects every surviving module and companion under the combined protected and
+candidate roots and runs the whole-repository oracle coverage check. Auto-discovery
+uses each revision's Git tree. The matrix step fails if it cannot determine either
+root scope. The layout check uses the candidate configuration.
+The protected-base manifest ratchet and proposed-pin audits apply to dependency
+changes.
 Changes to the release or waiver-digest toolchain metadata may still require
 full module validation without enabling the whole-repository manifest audit.
 The whole-repository generated-content audit is a ratchet: run supervised
@@ -672,6 +850,34 @@ proposed tree. This audit does not excuse a newly introduced issue or replace
 module validation. Staged inactive composer pins remain inactive for older
 encoder callers. Local fixtures exercise this comparison; they do not establish
 the external encoder's manifest-admission policy on complete live repositories.
+
+In an encoder that contains axiom-encode #1859
+(`630aa73931e5aa87c51d25fe448e38dbcfaed50f`) but not #1883
+(`b5e85ab4135be6ed4acaf2b2cd2b783648af2f6e`), the guard sends global Git options
+that the encoder's own trusted Git wrapper rejects, so it returns one identity
+issue before it loads any manifest. For a dependency-pin change whose base
+encoder falls in that range and whose proposed encoder contains #1883, the
+validator prepares a separate full-history encoder checkout, from which the
+base provisioner writes the base runtime's attestation. When the base audit
+then exits 1 with the single issue
+`Cannot verify the running pinned encoder identity: encoder Git metadata is unavailable: git rev-parse failed`,
+the validator repeats that audit without `--expected-encoder-checkout`. An
+error in any of the three ancestry checks fails the step, and every other pin
+change keeps the existing audit path.
+
+The repeated audit uses the base encoder's own sealed runtime, supervisor and
+inputs. Without `--expected-encoder-checkout`, the encoder at `630aa739` reads
+its identity from that attestation. The base provisioner writes it as root
+after it verifies the commit, the official origin, the declared version and the
+version-bump history. It also exports the encoder package from that commit,
+installs it in the runtime and records the package's tree hash in the
+attestation. The bridge changes only where the base issue set comes from: issue
+keys and the ratchet comparison stay the same, and the proposed runtime and the
+ordinary audit path don't change. Invalid results fail the step, and so does an
+encoder identity failure in the repeated audit, whether the encoder reports it
+for the run or for one manifest; a bad runtime attestation reaches the audit as
+an identity failure. Remove the bridge once no RuleSpec caller pins an encoder
+in that range.
 
 The Python/pip installation steps clear ambient Python import settings and use
 isolated imports and pip configuration. Encoder installation uses authenticated

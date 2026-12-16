@@ -880,11 +880,9 @@ def workflow_toolchain(pins: dict[str, str]) -> str:
 
 
 def workflow_input_step() -> dict:
-    import yaml
-
     steps = [
         step
-        for job in yaml.safe_load(WORKFLOW.read_text())["jobs"].values()
+        for job in selection_workflow(WORKFLOW.read_text())["jobs"].values()
         for step in job.get("steps", [])
     ]
     return next(step for step in steps if step.get("name") == "Validate immutable dependency inputs")
@@ -896,6 +894,8 @@ def run_workflow_inputs(
     caller_path: str = VALIDATION_CALLER,
     current_ref: str = "refs/heads/main",
     output: Path | None = None,
+    encoder_verifier: str | None = None,
+    run_generated_guard: bool | None = None,
 ) -> subprocess.CompletedProcess[str]:
     actual = {**WORKFLOW_INPUT_PINS, "axiom_compose_ref": "", **(pins or {})}
     environment = {
@@ -918,6 +918,10 @@ def run_workflow_inputs(
         "PYTHONPATH": str(root),
         "GITHUB_OUTPUT": str(output) if output else os.devnull,
     }
+    if encoder_verifier is not None:
+        environment["ENCODER_VERIFIER"] = encoder_verifier
+    if run_generated_guard is not None:
+        environment["RUN_GENERATED_GUARD"] = str(run_generated_guard).lower()
     return subprocess.run(
         ["bash", "-c", workflow_input_step()["run"]],
         cwd=root, env=environment, capture_output=True, text=True,
@@ -1710,9 +1714,14 @@ def run_import_aware_selection(
     fail_git: str = "",
     shape_programs: tuple[str, ...] = (),
     dependency_pins_changed: bool = False,
+    bind_workflow_inputs: bool = False,
+    caller_path: str = VALIDATION_CALLER,
+    compose_ref: str = "",
+    verifier_scope_add: tuple[str, ...] = (),
     base_symlinks: dict[str, str] | None = None,
     symlink_changes: dict[str, str] | None = None,
     git_only_changes: dict[str, str] | None = None,
+    check_layout: bool = False,
 ) -> dict:
     """Run real compute, root-resolution and target shell against protected Git trees."""
     workflow = selection_workflow(WORKFLOW.read_text())
@@ -1766,7 +1775,13 @@ def run_import_aware_selection(
             assert f"{len(shape_programs)} changed ProgramSpec file(s) have the ProgramSpec shape (scan=diff)" in shape.stdout
         for path, content in changes.items():
             if content is None:
-                (root / path).unlink()
+                target = root / path
+                target.unlink()
+                # A fresh checkout has no directories left by deleted paths.
+                directory = target.parent
+                while directory != root and not any(directory.iterdir()):
+                    directory.rmdir()
+                    directory = directory.parent
             else:
                 write(path, content)
         for path, destination in (symlink_changes or {}).items():
@@ -1799,6 +1814,26 @@ def run_import_aware_selection(
             "HEAD_SHA": head,
             "DEPENDENCY_PINS_CHANGED": str(dependency_pins_changed).lower(),
         }
+        if verifier_scope_add:
+            env["VERIFIER_SCOPE_ADD"] = json.dumps(verifier_scope_add)
+        workflow_inputs = {}
+        if bind_workflow_inputs:
+            import tomllib
+
+            pins = tomllib.loads(baseline[WORKFLOW_TOOLCHAIN])["workflow_toolchain"]
+            effective_pins = {key: pins[key] for key in WORKFLOW_INPUT_PINS}
+            effective_pins["axiom_compose_ref"] = compose_ref
+            output = runner_temp / "workflow-inputs-output"
+            binding = run_workflow_inputs(
+                root, base, pins=effective_pins,
+                event=event, head=head, output=output, caller_path=caller_path,
+                encoder_verifier=pins.get("encoder_verifier", "pinned"), run_generated_guard=True,
+            )
+            assert binding.returncode == 0, binding.stdout + binding.stderr
+            workflow_inputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+            env["DEPENDENCY_PINS_CHANGED"] = workflow_inputs["dependency_pins_changed"]
+            env["CALLER_INPUTS_CHANGED"] = workflow_inputs.get("caller_inputs_changed", "false")
+            env["CALLER_VALIDATION_ROOTS"] = workflow_inputs.get("caller_validation_roots", "[]")
         # Absence models a caller that does not supply the new workflow input.
         env.pop("IMPORT_AWARE_SELECTION", None)
         if enabled is not None:
@@ -1849,12 +1884,17 @@ def run_import_aware_selection(
         )
         assert "${{" not in source
         for shard in matrix:
-            roots = run(resolve["run"], f"resolve-{shard}", {"SHARD": shard})["roots"]
+            roots = run(resolve["run"], f"resolve-{shard}", {
+                "SHARD": shard,
+                "VALIDATE_ROOTS_INPUT": outputs.get("caller-validation-roots") or roots_input,
+            })["roots"]
             target_outputs = run(source, f"targets-{shard}", {
                 "VALIDATE_ROOTS": roots,
+                "VALIDATE_ROOTS_INPUT": outputs.get("caller-roots-mode") or roots_input,
                 "VALIDATION_SHARD": shard,
                 "REVALIDATE_SHARDS": json.dumps(revalidate),
                 "FULL_TARGETS": outputs.get("full-targets", "false"),
+                "DRIFT_TARGETS_VALID": outputs.get("drift-targets-valid", "false"),
             })
             selected_targets[shard] = (
                 target_outputs["mode"],
@@ -1863,8 +1903,21 @@ def run_import_aware_selection(
             )
             for filename in ("rulespec-files.txt", "rulespec-test-files.txt"):
                 raw_outputs[f"targets-{shard}/{filename}"] = (runner_temp / filename).read_bytes()
+        if check_layout:
+            layout = next(step for step in steps if step.get("name") == "Reject disallowed repository layout")
+            layout_env = {}
+            for key, expression in layout["env"].items():
+                match = re.fullmatch(r"\$\{\{ needs\.shards\.outputs\.([\w-]+) \}\}", expression)
+                assert match, expression
+                layout_env[key] = outputs[match[1]]
+            diagnostics["layout"] = subprocess.run(
+                ["bash", "-c", layout["run"]], cwd=root, env={**env, **layout_env},
+                capture_output=True, text=True, timeout=60,
+            )
         return {**outputs, "matrix": matrix, "revalidate": revalidate, "targets": selected_targets,
-                "scope-diagnostics": diagnostics["compute"], "raw-outputs": raw_outputs}
+                "layout": diagnostics.get("layout"),
+                "scope-diagnostics": diagnostics["compute"], "raw-outputs": raw_outputs,
+                "workflow-inputs": workflow_inputs}
 
 
 def assert_selection(
@@ -5085,14 +5138,25 @@ def test_import_selection_preserves_enforcement_wiring() -> None:
     first = "matrix.shard == needs.shards.outputs.first"
     for name in ("Reject obsolete generated files", "Reject disallowed repository layout", "Reject manual RuleSpec changes", "Require money proof atoms", "Run repository tests"):
         assert first in steps[name]["if"], name
-    for name in ("Reject disallowed repository layout", "Require money proof atoms"):
-        assert steps[name]["env"]["VALIDATE_ROOTS"] == "${{ needs.shards.outputs.roots }}", name
+    assert steps["Reject disallowed repository layout"]["env"]["VALIDATE_ROOTS"] == "${{ needs.shards.outputs.roots }}"
+    assert steps["Require money proof atoms"]["env"]["VALIDATE_ROOTS"] == (
+        "${{ needs.shards.outputs.caller-validation-roots || needs.shards.outputs.roots }}"
+    )
     audit = steps["Enforce validation waiver ratchet"]
     assert first not in audit.get("if", "")
     assert audit["timeout-minutes"] == 210
     assert jobs["validate"]["timeout-minutes"] == 240
-    assert '--partition-key "${{ matrix.shard }}"' in audit["run"]
-    assert "--partition-keys-json '${{ needs.shards.outputs.matrix }}'" in audit["run"]
+    assert audit["env"]["SHADOW_SHARD"] == "${{ matrix.shard }}"
+    assert audit["env"]["AUDIT_PARTITION_KEYS_JSON"] == "${{ needs.shards.outputs.matrix }}"
+    # The run block reads these from the step environment, so bind each
+    # name to the expression it must carry.
+    assert audit["env"]["PYTHON_VERSION"] == "${{ inputs.python-version }}"
+    assert audit["env"]["EVENT_NAME"] == "${{ github.event_name }}"
+    assert audit["env"]["PR_BASE_SHA"] == "${{ github.event.pull_request.base.sha }}"
+    assert audit["env"]["PUSH_BEFORE_SHA"] == "${{ github.event.before }}"
+    assert 'python${PYTHON_VERSION}/site-packages"' in audit["run"]
+    assert '--partition-key "$SHADOW_SHARD"' in audit["run"]
+    assert '--partition-keys-json "$AUDIT_PARTITION_KEYS_JSON"' in audit["run"]
     complete = jobs["validate-complete"]
     assert complete["name"] == "validate"
     assert complete["needs"] == "validate"
@@ -5105,6 +5169,42 @@ def run_selector_tests() -> None:
     tests = [
         test_validation_targets_workflow_toolchain_pin_only_requires_full_validation,
         test_validation_targets_preserve_other_path_classifications,
+        test_caller_input_change_runs_full_validation_and_whole_repository_oracle_coverage,
+        test_caller_input_change_with_content_keeps_protected_pins,
+        test_added_caller_input_triggers_full_validation,
+        test_removed_caller_input_triggers_full_validation,
+        test_changed_block_scalar_caller_input_triggers_full_validation,
+        test_block_scalar_indentation_change_triggers_full_validation,
+        test_equivalent_caller_root_scalar_styles_keep_changed_selection,
+        test_equivalent_boolean_and_number_spellings_keep_changed_selection,
+        test_caller_scalar_preserves_unicode_line_characters_and_types,
+        test_equivalent_unicode_caller_scalars_keep_changed_selection,
+        test_plain_unicode_caller_scalar_binds_on_protected_push,
+        test_reordered_commented_or_reformatted_caller_inputs_keep_changed_selection,
+        test_unchanged_caller_inputs_keep_import_aware_fallback,
+        test_unchanged_caller_inputs_keep_changed_selection,
+        test_staged_composer_activation_triggers_full_validation,
+        test_staged_composer_removal_triggers_full_validation,
+        test_moved_composer_input_triggers_full_validation,
+        test_canonical_caller_extension_rename_with_literal_roots,
+        test_canonical_caller_extension_rename_with_path_dependent_oracle_input,
+        test_canonical_caller_extension_rename_with_expression_roots,
+        test_caller_extension_move_requires_literal_inputs_at_each_call,
+        test_moved_composer_between_canonical_callers_triggers_full_validation,
+        test_narrowed_caller_roots_preserve_protected_targets,
+        test_narrowed_caller_roots_use_candidate_layout,
+        test_multiline_caller_roots_use_candidate_layout,
+        test_multiline_caller_roots_use_protected_push_layout,
+        test_multiline_caller_roots_use_merge_group_layout,
+        test_caller_root_migration_resolves_protected_auto_in_protected_tree,
+        test_protected_auto_scope_excludes_candidate_only_jurisdiction,
+        test_unicode_caller_roots_trigger_full_validation,
+        test_tab_inside_quoted_caller_roots_triggers_full_validation,
+        test_block_scalar_caller_input_with_encoder_floor_only_change,
+        test_equivalent_block_scalar_keeps_encoder_floor_only_selection,
+        test_dependency_pin_change_keeps_full_toolchain_precedence,
+        test_caller_input_change_promotes_corpus_metadata_and_waiver_scope,
+        test_caller_input_change_leaves_manifest_and_proposed_pin_audits_off,
         test_import_selection_local_modules_and_companions,
         test_import_selection_transitive_graph_and_cycles,
         test_import_selection_dependencies_at_any_depth_and_in_companions,
@@ -5236,6 +5336,717 @@ def literal_pin_caller(pins: dict[str, str]) -> str:
     )
 
 
+CALLER_INPUTS_BASELINE = literal_pin_caller(WORKFLOW_INPUT_PINS) + (
+    "      validate-roots: auto\n"
+    "      oracle-coverage-fail-on-empty: false\n"
+    "      validation-workers: 2\n"
+)
+CALLER_INPUTS_CHANGED = CALLER_INPUTS_BASELINE.replace("false", "true")
+
+
+def run_caller_input_selection(
+    caller: str | None, *, changes: dict[str, str] | None = None,
+    base_caller: str = CALLER_INPUTS_BASELINE, enabled: bool | None = None,
+    verifier_scope_add: tuple[str, ...] = (),
+    compose_ref: str = "", table: str = SELECTOR_WORKFLOW_TOOLCHAIN,
+    extra_files: dict[str, str] | None = None, roots_input: str | None = None,
+) -> tuple[dict, dict[str, str]]:
+    files = {
+        **selection_files(["us-ca", "us-fl"]), **(extra_files or {}),
+        VALIDATION_CALLER: base_caller, WORKFLOW_TOOLCHAIN: table,
+    }
+    changed = dict(changes or {})
+    if caller is not None:
+        changed[VALIDATION_CALLER] = caller
+    if roots_input is None:
+        inputs = selection_workflow(base_caller if caller is None else caller)["jobs"]["validate"]["with"]
+        roots_input = inputs["validate-roots"]
+    return run_import_aware_selection(
+        changed, files=files, enabled=enabled, bind_workflow_inputs=True,
+        roots_input=roots_input, compose_ref=compose_ref,
+        verifier_scope_add=verifier_scope_add,
+    ), files
+
+
+def assert_full_caller_input_selection(result: dict, files: dict[str, str]) -> None:
+    assert result["matrix"] == ["us-ca", "us-fl"], result["matrix"]
+    for shard in result["matrix"]:
+        assert_full_leg(result, shard, files, "full-caller-inputs")
+    assert result["workflow-inputs"].get("caller_inputs_changed") == "true", result["workflow-inputs"]
+    assert result["workflow-inputs"]["dependency_pins_changed"] == "false", result["workflow-inputs"]
+
+
+def test_caller_input_change_runs_full_validation_and_whole_repository_oracle_coverage() -> None:
+    for enabled in (None, True):
+        result, files = run_caller_input_selection(CALLER_INPUTS_CHANGED, enabled=enabled)
+        assert_full_caller_input_selection(result, files)
+
+    jobs = selection_workflow(WORKFLOW.read_text())["jobs"]
+    assert jobs["shards"]["outputs"]["caller_inputs_changed"] == "${{ steps.dependency_inputs.outputs.caller_inputs_changed }}"
+    steps = {step.get("name"): step for step in jobs["validate"]["steps"]}
+    selector = steps["Select RuleSpec validation targets"]
+    assert selector["env"]["CALLER_INPUTS_CHANGED"] == "${{ needs.shards.outputs.caller_inputs_changed }}"
+    mode = result["targets"]["us-ca"][0]
+    assert steps["Validate PolicyEngine oracle coverage classification"]["if"] == (
+        "${{ github.event_name != 'pull_request' "
+        "|| steps.validation_targets.outputs.mode == 'full-toolchain-bump' "
+        f"|| steps.validation_targets.outputs.mode == '{mode}' " + "}}"
+    )
+    changed_condition = (
+        "${{ github.event_name == 'pull_request' "
+        "&& steps.validation_targets.outputs.mode != 'full-toolchain-bump' "
+        f"&& steps.validation_targets.outputs.mode != '{mode}' " + "}}"
+    )
+    for name in (
+        "Reserve oracle coverage staging directory",
+        "Checkout changed-file oracle coverage classifier",
+        "Relocate dependency axiom-encode-oracle-coverage",
+        "Release oracle coverage staging directory",
+        "Install changed-file oracle coverage classifier",
+        "Validate changed PolicyEngine oracle coverage classification",
+    ):
+        assert steps[name]["if"] == changed_condition, name
+
+
+def test_caller_input_change_with_content_keeps_protected_pins() -> None:
+    result, files = run_caller_input_selection(CALLER_INPUTS_CHANGED, changes={
+        "README.md": "after\n",
+        "us-fl/statutes/local.yaml": selection_module() + "# changed\n",
+    })
+    assert_full_caller_input_selection(result, files)
+    bound = result["workflow-inputs"]
+    assert bound["axiom_encode_ref"] == bound["base_axiom_encode_ref"] == "a" * 40
+    assert bound["axiom_corpus_ref"] == bound["base_axiom_corpus_ref"] == "d" * 40
+
+
+def test_added_caller_input_triggers_full_validation() -> None:
+    result, files = run_caller_input_selection(CALLER_INPUTS_BASELINE + "      run-pytest: true\n")
+    assert_full_caller_input_selection(result, files)
+
+
+def test_removed_caller_input_triggers_full_validation() -> None:
+    result, files = run_caller_input_selection(CALLER_INPUTS_BASELINE.replace("      validation-workers: 2\n", ""))
+    assert_full_caller_input_selection(result, files)
+
+
+def test_changed_block_scalar_caller_input_triggers_full_validation() -> None:
+    # The leading # is part of the literal path inside the block scalar.
+    before = CALLER_INPUTS_BASELINE + "      migration-authorization-path: |-\n        #old.json\n"
+    result, files = run_caller_input_selection(before.replace("#old.json", "#new.json"), base_caller=before)
+    assert_full_caller_input_selection(result, files)
+
+
+def test_block_scalar_indentation_change_triggers_full_validation() -> None:
+    before = re.sub(r"(?m)^ {6}", " " * 8, CALLER_INPUTS_BASELINE).replace(
+        "validate-roots: auto", "validate-roots: |2-\n          auto",
+    )
+    after = re.sub(r"(?m)^ {8}(?=\S)", " " * 6, before)
+    assert [selection_workflow(caller)["jobs"]["validate"]["with"]["validate-roots"]
+            for caller in (before, after)] == ["auto", "  auto"]
+    result, files = run_caller_input_selection(after, base_caller=before)
+    assert result["matrix"] == ["__all__"], result["matrix"]
+    assert_full_caller_statutes_selection(result)
+    mode, modules, companions = result["targets"]["__all__"]
+    assert mode == "full-caller-inputs"
+    assert set(modules + companions) == {path for path in files if "/statutes/" in path or "/regulations/" in path}
+
+
+def test_equivalent_caller_root_scalar_styles_keep_changed_selection() -> None:
+    for scalar in ("'auto'", '"auto"', "|-\n        auto", ">-\n        auto"):
+        caller = CALLER_INPUTS_BASELINE.replace("validate-roots: auto", f"validate-roots: {scalar}")
+        result, _ = run_caller_input_selection(caller)
+        assert result["workflow-inputs"]["caller_inputs_changed"] == "false", (scalar, result)
+        assert result["targets"] == {shard: ("changed", [], []) for shard in ("us-ca", "us-fl")}, result
+
+
+def test_equivalent_boolean_and_number_spellings_keep_changed_selection() -> None:
+    for after in (
+        CALLER_INPUTS_BASELINE.replace("empty: false", "empty: False"),
+        CALLER_INPUTS_BASELINE.replace("workers: 2", "workers: 2.0"),
+        CALLER_INPUTS_BASELINE.replace("workers: 2", "workers: 2e0"),
+    ):
+        result, _ = run_caller_input_selection(after)
+        assert result["workflow-inputs"]["caller_inputs_changed"] == "false", (after, result)
+        assert result["targets"] == {shard: ("changed", [], []) for shard in ("us-ca", "us-fl")}, result
+
+
+def test_caller_scalar_preserves_unicode_line_characters_and_types() -> None:
+    before = CALLER_INPUTS_BASELINE + '      migration-authorization-path: "one two"\n'
+    result, files = run_caller_input_selection(before.replace("one two", "one\x85two"), base_caller=before)
+    assert_full_caller_input_selection(result, files)
+
+    # Compare the scalar types directly at binding, before Actions' input
+    # schema would reject passing a string to a number input.
+    before = CALLER_INPUTS_BASELINE.replace("workers: 2", "workers: 2e0")
+    result, files = run_caller_input_selection(before.replace("2e0", "'2e0'"), base_caller=before)
+    assert_full_caller_input_selection(result, files)
+
+
+def test_equivalent_unicode_caller_scalars_keep_changed_selection() -> None:
+    caller = CALLER_INPUTS_BASELINE.replace("validate-roots: auto", "validate-roots: ${{ vars.ROOTS }}")
+    # A private-use character in either form can also appear in a caller value.
+    caller += '      corpus-release-base-url: "literal\ue000 and escaped\\uE001"\n'
+    for character in "\u2028\u2029\x85":
+        before = caller + f"      migration-authorization-path: 'one{character}two'\n"
+        for scalar in (f'"one{character}two"', f'"one\\u{ord(character):04x}two"', f"one{character}two"):
+            after = caller + f"      migration-authorization-path: {scalar}\n"
+            result, _ = run_caller_input_selection(after, base_caller=before, roots_input="auto")
+            assert result["workflow-inputs"]["caller_inputs_changed"] == "false", (scalar, result)
+            assert result["targets"] == {shard: ("changed", [], []) for shard in ("us-ca", "us-fl")}, result
+
+
+def test_plain_unicode_caller_scalar_binds_on_protected_push() -> None:
+    caller = CALLER_INPUTS_BASELINE + "      migration-authorization-path: one\u2028two\n"
+    files = {**selection_files(["us-ca", "us-fl"]), VALIDATION_CALLER: caller}
+    result = run_import_aware_selection({}, files=files, bind_workflow_inputs=True, event="push")
+    assert result["workflow-inputs"]["caller_inputs_changed"] == "false", result["workflow-inputs"]
+    for shard in ("us-ca", "us-fl"):
+        assert_full_leg(result, shard, files, "full-push")
+
+
+def test_reordered_commented_or_reformatted_caller_inputs_keep_changed_selection() -> None:
+    head, first, second, _ = CALLER_INPUTS_BASELINE.rsplit("\n", 3)
+    cases = {
+        "reordered": "\n".join((head, second, first, "")),
+        "comments": CALLER_INPUTS_BASELINE.replace("false", "false # retained policy") + "# end of caller\n",
+        "whitespace": CALLER_INPUTS_BASELINE.replace("workers: 2", "workers:    2") + "\n",
+    }
+    observed = {}
+    for label, caller in cases.items():
+        result, _ = run_caller_input_selection(caller)
+        assert all(leg == ("changed", [], []) for leg in result["targets"].values()), (label, result["targets"])
+        observed[label] = result["workflow-inputs"].get("caller_inputs_changed")
+    assert observed == dict.fromkeys(cases, "false"), observed
+
+
+def test_unchanged_caller_inputs_keep_import_aware_fallback() -> None:
+    caller = CALLER_INPUTS_BASELINE.replace("workers: 2", "workers:    2")
+    result, files = run_caller_input_selection(caller, enabled=True)
+    assert result["workflow-inputs"]["caller_inputs_changed"] == "false", result["workflow-inputs"]
+    assert result["matrix"] == ["us-ca", "us-fl"], result["matrix"]
+    for shard in result["matrix"]:
+        assert_full_leg(result, shard, files, "full-selection-fallback")
+
+
+def test_unchanged_caller_inputs_keep_changed_selection() -> None:
+    module = "us-fl/statutes/local.yaml"
+    result, _ = run_caller_input_selection(None, changes={module: selection_module() + "# changed\n"})
+    assert result["matrix"] == ["us-fl"], result["matrix"]
+    assert result["targets"]["us-fl"] == ("changed", [module], ["us-fl/statutes/local.test.yaml"])
+    assert result["workflow-inputs"].get("caller_inputs_changed") == "false", result["workflow-inputs"]
+
+
+STAGED_COMPOSER_SHA = "c" * 40
+STAGED_COMPOSER_INPUT = f"      axiom-compose-ref: '{STAGED_COMPOSER_SHA}'\n"
+
+
+def test_staged_composer_activation_triggers_full_validation() -> None:
+    result, files = run_caller_input_selection(
+        CALLER_INPUTS_BASELINE + STAGED_COMPOSER_INPUT, compose_ref=STAGED_COMPOSER_SHA,
+    )
+    assert result["workflow-inputs"]["axiom_compose_ref"] == STAGED_COMPOSER_SHA
+    assert_full_caller_input_selection(result, files)
+
+    proposed = "f" * 40
+    bump, files = run_caller_input_selection(
+        CALLER_INPUTS_BASELINE + STAGED_COMPOSER_INPUT.replace(STAGED_COMPOSER_SHA, proposed),
+        compose_ref=proposed,
+        changes={WORKFLOW_TOOLCHAIN: SELECTOR_WORKFLOW_TOOLCHAIN.replace(STAGED_COMPOSER_SHA, proposed)},
+    )
+    assert bump["workflow-inputs"]["axiom_compose_ref"] == proposed
+    assert bump["workflow-inputs"]["dependency_pins_changed"] == "true"
+    assert bump["workflow-inputs"]["caller_inputs_changed"] == "true"
+    for shard in bump["matrix"]:
+        assert_full_leg(bump, shard, files, "full-toolchain-bump")
+
+
+def test_staged_composer_removal_triggers_full_validation() -> None:
+    result, files = run_caller_input_selection(
+        CALLER_INPUTS_BASELINE, base_caller=CALLER_INPUTS_BASELINE + STAGED_COMPOSER_INPUT,
+    )
+    assert result["workflow-inputs"]["axiom_compose_ref"] == ""
+    assert_full_caller_input_selection(result, files)
+
+
+def test_moved_composer_input_triggers_full_validation() -> None:
+    _, _, job = CALLER_INPUTS_BASELINE.partition("  validate:\n")
+    second_job = "  other-validate:\n" + job
+    result, files = run_caller_input_selection(
+        CALLER_INPUTS_BASELINE + second_job + STAGED_COMPOSER_INPUT,
+        base_caller=CALLER_INPUTS_BASELINE + STAGED_COMPOSER_INPUT + second_job,
+        compose_ref=STAGED_COMPOSER_SHA,
+    )
+    assert result["workflow-inputs"]["axiom_compose_ref"] == STAGED_COMPOSER_SHA
+    assert_full_caller_input_selection(result, files)
+
+
+def assert_canonical_caller_extension_rename(caller: str, roots: str, shards: tuple[str, ...]) -> None:
+    alternate = VALIDATION_CALLER.removesuffix(".yml") + ".yaml"
+    for old_path, new_path in ((VALIDATION_CALLER, alternate), (alternate, VALIDATION_CALLER)):
+        files = {
+            **selection_files(["us-ca", "us-fl"]),
+            old_path: caller,
+            WORKFLOW_TOOLCHAIN: SELECTOR_WORKFLOW_TOOLCHAIN,
+        }
+        result = run_import_aware_selection(
+            {old_path: None, new_path: caller}, files=files, enabled=None,
+            roots_input=roots, bind_workflow_inputs=True, caller_path=new_path,
+        )
+        bound = result["workflow-inputs"]
+        assert bound["caller_inputs_changed"] == bound["dependency_pins_changed"] == "false", bound
+        assert bound["caller_workflows_changed"] == "true", bound
+        assert result["targets"] == dict.fromkeys(shards, ("changed", [], [])), result["targets"]
+
+
+def test_canonical_caller_extension_rename_with_literal_roots() -> None:
+    roots = "us-ca/statutes us-fl/statutes"
+    caller = CALLER_INPUTS_BASELINE.replace("validate-roots: auto", f"validate-roots: {roots}")
+    assert_canonical_caller_extension_rename(caller, roots, ("__all__",))
+
+
+def test_canonical_caller_extension_rename_with_path_dependent_oracle_input() -> None:
+    roots = "us-ca/statutes us-fl/statutes"
+    caller = CALLER_INPUTS_BASELINE.replace("validate-roots: auto", f"validate-roots: {roots}").replace(
+        "oracle-coverage-fail-on-empty: false",
+        "oracle-coverage-fail-on-empty: ${{ contains(github.workflow_ref, 'repository-checks.yaml@') }}",
+    )
+    alternate = VALIDATION_CALLER.removesuffix(".yml") + ".yaml"
+    files = {**selection_files(["us-ca", "us-fl"]), VALIDATION_CALLER: caller}
+    result = run_import_aware_selection(
+        {VALIDATION_CALLER: None, alternate: caller}, files=files, enabled=None,
+        roots_input=roots, bind_workflow_inputs=True, caller_path=alternate,
+    )
+    bound = result["workflow-inputs"]
+    assert bound["caller_inputs_changed"] == "true", bound
+    assert bound["dependency_pins_changed"] == "false", bound
+    assert result["targets"] == {"__all__": (
+        "full-caller-inputs", ["us-ca/statutes/local.yaml", "us-fl/statutes/local.yaml"],
+        ["us-ca/statutes/local.test.yaml", "us-fl/statutes/local.test.yaml"],
+    )}, result["targets"]
+
+
+def test_canonical_caller_extension_rename_with_expression_roots() -> None:
+    import unittest
+
+    caller = CALLER_INPUTS_BASELINE.replace("validate-roots: auto", "validate-roots: ${{ vars.ROOTS }}")
+    alternate = VALIDATION_CALLER.removesuffix(".yml") + ".yaml"
+    for old_path, new_path in ((VALIDATION_CALLER, alternate), (alternate, VALIDATION_CALLER)):
+        files = {**selection_files(["us-ca", "us-fl"]), old_path: caller}
+        with unittest.TestCase().assertRaisesRegex(
+            AssertionError, "compute: Cannot establish full validation scope from nonliteral caller validate-roots",
+        ):
+            run_import_aware_selection(
+                {old_path: None, new_path: caller}, files=files, enabled=None,
+                roots_input="auto", bind_workflow_inputs=True, caller_path=new_path,
+            )
+
+
+def test_caller_extension_move_requires_literal_inputs_at_each_call() -> None:
+    """Exercise the actual binding parser with cheap in-memory Git snapshots."""
+    import ast
+
+    source = workflow_input_step()["run"].split("python -I - <<'PYPINS'\n", 1)[1].split("\nPYPINS", 1)[0]
+    definitions = []
+    for node in ast.parse(source).body:
+        if isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.ClassDef, ast.For)) or (
+            isinstance(node, ast.Assign) and all(isinstance(target, ast.Name) and target.id.isupper()
+                                                 for target in node.targets)
+        ):
+            definitions.append(node)
+        if isinstance(node, ast.FunctionDef) and node.name == "configuration_pins":
+            break
+    binding = {}
+    exec(compile(ast.Module(body=definitions, type_ignores=[]), str(WORKFLOW), "exec"), binding)
+    alternate = VALIDATION_CALLER.removesuffix(".yml") + ".yaml"
+
+    def compared_inputs(path: str, caller: str) -> dict:
+        blobs = {path: caller.encode(), WORKFLOW_TOOLCHAIN: SELECTOR_WORKFLOW_TOOLCHAIN.encode()}
+        binding["protected_blob"] = lambda path, revision: blobs.get(path)
+        return binding["configuration_pins"]("fixture")[-2]
+
+    # Cross-path equality requires positive evidence, not merely identical
+    # YAML. In particular an alias to a scalar composes as a ScalarNode, and
+    # a YAML escape may hide the marker until scalar decoding. Non-scalars and
+    # non-core tags are included as conservative parser cases even if Actions
+    # would reject the input type before invocation.
+    cases = {
+        "literal string": ('"prefix and suffix"', True),
+        "literal boolean": ("true", True),
+        "literal number": ("2e0", True),
+        "literal null": ("null", True),
+        "expression": ("${{ vars.INPUT }}", False),
+        "embedded expression": ('"prefix ${{ vars.INPUT }} suffix"', False),
+        "escaped expression marker": (r'"prefix \u0024\u007b\u007b vars.INPUT }} suffix"', False),
+        "block expression": ("|-\n        prefix ${{ vars.INPUT }} suffix", False),
+        "scalar alias": ("*literal", False),
+        "sequence": ("[literal]", False),
+        "mapping": ("{value: literal}", False),
+        "non-core tag": ("!!timestamp 2026-12-08", False),
+    }
+    observed = {}
+    for name, (value, literal) in cases.items():
+        caller = CALLER_INPUTS_BASELINE.replace("name: Repository checks", "name: &literal Repository checks")
+        caller += f"      migration-authorization-path: {value}\n"
+        before = compared_inputs(VALIDATION_CALLER, caller)
+        after = compared_inputs(alternate, caller)
+        same = binding["same_caller_inputs"]
+        # Neither direction may lose the literal-only restriction, and the
+        # same path retains the prior normalized comparison behavior.
+        assert same(before, before), name
+        assert same(after, after), name
+        observed[name] = (same(before, after), same(after, before))
+    assert observed == {name: (literal, literal) for name, (_, literal) in cases.items()}, observed
+
+    # A literal and a scalar alias can compare equal on the same path, but
+    # an alias on even one side makes a path change non-equivalent.
+    literal = CALLER_INPUTS_BASELINE + "      migration-authorization-path: 'Repository checks'\n"
+    alias = literal.replace("name: Repository checks", "name: &literal Repository checks").replace(
+        "migration-authorization-path: 'Repository checks'", "migration-authorization-path: *literal",
+    )
+    before = compared_inputs(VALIDATION_CALLER, literal)
+    assert same(before, compared_inputs(VALIDATION_CALLER, alias))
+    assert not same(before, compared_inputs(alternate, alias))
+    assert not same(compared_inputs(VALIDATION_CALLER, alias), compared_inputs(alternate, literal))
+
+    # The call identity also matters when one job has only inputs whose
+    # dependency pins are compared separately.
+    _, _, job = literal_pin_caller(WORKFLOW_INPUT_PINS).partition("  validate:\n")
+    with_another_job = CALLER_INPUTS_BASELINE + "  other-validate:\n" + job
+    before = compared_inputs(VALIDATION_CALLER, CALLER_INPUTS_BASELINE)
+    after = compared_inputs(alternate, with_another_job)
+    assert not binding["same_caller_inputs"](before, after)
+    assert not binding["same_caller_inputs"](after, before)
+
+
+def test_moved_composer_between_canonical_callers_triggers_full_validation() -> None:
+    alternate = VALIDATION_CALLER.removesuffix(".yml") + ".yaml"
+    files = {
+        **selection_files(["us-ca", "us-fl"]),
+        VALIDATION_CALLER: CALLER_INPUTS_BASELINE + STAGED_COMPOSER_INPUT,
+        alternate: CALLER_INPUTS_BASELINE,
+        WORKFLOW_TOOLCHAIN: SELECTOR_WORKFLOW_TOOLCHAIN,
+    }
+    result = run_import_aware_selection(
+        {VALIDATION_CALLER: CALLER_INPUTS_BASELINE, alternate: CALLER_INPUTS_BASELINE + STAGED_COMPOSER_INPUT},
+        files=files, bind_workflow_inputs=True, compose_ref=STAGED_COMPOSER_SHA, caller_path=alternate,
+    )
+    assert result["workflow-inputs"]["axiom_compose_ref"] == STAGED_COMPOSER_SHA
+    assert_full_caller_input_selection(result, files)
+
+
+def assert_full_caller_statutes_selection(result: dict) -> None:
+    assert result["workflow-inputs"]["caller_inputs_changed"] == "true", result["workflow-inputs"]
+    assert result["workflow-inputs"]["dependency_pins_changed"] == "false", result["workflow-inputs"]
+    legs = list(result["targets"].values())
+    assert all(mode == "full-caller-inputs" for mode, _, _ in legs), result["targets"]
+    for jurisdiction in ("us-ca", "us-fl"):
+        assert any(f"{jurisdiction}/statutes/local.yaml" in modules for _, modules, _ in legs), result["targets"]
+        assert any(f"{jurisdiction}/statutes/local.test.yaml" in companions for _, _, companions in legs), result["targets"]
+
+
+def test_narrowed_caller_roots_preserve_protected_targets() -> None:
+    import unittest
+
+    before = CALLER_INPUTS_BASELINE.replace("validate-roots: auto", "validate-roots: us-ca/statutes us-fl/statutes")
+    result, _ = run_caller_input_selection(before.replace(" us-fl/statutes", ""), base_caller=before)
+    assert_full_caller_statutes_selection(result)
+
+    # Replacing a root must also add the candidate's scope to the old scope.
+    base_caller = before.replace(" us-fl/statutes", "")
+    result, _ = run_caller_input_selection(
+        base_caller.replace("us-ca/statutes", "us-fl/statutes"), base_caller=base_caller,
+    )
+    assert_full_caller_statutes_selection(result)
+
+    mixed, _ = run_caller_input_selection(
+        CALLER_INPUTS_BASELINE,
+        base_caller=CALLER_INPUTS_BASELINE.replace("validate-roots: auto", "validate-roots: statutes"),
+        extra_files={"statutes/legacy.yaml": selection_module(), "statutes/legacy.test.yaml": "tests: []\n"},
+    )
+    assert_full_caller_statutes_selection(mixed)
+    mode, modules, companions = mixed["targets"]["__all__"]
+    assert (mode, modules, companions) == (
+        "full-caller-inputs",
+        ["statutes/legacy.yaml", "us-ca/regulations/independent.yml", "us-ca/statutes/local.yaml",
+         "us-fl/regulations/independent.yml", "us-fl/statutes/local.yaml"],
+        ["statutes/legacy.test.yaml", "us-ca/regulations/independent.test.yml", "us-ca/statutes/local.test.yaml",
+         "us-fl/regulations/independent.test.yml", "us-fl/statutes/local.test.yaml"],
+    )
+
+    bumped, _ = run_caller_input_selection(
+        before.replace(" us-fl/statutes", ""), base_caller=before,
+        changes={WORKFLOW_TOOLCHAIN: SELECTOR_WORKFLOW_TOOLCHAIN.replace("a" * 40, "f" * 40)},
+    )
+    assert bumped["workflow-inputs"]["caller_inputs_changed"] == "true"
+    assert bumped["workflow-inputs"]["dependency_pins_changed"] == "true"
+    assert bumped["targets"] == {"__all__": (
+        "full-toolchain-bump", ["us-ca/statutes/local.yaml", "us-fl/statutes/local.yaml"],
+        ["us-ca/statutes/local.test.yaml", "us-fl/statutes/local.test.yaml"],
+    )}, bumped["targets"]
+
+    dynamic_roots = CALLER_INPUTS_BASELINE.replace("validate-roots: auto", "validate-roots: ${{ vars.ROOTS }}")
+    with unittest.TestCase().assertRaisesRegex(
+        AssertionError, "compute: Cannot establish full validation scope from nonliteral caller validate-roots",
+    ):
+        run_caller_input_selection(CALLER_INPUTS_BASELINE, base_caller=dynamic_roots)
+
+    jobs = selection_workflow(WORKFLOW.read_text())["jobs"]
+    compute = next(step for step in jobs["shards"]["steps"] if step.get("id") == "compute")
+    assert compute["env"]["CALLER_INPUTS_CHANGED"] == "${{ steps.dependency_inputs.outputs.caller_inputs_changed }}"
+    assert compute["env"]["CALLER_VALIDATION_ROOTS"] == "${{ steps.dependency_inputs.outputs.caller_validation_roots }}"
+    for key in ("caller-validation-roots", "caller-roots-mode"):
+        assert jobs["shards"]["outputs"][key] == "${{ steps.compute.outputs." + key + " }}"
+    steps = {step.get("id"): step for step in jobs["validate"]["steps"]}
+    assert steps["resolve_roots"]["env"]["VALIDATE_ROOTS_INPUT"] == (
+        "${{ needs.shards.outputs.caller-validation-roots || inputs.validate-roots }}"
+    )
+    assert steps["validation_targets"]["env"]["VALIDATE_ROOTS_INPUT"] == (
+        "${{ needs.shards.outputs.caller-roots-mode || inputs.validate-roots }}"
+    )
+
+
+def test_narrowed_caller_roots_use_candidate_layout() -> None:
+    files = {**selection_files([]), VALIDATION_CALLER: CALLER_INPUTS_BASELINE}
+    for jurisdiction in ("us-ca", "us-fl"):
+        files[f"{jurisdiction}/statutes/local.yaml"] = selection_module()
+        files[f"{jurisdiction}/statutes/local.test.yaml"] = "tests: []\n"
+
+    candidate = CALLER_INPUTS_BASELINE.replace("validate-roots: auto", "validate-roots: us-ca/statutes")
+    changes = {VALIDATION_CALLER: candidate}
+    base = run_import_aware_selection({}, files=files, bind_workflow_inputs=True, check_layout=True)
+    pull_request = run_import_aware_selection(
+        changes, files=files, roots_input="us-ca/statutes", bind_workflow_inputs=True, check_layout=True,
+    )
+    protected_push = run_import_aware_selection(
+        changes, files=files, roots_input="us-ca/statutes", bind_workflow_inputs=True,
+        check_layout=True, event="push",
+    )
+
+    assert_full_caller_statutes_selection(pull_request)
+    assert base["layout"].returncode == 0, base["layout"]
+    assert protected_push["layout"].returncode == 1, protected_push["layout"]
+    assert pull_request["layout"].returncode == 1, pull_request["layout"]
+    assert pull_request["layout"].stderr == protected_push["layout"].stderr
+    assert "./us-fl/statutes/local.yaml" in pull_request["layout"].stderr
+
+
+def assert_multiline_caller_roots_use_candidate_layout(event: str, mode: str) -> None:
+    files = {**selection_files([]), VALIDATION_CALLER: CALLER_INPUTS_BASELINE}
+    for jurisdiction in ("us-ca", "us-fl"):
+        files[f"{jurisdiction}/statutes/local.yaml"] = selection_module()
+        files[f"{jurisdiction}/statutes/local.test.yaml"] = "tests: []\n"
+    roots = "us-ca/statutes\nus-fl/statutes"
+    caller = CALLER_INPUTS_BASELINE.replace("validate-roots: auto", "validate-roots: |-\n        us-ca/statutes\n        us-fl/statutes")
+    result = run_import_aware_selection(
+        {VALIDATION_CALLER: caller}, files=files, roots_input=roots,
+        bind_workflow_inputs=True, check_layout=True, event=event,
+    )
+    changed = str(event == "pull_request").lower()
+    assert result["workflow-inputs"]["caller_inputs_changed"] == changed, result["workflow-inputs"]
+    assert result["workflow-inputs"]["dependency_pins_changed"] == "false", result["workflow-inputs"]
+    assert result["layout"].returncode == 0, result["layout"]
+    assert result["raw-outputs"]["resolve-__all__"] == b"roots=us-ca/statutes us-fl/statutes\n"
+    assert result["targets"] == {"__all__": (
+        mode, ["us-ca/statutes/local.yaml", "us-fl/statutes/local.yaml"],
+        ["us-ca/statutes/local.test.yaml", "us-fl/statutes/local.test.yaml"],
+    )}, result
+
+
+def test_multiline_caller_roots_use_candidate_layout() -> None:
+    assert_multiline_caller_roots_use_candidate_layout("pull_request", "full-caller-inputs")
+
+
+def test_multiline_caller_roots_use_protected_push_layout() -> None:
+    assert_multiline_caller_roots_use_candidate_layout("push", "full-push")
+
+
+def test_multiline_caller_roots_use_merge_group_layout() -> None:
+    assert_multiline_caller_roots_use_candidate_layout("merge_group", "full-push")
+
+
+def test_caller_root_migration_resolves_protected_auto_in_protected_tree() -> None:
+    module = "statutes/local.yaml"
+    companion = "statutes/local.test.yaml"
+    protected_module = f"us-fl/{module}"
+    protected_companion = f"us-fl/{companion}"
+    files = {
+        **selection_files([]), VALIDATION_CALLER: CALLER_INPUTS_BASELINE,
+        protected_module: selection_module(), protected_companion: "tests: []\n",
+    }
+    result = run_import_aware_selection(
+        {
+            VALIDATION_CALLER: CALLER_INPUTS_BASELINE.replace("validate-roots: auto", "validate-roots: statutes"),
+            protected_module: None, protected_companion: None,
+            module: files[protected_module], companion: files[protected_companion],
+        },
+        files=files, roots_input="statutes", bind_workflow_inputs=True,
+    )
+    assert result["targets"] == {"__all__": ("full-caller-inputs", [module], [companion])}, result
+
+
+def test_protected_auto_scope_excludes_candidate_only_jurisdiction() -> None:
+    files = {**selection_files(["us-ca"]), VALIDATION_CALLER: CALLER_INPUTS_BASELINE}
+    destination = "statutes/new.yaml"
+    new_jurisdiction = "us-fl/statutes/new.yaml"
+    result = run_import_aware_selection(
+        {
+            VALIDATION_CALLER: CALLER_INPUTS_BASELINE.replace("validate-roots: auto", "validate-roots: statutes"),
+            destination: selection_module(), new_jurisdiction: selection_module(),
+        },
+        files=files, roots_input="statutes", bind_workflow_inputs=True,
+    )
+    assert result["targets"] == {"__all__": (
+        "full-caller-inputs", [destination, "us-ca/regulations/independent.yml", "us-ca/statutes/local.yaml"],
+        ["us-ca/regulations/independent.test.yml", "us-ca/statutes/local.test.yaml"],
+    )}, result
+
+
+def test_unicode_caller_roots_trigger_full_validation() -> None:
+    roots = "us-ca/statutes us-fl/statutes"
+    before = CALLER_INPUTS_BASELINE.replace("validate-roots: auto", f"validate-roots: {roots}")
+    results = {}
+    for space in ("\u00a0", "\u2007", "\u202f"):
+        after = before.replace(roots, roots + space)
+        parsed = selection_workflow(after)["jobs"]["validate"]["with"]["validate-roots"]
+        assert parsed == roots + space
+        result, _ = run_caller_input_selection(after, base_caller=before)
+        results[f"U+{ord(space):04X}"] = result
+    observed = {code: result["workflow-inputs"]["caller_inputs_changed"] for code, result in results.items()}
+    assert observed == dict.fromkeys(results, "true"), observed
+    for result in results.values():
+        assert_full_caller_statutes_selection(result)
+
+
+def test_tab_inside_quoted_caller_roots_triggers_full_validation() -> None:
+    roots = "us-ca/statutes us-fl/statutes"
+    before = CALLER_INPUTS_BASELINE.replace("validate-roots: auto", f'validate-roots: "{roots}"')
+    after = before.replace(roots, roots + "\t")
+    parsed = selection_workflow(after)["jobs"]["validate"]["with"]["validate-roots"]
+    assert parsed == roots + "\t"
+    result, _ = run_caller_input_selection(after, base_caller=before)
+    assert_full_caller_statutes_selection(result)
+
+    # A raw fallback for the quoted tab must not pick up unrelated source edits.
+    reordered = after.replace("      validation-workers: 2\n", "") + "      validation-workers: 2 # retained\n"
+    unchanged, _ = run_caller_input_selection(reordered, base_caller=after)
+    assert unchanged["workflow-inputs"]["caller_inputs_changed"] == "false", unchanged["workflow-inputs"]
+    assert unchanged["targets"] == {"__all__": ("changed", [], [])}, unchanged["targets"]
+
+
+def test_block_scalar_caller_input_with_encoder_floor_only_change() -> None:
+    before = CALLER_INPUTS_BASELINE.replace("8" * 40, "a" * 40) + (
+        "      encoder-verifier: main\n"
+        "      corpus-release-base-url: |-\n"
+        "        https://before.invalid\n"
+    )
+    table = SELECTOR_WORKFLOW_TOOLCHAIN + (
+        'encoder_verifier = "main"\n'
+        f'encoder_verifier_hold = "{"9" * 40}"\n'
+    )
+    after = before.replace("axiom-encode-ref: '" + "a" * 40, "axiom-encode-ref: '" + "f" * 40)
+    changes = {WORKFLOW_TOOLCHAIN: table.replace("a" * 40, "f" * 40)}
+    changed_url, files = run_caller_input_selection(
+        after.replace("https://before.invalid", "https://after.invalid"), base_caller=before, table=table, changes=changes,
+    )
+    unchanged_url, _ = run_caller_input_selection(after, base_caller=before, table=table, changes=changes)
+    commented_url, _ = run_caller_input_selection(
+        after.replace("url: |-", "url: |- # retained URL"), base_caller=before, table=table, changes=changes,
+    )
+    for result in (changed_url, unchanged_url, commented_url):
+        bound = result["workflow-inputs"]
+        assert bound["encoder_floor_only"] == "true", bound
+        assert bound["dependency_pins_changed"] == "false", bound
+        assert bound["axiom_encode_ref"] == "f" * 40, bound
+    assert_full_caller_input_selection(changed_url, files)
+    for result in (unchanged_url, commented_url):
+        assert result["workflow-inputs"]["caller_inputs_changed"] == "false", result["workflow-inputs"]
+        assert result["targets"] == {shard: ("changed", [], []) for shard in ("us-ca", "us-fl")}, result["targets"]
+
+
+def test_equivalent_block_scalar_keeps_encoder_floor_only_selection() -> None:
+    before = CALLER_INPUTS_BASELINE.replace("8" * 40, "a" * 40).replace(
+        "validate-roots: auto", "validate-roots: $" "{{ vars.ROOTS }}",
+    ) + (
+        "      encoder-verifier: main\n"
+        "      corpus-release-base-url: |-\n"
+        "        https://before.invalid\n"
+    )
+    table = SELECTOR_WORKFLOW_TOOLCHAIN + (
+        'encoder_verifier = "main"\n'
+        f'encoder_verifier_hold = "{"9" * 40}"\n'
+    )
+    bump = before.replace("axiom-encode-ref: '" + "a" * 40, "axiom-encode-ref: '" + "f" * 40)
+    for after in (bump, bump + "\n"):
+        result, _ = run_caller_input_selection(
+            after, base_caller=before, table=table, roots_input="auto",
+            changes={WORKFLOW_TOOLCHAIN: table.replace("a" * 40, "f" * 40)},
+        )
+        bound = result["workflow-inputs"]
+        assert bound["encoder_floor_only"] == "true", bound
+        assert bound["dependency_pins_changed"] == bound["caller_inputs_changed"] == "false", bound
+        assert result["targets"] == {shard: ("changed", [], []) for shard in ("us-ca", "us-fl")}, result["targets"]
+
+
+def test_dependency_pin_change_keeps_full_toolchain_precedence() -> None:
+    cases = (
+        (None, {WORKFLOW_TOOLCHAIN: SELECTOR_WORKFLOW_TOOLCHAIN.replace("a" * 40, "f" * 40)}, "false"),
+        (CALLER_INPUTS_BASELINE.replace("@" + "a" * 40, "@" + "f" * 40), {}, "false"),
+        (CALLER_INPUTS_CHANGED.replace("@" + "a" * 40, "@" + "f" * 40), {}, "true"),
+    )
+    observed = []
+    for caller, changes, _ in cases:
+        result, files = run_caller_input_selection(caller, changes=changes)
+        assert result["matrix"] == ["us-ca", "us-fl"], result["matrix"]
+        for shard in result["matrix"]:
+            assert_full_leg(result, shard, files, "full-toolchain-bump")
+        assert result["workflow-inputs"]["dependency_pins_changed"] == "true", result["workflow-inputs"]
+        observed.append(result["workflow-inputs"].get("caller_inputs_changed"))
+    assert observed == [expected for _, _, expected in cases], observed
+
+
+def test_caller_input_change_promotes_corpus_metadata_and_waiver_scope() -> None:
+    corpus_change = {".axiom/toolchain.toml": SELECTOR_TOOLCHAIN.replace('"before"', '"after"')}
+    corpus_only, corpus_files = run_caller_input_selection(CALLER_INPUTS_CHANGED, changes=corpus_change)
+    waiver_scope, waiver_files = run_caller_input_selection(
+        CALLER_INPUTS_CHANGED, verifier_scope_add=("us-fl/statutes/local.yaml",),
+    )
+    assert_full_caller_input_selection(corpus_only, corpus_files)
+    assert_full_caller_input_selection(waiver_scope, waiver_files)
+
+
+def test_caller_input_change_leaves_manifest_and_proposed_pin_audits_off() -> None:
+    result, _ = run_caller_input_selection(CALLER_INPUTS_CHANGED)
+    bound = result["workflow-inputs"]
+    assert bound.get("caller_inputs_changed") == "true", bound
+    assert bound["dependency_pins_changed"] == "false", bound
+    steps = {step.get("name"): step for step in selection_workflow(WORKFLOW.read_text())["jobs"]["validate"]["steps"]}
+    prepare = steps[BASE_CORPUS_PREPARATION_STEP]
+    assert prepare["if"] == (
+        "${{ needs.shards.outputs.dependency_pins_changed == 'true' && matrix.shard == needs.shards.outputs.first }}"
+    )
+    guard = steps["Reject manual RuleSpec changes"]
+    assert guard["env"]["DEPENDENCY_PINS_CHANGED"] == "${{ needs.shards.outputs.dependency_pins_changed }}"
+    assert guard["env"]["ENCODER_FLOOR_ONLY"] == "${{ needs.shards.outputs.encoder_floor_only }}"
+    guard_branch = guard["run"].split(_shell_function(guard["run"], "run_generated_guard"), 1)[1].split(
+        "# encoder-floor-ratchet-start", 1
+    )[0]
+    probe = subprocess.run(["bash", "-c", (
+        'set -euo pipefail\nrun_generated_guard() { printf "%s\\n" "$@"; }\n'
+        + guard_branch + "\nexit 1\n"
+    )], env={
+        "DEPENDENCY_PINS_CHANGED": bound["dependency_pins_changed"],
+        "ENCODER_FLOOR_ONLY": bound["encoder_floor_only"],
+        "CALLER_INPUTS_CHANGED": bound["caller_inputs_changed"],
+        "GITHUB_WORKSPACE": "/fixture/workspace",
+        "AXIOM_DEPENDENCY_ROOT": "/fixture/dependencies",
+        "GITHUB_SHA": "a" * 40,
+    }, capture_output=True, text=True, timeout=10)
+    assert probe.returncode == 0, probe.stdout + probe.stderr
+    assert probe.stdout.splitlines() == [
+        "/opt/axiom-verification", "/fixture/workspace", "/fixture/dependencies", "a" * 40,
+    ]
+
+
 def pin_only_binding_and_selection(*, literal: bool) -> None:
     """Replay the review's caller/input/selection probes in one Git fixture."""
     import yaml
@@ -5357,6 +6168,149 @@ def waiver_ratchet_source() -> str:
     source = block.split(marker, 1)[1]
     source = source.rsplit("\nPY", 1)[0]
     return textwrap.dedent(source)
+
+
+def run_waiver_growth_ratchet(
+    base_ledger: bytes, head_ledger: bytes, *, pending_staging: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Exercise the ordinary growth loop, without a release or verifier move."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        paths = [root / name for name in (
+            "base.yaml", "head.yaml", "base.toml", "head.toml", "changed", "audit"
+        )]
+        for ledger, pin, raw in zip(paths[:2], paths[2:4], (base_ledger, head_ledger)):
+            ledger.write_bytes(raw)
+            pin.write_text(
+                "[toolchain]\n"
+                f'validation_waiver_set_sha256 = "{hashlib.sha256(raw).hexdigest()}"\n'
+            )
+        changed = "known-validation-gaps.yaml\n.axiom/toolchain.toml\n"
+        if not pending_staging:
+            # A wider change cannot stage pending records, even with a
+            # digest-only companion whose bytes and digest are exact.
+            changed += "us/statutes/1.yaml\n"
+        paths[4].write_text(changed)
+        return subprocess.run(
+            [sys.executable, "-I", "-c", waiver_ratchet_source(), *map(str, paths)],
+            capture_output=True, text=True,
+        )
+
+
+def test_waiver_ratchet_rejects_invalid_ledger_schema() -> None:
+    valid = b"validate_failures: {}\n"
+    malformed = {
+        "duplicate root": b"validate_failures: {}\nvalidate_failures: {}\n",
+        "duplicate module": (
+            b"validate_failures:\n  us/one.yaml: {active: {owner: old}}\n"
+            b"  us/one.yaml: {active: {owner: new}}\n"
+        ),
+        "duplicate state": (
+            b"validate_failures:\n  us/one.yaml:\n"
+            b"    active: {owner: old}\n    active: {owner: new}\n"
+        ),
+        "duplicate metadata": (
+            b"validate_failures:\n  us/one.yaml:\n"
+            b"    active: {owner: old, owner: new}\n"
+        ),
+        "extra root key": valid + b"other: {}\n",
+        "missing root key": b"{}\n",
+        "non-mapping root": b"[]\n",
+        "non-mapping validate_failures": b"validate_failures: []\n",
+        "empty document": b"# no ledger\n",
+    }
+    failures = []
+    for label, ledger in malformed.items():
+        for side, ledgers in (("base", (ledger, valid)), ("head", (valid, ledger))):
+            result = run_waiver_growth_ratchet(*ledgers)
+            if result.returncode == 0 or "ValidationWaiverRatchetSchema:" not in result.stderr:
+                failures.append(f"{label} ({side}): {result.stderr.strip() or 'accepted'}")
+    assert not failures, "\n".join(failures)
+
+
+def test_waiver_ratchet_metadata_comparisons_are_type_strict() -> None:
+    import yaml
+
+    def ledger(state: str, rank: object) -> bytes:
+        return yaml.safe_dump({"validate_failures": {
+            "us/one.yaml": {state: {"nested": [rank]}}
+        }}).encode()
+
+    # Python equality conflates these three values. Test every pair in both
+    # unchanged-record and pending-consumption comparisons, including identity.
+    failures = []
+    for state in ("active", "pending"):
+        for i, old in enumerate((1, 1.0, True)):
+            for j, new in enumerate((1, 1.0, True)):
+                result = run_waiver_growth_ratchet(ledger(state, old), ledger("active", new))
+                if (result.returncode == 0) != (i == j) or (
+                    i != j and "ValidationWaiverRatchetGrowth:" not in result.stderr
+                ):
+                    failures.append(
+                        f"{state} {type(old).__name__} -> active {type(new).__name__}: "
+                        + (result.stderr.strip() or "accepted")
+                    )
+    assert not failures, "\n".join(failures)
+
+
+def test_waiver_ratchet_growth_entry_shape_property() -> None:
+    import yaml
+
+    active, pending, other = {"owner": "old"}, {"owner": "staged"}, {"owner": "new"}
+    shapes = {
+        "retired": None,
+        "empty": {},
+        "scalar": "not a mapping",
+        "null": {"active": None},
+        "old": {"active": active},
+        "consumed": {"active": pending},
+        "pending": {"pending": pending},
+        "new pending": {"pending": other},
+        "both": {"active": active, "pending": pending},
+        "staged": {"active": active, "pending": other},
+        "kept pending": {"active": pending, "pending": pending},
+        "changed pending": {"active": pending, "pending": other},
+    }
+
+    def ledger(shape: str) -> bytes:
+        entries = {"us/kept.yaml": {"active": active}}
+        if shape != "retired":
+            entries["us/one.yaml"] = shapes[shape]
+        return yaml.safe_dump({"validate_failures": entries}).encode()
+
+    # Exhaustive cross-product of head shapes, base entry state, and whether
+    # pending staging is sanctioned. The expectation is an explicit truth
+    # table rather than another implementation of the loop. The real restate
+    # branch is covered by test_ratchet_accepts_a_mechanical_verifier_restate
+    # in test_encoder_main_verifier_workflow.py.
+    ordinary = {
+        "retired": {"retired"},
+        "old": {"retired", "old"},
+        "pending": {"retired", "pending", "consumed"},
+        "both": {"retired", "old", "pending", "both", "consumed"},
+    }
+    sanctioned_pending = {
+        "retired": {"pending", "new pending"},
+        "old": {"pending", "new pending", "both", "staged"},
+        "pending": {"new pending"},
+        "both": {"new pending", "staged"},
+    }
+    failures = []
+    for base, accepted in ordinary.items():
+        for head in shapes:
+            for pending_staging in (False, True):
+                allowed = accepted | (sanctioned_pending[base] if pending_staging else set())
+                result = run_waiver_growth_ratchet(
+                    ledger(base), ledger(head), pending_staging=pending_staging,
+                )
+                if (result.returncode == 0) != (head in allowed) or (
+                    head not in allowed and "ValidationWaiverRatchetGrowth:" not in result.stderr
+                ):
+                    failures.append(
+                        f"{base} -> {head} (staging={pending_staging}): "
+                        + (result.stderr.strip() or "accepted")
+                    )
+    assert not failures, "\n".join(failures)
 
 
 def test_pending_waiver_requires_exact_digest_only_toolchain_companion() -> None:
@@ -6417,6 +7371,20 @@ def _rollback_rewind_event_expression(expression: str, context: dict[str, str]) 
     return eval(compile(parsed, "<workflow event expression>", "eval"), {"__builtins__": {}})
 
 
+_FREEZE_BASE_PRELUDE = (
+    "import os\nimport re\n"
+    "def fail(message):\n    raise SystemExit(f'RetiredSchemaFreezeError: {message}')\n"
+    "head_ref = os.environ['GITHUB_SHA']\n"
+)
+
+
+def _waiver_ratchet_base_env(audit: dict, context: dict[str, str]) -> dict[str, str]:
+    return {
+        name: _rollback_rewind_event_expression(audit["env"][name], context)
+        for name in ("EVENT_NAME", "PR_BASE_SHA", "PUSH_BEFORE_SHA", "MERGE_GROUP_BASE_SHA", "EFFECTIVE_BASE")
+    }
+
+
 def _assert_rollback_rewind_preserves_unsupported_event_comparison_bases(event: str) -> None:
     """Execute all three real resolvers, preserving even legacy literal ref spellings."""
     import yaml
@@ -6428,7 +7396,7 @@ def _assert_rollback_rewind_preserves_unsupported_event_comparison_bases(event: 
     freeze_source = freeze["run"].split('head_ref = os.environ["GITHUB_SHA"]\n', 1)[1].split(
         "\nhead_raw = ", 1
     )[0]
-    audit_source = audit["run"][audit["run"].index('if [ "${{ github.event_name }}"'):].split(
+    audit_source = audit["run"][audit["run"].index('if [ "$EVENT_NAME"'):].split(
         '\nprotected_base=', 1
     )[0]
     with tempfile.TemporaryDirectory() as directory:
@@ -6444,39 +7412,55 @@ def _assert_rollback_rewind_preserves_unsupported_event_comparison_bases(event: 
         # prior base, even when it differs from every ordinary base below.
         for pr_base in ("", "1" * 40):
             for before in ("", "0" * 40, "3" * 40):
+                # A merge group names its own base; it never falls back to
+                # the push `before` SHA, to `HEAD~1` or to `HEAD^`.
+                group_base = "2" * 40 if event == "merge_group" else ""
                 context = {
                     "github.event_name": event,
                     "github.event.pull_request.base.sha": pr_base,
-                    "github.event.merge_group.base_sha": "2" * 40,
+                    # GitHub fills the merge_group payload on that event only.
+                    "github.event.merge_group.base_sha": group_base,
                     "github.event.before": before,
                     "steps.rollback_rewind.outputs.effective_base": "f" * 40,
                 }
                 freeze_base = _rollback_rewind_event_expression(freeze["env"]["BASE_SHA"], context)
-                ordinary_freeze = pr_base or before
+                audit_env = _waiver_ratchet_base_env(audit, context)
+                ordinary_freeze = pr_base or group_base or before
                 if not ordinary_freeze or ordinary_freeze == "0" * 40:
                     ordinary_freeze = head + "^"
                 result = subprocess.run(
-                    [sys.executable, "-I", "-c", "import os\nhead_ref = os.environ['GITHUB_SHA']\n" +
+                    [sys.executable, "-I", "-c", _FREEZE_BASE_PRELUDE +
                      freeze_source + '\nprint(base_ref, end="")'],
-                    cwd=root, env={**os.environ, "GITHUB_SHA": head, "BASE_SHA": freeze_base},
+                    cwd=root,
+                    env={**os.environ, "GITHUB_SHA": head, "BASE_SHA": freeze_base, "EVENT_NAME": event},
                     capture_output=True, text=True,
                 )
                 assert result.returncode == 0, result.stderr
                 assert result.stdout == ordinary_freeze, (event, "freeze", result.stdout, ordinary_freeze)
 
                 for consumer, source, expected in (
-                    (audit, audit_source, before if before and before != "0" * 40 else "HEAD~1"),
+                    (audit, audit_source, "2" * 40 if event == "merge_group" else
+                     before if before and before != "0" * 40 else "HEAD~1"),
                     (guard, guard_base_ref_source(), "2" * 40 if event == "merge_group" else
                      before if before and before != "0" * 40 else parent),
                 ):
-                    for key, value in context.items():
-                        source = source.replace("${{ " + key + " }}", value)
+                    if consumer is audit:
+                        name = "comparison_base"
+                        env = audit_env
+                    else:
+                        name = "base_ref"
+                        for key, value in context.items():
+                            source = source.replace("${{ " + key + " }}", value)
+                        env = {
+                            "EFFECTIVE_BASE": _rollback_rewind_event_expression(guard["env"]["EFFECTIVE_BASE"], context),
+                            "MERGE_GROUP_BASE_SHA": audit_env["MERGE_GROUP_BASE_SHA"],
+                        }
                     assert "${{" not in source, source
-                    name = "comparison_base" if consumer is audit else "base_ref"
-                    effective = _rollback_rewind_event_expression(consumer["env"]["EFFECTIVE_BASE"], context)
                     result = subprocess.run(
                         ["bash", "-c", "set -euo pipefail\n" + source + '\nprintf %s "$' + name + '"\n'],
-                        cwd=root, env={**os.environ, "EFFECTIVE_BASE": effective}, capture_output=True, text=True,
+                        cwd=root,
+                        env={**os.environ, **env},
+                        capture_output=True, text=True,
                     )
                     assert result.returncode == 0, (event, consumer["name"], result.stderr)
                     assert result.stdout == expected, (event, consumer["name"], result.stdout, expected)
@@ -6488,6 +7472,370 @@ def test_rollback_rewind_preserves_pull_request_target_comparison_bases() -> Non
 
 def test_rollback_rewind_preserves_merge_group_comparison_bases() -> None:
     _assert_rollback_rewind_preserves_unsupported_event_comparison_bases("merge_group")
+
+
+def test_merge_group_comparison_bases_use_the_queue_base_or_fail_closed() -> None:
+    """A merge group compares against merge_group.base_sha, never HEAD~1 or HEAD^."""
+    import yaml
+
+    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    steps = {step.get("name"): step for step in jobs["validate"]["steps"]}
+    freeze = steps["Verify immutable retired-schema freeze"]
+    audit = steps["Enforce validation waiver ratchet"]
+    freeze_source = freeze["run"].split('head_ref = os.environ["GITHUB_SHA"]\n', 1)[1].split(
+        "\nhead_raw = ", 1
+    )[0]
+    audit_source = audit["run"][audit["run"].index('if [ "$EVENT_NAME"'):].split(
+        '\nprotected_base=', 1
+    )[0]
+    assert freeze["env"]["EVENT_NAME"] == "${{ github.event_name }}"
+
+    def context(group_base: str) -> dict[str, str]:
+        return {
+            "github.event_name": "merge_group",
+            "github.event.pull_request.base.sha": "",
+            "github.event.merge_group.base_sha": group_base,
+            "github.event.before": "",
+            "steps.rollback_rewind.outputs.effective_base": "f" * 40,
+        }
+
+    def freeze_base(root: Path, head: str, group_base: str) -> subprocess.CompletedProcess:
+        value = _rollback_rewind_event_expression(freeze["env"]["BASE_SHA"], context(group_base))
+        return subprocess.run(
+            [sys.executable, "-I", "-c", _FREEZE_BASE_PRELUDE + freeze_source + '\nprint(base_ref, end="")'],
+            cwd=root,
+            env={**os.environ, "GITHUB_SHA": head, "BASE_SHA": value, "EVENT_NAME": "merge_group"},
+            capture_output=True, text=True,
+        )
+
+    def audit_base(root: Path, group_base: str) -> subprocess.CompletedProcess:
+        env = _waiver_ratchet_base_env(audit, context(group_base))
+        assert env["EFFECTIVE_BASE"] == ""
+        assert env["MERGE_GROUP_BASE_SHA"] == group_base
+        return subprocess.run(
+            ["bash", "-c", "set -euo pipefail\n" + audit_source + '\nprintf %s "$comparison_base"\n'],
+            cwd=root,
+            env={**os.environ, **env},
+            capture_output=True, text=True,
+        )
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        git(root, "init", "-q", "-b", "main")
+        git(root, "config", "user.email", "workflow-test@example.com")
+        git(root, "config", "user.name", "Workflow Test")
+        (root / "file.txt").write_text("base\n")
+        base = commit(root, "queue base")
+        # Two commits on top of the base: two queued pull requests, or one
+        # pull request the queue rebased. HEAD~1 is then NOT the queue base.
+        (root / "file.txt").write_text("one\n")
+        middle = commit(root, "first queued commit")
+        (root / "file.txt").write_text("two\n")
+        head = commit(root, "second queued commit")
+        assert middle != base
+
+        result = freeze_base(root, head, base)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == base
+        result = audit_base(root, base)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == base
+
+        # No exact base: stop. Never compare against the last commit only.
+        for missing in ("", "0" * 40, "main", "HEAD~1", base[:39]):
+            result = freeze_base(root, head, missing)
+            assert result.returncode != 0, (missing, result.stdout)
+            assert "merge group base must be an exact commit" in result.stderr, result.stderr
+            result = audit_base(root, missing)
+            assert result.returncode != 0, (missing, result.stdout)
+            assert "ValidationWaiverBaseMissing: merge group base must be an exact commit" in result.stderr
+
+
+def test_merge_group_ratchet_and_freeze_read_the_queue_base_tree() -> None:
+    """Run the real base materialisation: growth in an earlier queued commit stays visible."""
+    import yaml
+
+    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    steps = {step.get("name"): step for step in jobs["validate"]["steps"]}
+    audit = steps["Enforce validation waiver ratchet"]
+    freeze = steps["Verify immutable retired-schema freeze"]
+    # The ratchet step from its base resolver through the files it hands to
+    # the ratchet: the protected waiver ledger and the changed paths.
+    audit_source = audit["run"][audit["run"].index('if [ "$EVENT_NAME"'):].split(
+        "# waiver-ratchet-python-start", 1
+    )[0]
+    freeze_source = freeze["run"].split('head_ref = os.environ["GITHUB_SHA"]\n', 1)[1].split(
+        "\nhead_raw = ", 1
+    )[0]
+    freeze_file = ".axiom/retired-schema-freeze.json"
+
+    def ledger(count: int) -> str:
+        return "waivers:\n" + "".join(f"  - path: us/statutes/{i}.yaml\n" for i in range(count))
+
+    with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as runner_temp:
+        root = Path(directory)
+        git(root, "init", "-q", "-b", "main")
+        git(root, "config", "user.email", "workflow-test@example.com")
+        git(root, "config", "user.name", "Workflow Test")
+        (root / ".axiom").mkdir()
+        (root / ".axiom/toolchain.toml").write_text("[toolchain]\n")
+        (root / freeze_file).write_text("{}\n")
+        (root / "known-validation-gaps.yaml").write_text(ledger(1))
+        (root / "README.md").write_text("base\n")
+        base = commit(root, "queue base: one waiver, sealed freeze")
+        # First queued commit adds a waiver and removes the freeze file. The
+        # second is unrelated, so HEAD~1 already holds both changes.
+        (root / "known-validation-gaps.yaml").write_text(ledger(2))
+        (root / freeze_file).unlink()
+        commit(root, "add a waiver, remove the freeze")
+        (root / "README.md").write_text("unrelated\n")
+        head = commit(root, "unrelated change")
+
+        context = {
+            "github.event_name": "merge_group",
+            "github.event.pull_request.base.sha": "",
+            "github.event.merge_group.base_sha": base,
+            "github.event.before": "",
+            "steps.rollback_rewind.outputs.effective_base": "f" * 40,
+        }
+        result = subprocess.run(
+            ["bash", "-c", "set -euo pipefail\n" + audit_source],
+            cwd=root,
+            env={
+                **os.environ,
+                "RUNNER_TEMP": runner_temp,
+                "GITHUB_SHA": head,
+                "BOOTSTRAP_SHA256": "",
+                "MIGRATION_AUTHORIZED": "",
+                "MIGRATION_CANDIDATE": "",
+                **_waiver_ratchet_base_env(audit, context),
+            },
+            capture_output=True, text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        protected = (Path(runner_temp) / "protected-known-validation-gaps.yaml").read_text()
+        # One waiver at the queue base, two at the head: the growth is visible.
+        assert protected == ledger(1), protected
+        assert (root / "known-validation-gaps.yaml").read_text() == ledger(2)
+        assert git(root, "show", "HEAD~1:known-validation-gaps.yaml") == ledger(2).strip()
+        changed = (Path(runner_temp) / "waiver-changed-paths.txt").read_text().splitlines()
+        assert "known-validation-gaps.yaml" in changed and freeze_file in changed, changed
+
+        # Freeze: the resolved base still holds the sealed file that the first
+        # queued commit removed; HEAD^ does not.
+        resolved = subprocess.run(
+            [sys.executable, "-I", "-c", _FREEZE_BASE_PRELUDE + freeze_source + '\nprint(base_ref, end="")'],
+            cwd=root,
+            env={
+                **os.environ, "GITHUB_SHA": head, "EVENT_NAME": "merge_group",
+                "BASE_SHA": _rollback_rewind_event_expression(freeze["env"]["BASE_SHA"], context),
+            },
+            capture_output=True, text=True,
+        )
+        assert resolved.returncode == 0, resolved.stderr
+        assert git(root, "ls-tree", resolved.stdout, "--", freeze_file)
+        assert not git(root, "ls-tree", head + "^", "--", freeze_file)
+
+
+def test_merge_group_prechecks_scan_the_whole_group_or_fail_closed() -> None:
+    """The first-job pre-checks diff a merge group from merge_group.base_sha."""
+    import yaml
+
+    steps = {
+        step.get("name"): step
+        for step in yaml.safe_load(WORKFLOW.read_text())["jobs"]["shards"]["steps"]
+    }
+    paths = steps["Reject unsupported tracked paths"]
+    unmanifested = steps["Reject unmanifested RuleSpec content"]
+    base_expression = (
+        "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha"
+        " || github.event.before || '' }}"
+    )
+    for step in (paths, unmanifested):
+        assert step["env"]["BASE_SHA"] == base_expression
+        assert step["env"]["EVENT_NAME"] == "${{ github.event_name }}"
+        assert _rollback_rewind_event_expression(base_expression, {
+            "github.event_name": "merge_group",
+            "github.event.pull_request.base.sha": "",
+            "github.event.merge_group.base_sha": "2" * 40,
+            "github.event.before": "",
+        }) == "2" * 40
+
+    def run(step: dict, root: Path, base: str, head: str, event: str = "merge_group"):
+        git(root, "checkout", "-q", "--detach", head)
+        return subprocess.run(
+            ["bash", "-c", step["run"]],
+            cwd=root,
+            env={
+                **{key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
+                "BASE_SHA": base,
+                "GITHUB_SHA": head,
+                "GITHUB_REPOSITORY": "TheAxiomFoundation/rulespec-us",
+                "EVENT_NAME": event,
+                "RUN_GENERATED_GUARD": "true",
+                "GUARD_PROGRAMS_ROOT": "false",
+            },
+            capture_output=True,
+            text=True,
+        )
+
+    module = "statutes/7/2014/a.yaml"
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        git(root, "init", "-q", "-b", "main")
+        git(root, "config", "user.email", "workflow-test@example.com")
+        git(root, "config", "user.name", "Workflow Test")
+        (root / "README.md").write_text("base\n")
+        base = commit(root, "queue base")
+        # First queued commit hand-writes a module; the second is unrelated,
+        # so a HEAD~1 comparison would not see the module at all.
+        (root / module).parent.mkdir(parents=True)
+        (root / module).write_text("format: rulespec/v1\nrules: []\n")
+        commit(root, "hand-written module")
+        (root / "README.md").write_text("unrelated\n")
+        head = commit(root, "unrelated change")
+
+        result = run(unmanifested, root, base, head)
+        assert result.returncode != 0, result.stdout
+        assert module in result.stdout + result.stderr, result.stdout + result.stderr
+        # The same head with nothing queued on the base is clean.
+        result = run(unmanifested, root, head, head)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert run(paths, root, base, head).returncode == 0
+
+        for missing in ("", "0" * 40, "main"):
+            result = run(unmanifested, root, missing, head)
+            assert result.returncode != 0, missing
+            assert "UnmanifestedRuleSpecBaseMissing: merge group base must be an exact commit" in result.stderr
+            result = run(paths, root, missing, head)
+            assert result.returncode != 0, missing
+            assert "UnsupportedTrackedPathBaseMissing: merge group base must be an exact commit" in result.stderr
+        # Events with no change set keep their documented behaviour.
+        for event in ("schedule", "workflow_dispatch"):
+            assert run(unmanifested, root, "", head, event).returncode == 0
+            assert run(paths, root, "", head, event).returncode == 0
+
+    # The unsupported-path check must diff the whole group. The queue base
+    # tracks a path with a control character; the first queued commit deletes
+    # it and the second is unrelated. Only the diff from the queue base names
+    # the path: it is absent from the head tree and from HEAD~1..HEAD.
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        git(root, "init", "-q", "-b", "main")
+        git(root, "config", "user.email", "workflow-test@example.com")
+        git(root, "config", "user.name", "Workflow Test")
+        (root / "README.md").write_text("base\n")
+        (root / "bad\x01name.txt").write_text("x\n")
+        base = commit(root, "queue base with an unsupported path")
+        (root / "bad\x01name.txt").unlink()
+        middle = commit(root, "delete the unsupported path")
+        (root / "README.md").write_text("unrelated\n")
+        head = commit(root, "unrelated change")
+        result = run(paths, root, base, head)
+        assert result.returncode != 0, result.stdout
+        assert "unsupported tracked path" in result.stderr, result.stderr
+        # Control: the last commit alone is clean, so a HEAD~1 base passes.
+        assert run(paths, root, middle, head).returncode == 0
+
+
+def test_merge_group_runs_the_full_gate_and_reports_the_required_check() -> None:
+    import yaml
+
+    # A one-module change: a pull request validates one leg and that module.
+    # The merge group for the same change must validate every leg and every
+    # module, as a push to main does today, because the queue is the only full
+    # gate that runs before the merge.
+    files = selection_files()
+    change = {"us-fl/statutes/local.yaml": selection_module() + "# changed\n"}
+    scoped = run_import_aware_selection(change)
+    assert scoped["matrix"] == ["us-fl"], scoped["matrix"]
+    assert scoped["targets"]["us-fl"][0] == "changed", scoped["targets"]
+    group = run_import_aware_selection(change, event="merge_group")
+    pushed = run_import_aware_selection(change, event="push")
+    assert sorted(group["matrix"]) == sorted(SELECTION_JURISDICTIONS), group["matrix"]
+    assert group["matrix"] == pushed["matrix"]
+    assert group["targets"] == pushed["targets"]
+    for shard in SELECTION_JURISDICTIONS:
+        assert_full_leg(group, shard, files, mode="full-push")
+    # A caller that does not pass import-aware-selection gets the same result.
+    default = run_import_aware_selection(change, event="merge_group", enabled=None)
+    assert default["matrix"] == group["matrix"] and default["targets"] == group["targets"]
+
+    workflow = yaml.safe_load(WORKFLOW.read_text())
+    jobs = workflow["jobs"]
+    steps = {step.get("name"): step for step in jobs["validate"]["steps"]}
+    # The strict oracle-coverage step is the one a pull request skips. A merge
+    # group runs it, so unmapped outputs stop in the queue and not on main.
+    strict = steps["Validate PolicyEngine oracle coverage classification"]
+    strict_if = (
+        "${{ github.event_name != 'pull_request' "
+        "|| steps.validation_targets.outputs.mode == 'full-toolchain-bump' "
+        "|| steps.validation_targets.outputs.mode == 'full-caller-inputs' }}"
+    )
+    changed_if = (
+        "${{ github.event_name == 'pull_request' "
+        "&& steps.validation_targets.outputs.mode != 'full-toolchain-bump' "
+        "&& steps.validation_targets.outputs.mode != 'full-caller-inputs' }}"
+    )
+    assert strict["if"] == strict_if
+    assert "--fail-on-unmapped" in strict["run"] and "--fail-on-untested-comparable" in strict["run"]
+    # No step of any job may depend on the event or the ref, other than the
+    # strict step and the pull-request-only changed-file steps it replaces. A
+    # merge group runs on a `gh-readonly-queue/...` ref with its own event
+    # name, so any other such condition could skip a gate in the queue only.
+    # One more exception: the report-only upload of the incremental waiver
+    # shadow record (pull requests only). It never gates: `continue-on-error`
+    # keeps a failed upload out of the leg's result, and a merge group skips it.
+    shadow_upload_if = "${{ always() && github.event_name == 'pull_request' }}"
+    shadow_upload = steps["Upload incremental waiver shadow record"]
+    assert shadow_upload["if"] == shadow_upload_if
+    assert shadow_upload["continue-on-error"] is True
+    assert "run" not in shadow_upload
+    event_conditions = {
+        strict_if: None,
+        changed_if: None,
+        shadow_upload_if: ("validate", "Upload incremental waiver shadow record"),
+    }
+    for job_name, job in jobs.items():
+        for step in job.get("steps", []):
+            condition = str(step.get("if", ""))
+            if "github." in condition:
+                assert condition in event_conditions, (job_name, step.get("name"), condition)
+                only = event_conditions[condition]
+                assert only is None or only == (job_name, step.get("name")), (job_name, step.get("name"))
+    # The queue waits for the required context `validate / validate` (caller
+    # job `validate`, aggregate job named `validate`). It must report for every
+    # event and every matrix result, or a queued entry waits until the timeout.
+    complete = jobs["validate-complete"]
+    assert complete["name"] == "validate"
+    assert complete["if"] == "${{ always() }}"
+    assert complete["needs"] in ("validate", ["validate"])
+    # The only other job with a condition is the report-only shadow collector.
+    # It runs on pull requests only, and the required check does not wait for
+    # it: no job needs it, so a merge group reports `validate / validate`
+    # with the collector skipped.
+    assert [name for name, job in jobs.items() if "if" in job] == ["validate-complete", "waiver-shadow"]
+    collector = jobs["waiver-shadow"]
+    assert collector["name"] == "waiver shadow"
+    assert collector["if"] == (
+        "${{ !cancelled() && github.event_name == 'pull_request' "
+        "&& needs.shards.result == 'success' }}"
+    )
+    for name, job in jobs.items():
+        needs = job.get("needs", [])
+        assert "waiver-shadow" not in ([needs] if isinstance(needs, str) else needs), name
+    # In the ratchet the shadow options are passed on pull requests only, so
+    # a merge group runs the same supervised audit as a push to main.
+    ratchet = steps["Enforce validation waiver ratchet"]["run"]
+    shadow = ratchet[ratchet.index("# waiver-shadow-start"):ratchet.index("# waiver-shadow-end")]
+    assert ratchet.count("--incremental-shadow-report") == 1
+    assert shadow.index('if [ "${EVENT_NAME:-}" = "pull_request" ]; then') < shadow.index(
+        "--incremental-shadow-report"
+    )
+    # A concurrency group would let a newer run cancel a merge-group run, and
+    # a cancelled required check removes the entry from the queue.
+    assert "concurrency" not in workflow
+    assert all("concurrency" not in job for job in jobs.values())
 
 
 def test_rollback_rewind_preserves_other_unsupported_event_comparison_bases() -> None:
@@ -6645,7 +7993,7 @@ def test_rollback_rewind_static_trust_and_comparison_wiring() -> None:
     steps = {step.get("name"): step for step in jobs["validate"]["steps"]}
     freeze = steps["Verify immutable retired-schema freeze"]
     supported = "(github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')"
-    assert freeze["env"]["BASE_SHA"] == "${{ " + supported + " && steps.rollback_rewind.outputs.effective_base || (github.event.pull_request.base.sha || github.event.before) }}"
+    assert freeze["env"]["BASE_SHA"] == "${{ " + supported + " && steps.rollback_rewind.outputs.effective_base || (github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before) }}"
     audit = steps["Enforce validation waiver ratchet"]
     assert audit["env"]["EFFECTIVE_BASE"] == "${{ " + supported + " && steps.rollback_rewind.outputs.effective_base || '' }}"
     assert 'comparison_base="$EFFECTIVE_BASE"' in audit["run"]
@@ -6760,6 +8108,10 @@ def run_rollback_rewind_tests() -> None:
         test_rollback_rewind_waiver_comparison_requires_exact_lowercase_commit,
         test_rollback_rewind_preserves_pull_request_target_comparison_bases,
         test_rollback_rewind_preserves_merge_group_comparison_bases,
+        test_merge_group_comparison_bases_use_the_queue_base_or_fail_closed,
+        test_merge_group_ratchet_and_freeze_read_the_queue_base_tree,
+        test_merge_group_prechecks_scan_the_whole_group_or_fail_closed,
+        test_merge_group_runs_the_full_gate_and_reports_the_required_check,
         test_rollback_rewind_preserves_other_unsupported_event_comparison_bases,
         test_rollback_rewind_keeps_restored_waiver_expiry_enforced,
         test_rollback_rewind_static_trust_and_comparison_wiring,
@@ -6848,6 +8200,8 @@ def test_generated_guard_resolves_scheduled_base_to_exact_commit() -> None:
         # Anything that is not an exact commit identity is refused up front.
         assert resolve(root, event="pull_request", pr_base="main").returncode != 0
         assert resolve(root, event="merge_group", group_base="main").returncode != 0
+        assert resolve(root, event="merge_group", group_base="0" * 40).returncode != 0
+        assert resolve(root, event="merge_group", group_base="").returncode != 0
         assert resolve(root, event="push", before="HEAD~1").returncode != 0
 
 
@@ -7596,8 +8950,11 @@ def test_validation_waiver_audit_is_exhaustively_partitioned_across_matrix() -> 
 
     assert "matrix.shard == needs.shards.outputs.first" not in audit_step
     assert "needs.shards.outputs.first" not in audit_step
-    assert '--partition-key "${{ matrix.shard }}"' in audit_step
-    assert "--partition-keys-json '${{ needs.shards.outputs.matrix }}'" in audit_step
+    assert 'SHADOW_SHARD: ${{ matrix.shard }}' in audit_step
+    assert 'AUDIT_PARTITION_KEYS_JSON: ${{ needs.shards.outputs.matrix }}' in audit_step
+    assert '--partition-key "$SHADOW_SHARD"' in audit_step
+    assert '--partition-keys-json "$AUDIT_PARTITION_KEYS_JSON"' in audit_step
+    assert "${{" not in audit_step.split("\n        run: |", 1)[1]
     # rulespec-us names the worker count its legs run today (the encoder's
     # default on 4-CPU runners); no leg is singled out, because round-robin
     # partitions move the expensive tariff chapters between legs.
@@ -7746,12 +9103,6 @@ def run_waiver_audit_cli(
         supervisor.chmod(0o755)
         encoder.chmod(0o755)
         shell = shell.replace("/opt/axiom-verification", str(protected))
-        for expression, value in (
-            ("${{ inputs.python-version }}", "3.14"),
-            ("${{ matrix.shard }}", shard),
-            ("${{ needs.shards.outputs.matrix }}", '["uk", "uk-ashford"]'),
-        ):
-            shell = shell.replace(expression, value)
         assert "${{" not in shell
         env = {
             **os.environ,
@@ -7759,6 +9110,9 @@ def run_waiver_audit_cli(
             "GITHUB_WORKSPACE": str(workspace),
             "AXIOM_DEPENDENCY_ROOT": str(root / "dependencies with spaces"),
             "AXIOM_COMPOSE_REF": "",
+            "PYTHON_VERSION": "3.14",
+            "SHADOW_SHARD": shard,
+            "AUDIT_PARTITION_KEYS_JSON": '["uk", "uk-ashford"]',
             "PROTECTED_RUNTIME": str(protected),
             "AUDIT_CALLS": str(calls),
             "AUDIT_CAPABILITY": capability,
@@ -7892,9 +9246,11 @@ def test_parallel_validation_workers_are_bounded_and_fail_closed() -> None:
     assert "validation-workers:" in workflow
     assert "default: 1" in workflow
     assert '[[ "$VALIDATION_WORKERS" =~ ^[1-4]$ ]]' in validate_step
-    assert 'if ! wait "$pid"; then' in validate_step
-    assert 'status=1' in validate_step
-    assert 'for log_path in "${logs[@]}"; do' in validate_step
+    # Each worker's exit status is kept, any failure fails the step, and
+    # every worker log is printed.
+    assert 'wait "$pid" || chunk_status=$?' in validate_step
+    assert 'if [ "$chunk_status" -ne 0 ]; then\n              status=1' in validate_step
+    assert 'cat "${logs[$worker]}"' in validate_step
     assert 'exit "$status"' in validate_step
 
 
@@ -8032,6 +9388,31 @@ def retired_root_block(run: str) -> str:
     return "\n".join(line.strip() for line in lines[start : end + 1])
 
 
+BASE_RETIRED_ROOT_GATE = "retired-root-base-gate"
+# axiom-encode #1233, which added --retired-corpus-release-root to the provisioner.
+RETIRED_ROOT_PROVISIONER_COMMIT = "b9d376684cfb5e86202daa3451b8fc716703ed19"
+
+
+def retired_root_gate(run: str) -> str | None:
+    start, end = f"# {BASE_RETIRED_ROOT_GATE}-start\n", f"# {BASE_RETIRED_ROOT_GATE}-end\n"
+    lines = [line.strip() + "\n" for line in run.splitlines()]
+    text = "".join(lines)
+    if text.count(start) == 0 and text.count(end) == 0:
+        return None
+    assert (text.count(start), text.count(end)) == (1, 1), BASE_RETIRED_ROOT_GATE
+    return text.split(start, 1)[1].split(end, 1)[0]
+
+
+def retired_root_gate_through_array(run: str) -> str:
+    """The workflow's lines from the gate's start marker through the fi that
+    closes the retired-root array, so nothing between them escapes the probe."""
+    lines = [line.strip() for line in run.splitlines()]
+    start = lines.index(f"# {BASE_RETIRED_ROOT_GATE}-start")
+    array = next(i for i in range(start, len(lines)) if lines[i] == "retired_root_args=()")
+    end = next(i for i in range(array, len(lines)) if lines[i] == "fi")
+    return "\n".join(lines[start : end + 1]) + "\n"
+
+
 def test_retired_corpus_release_root_is_passed_only_when_set() -> None:
     import yaml
 
@@ -8044,6 +9425,18 @@ def test_retired_corpus_release_root_is_passed_only_when_set() -> None:
         assert "retired_root_args=(--retired-corpus-release-root" in run, name
         assert '${retired_root_args[@]+"${retired_root_args[@]}"}' in run, name
         block = retired_root_block(run)
+        gate = retired_root_gate(run)
+        # Only the base audit provisions a runtime from an encoder other than
+        # the pin, so only it checks that the encoder takes the flag. Here the
+        # gate is bypassed as if the base encoder contains #1233;
+        # test_base_audit_passes_retired_root_only_to_encoders_that_take_it
+        # runs the gate itself.
+        if name == "Prepare protected-base manifest audit":
+            assert gate is not None, name
+            assert '[ "$base_takes_retired_root" = true ]' in block, name
+            block = "base_takes_retired_root=true\n" + block
+        else:
+            assert gate is None, name
         # Expand the array exactly as the workflow passes it to the provisioner, then
         # report the argument count and each argument, so an empty argument cannot
         # pass for no argument.
@@ -8071,13 +9464,200 @@ def test_retired_corpus_release_root_is_passed_only_when_set() -> None:
     print("optional retired corpus release root: ok")
 
 
+def test_base_audit_passes_retired_root_only_to_encoders_that_take_it() -> None:
+    import yaml
+
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["validate"]["steps"]
+    run = next(step["run"] for step in steps if step.get("name") == "Prepare protected-base manifest audit")
+    gate = retired_root_gate(run)
+    assert gate is not None
+    assert gate.count(RETIRED_ROOT_PROVISIONER_COMMIT) == 1
+    # The gate must run before the array it controls, and the array before the
+    # provisioner call that expands it.
+    assert run.index(f"# {BASE_RETIRED_ROOT_GATE}-end") < run.index("retired_root_args=()")
+    assert run.index("retired_root_args=()") < run.index("# base-runtime-provision-start")
+    with tempfile.TemporaryDirectory(prefix="retired-root-base-gate-") as directory:
+        root = Path(directory)
+        encoder = root / "dependencies with spaces" / "axiom-encode"
+        encoder.mkdir(parents=True)
+        git(encoder, "init", "-q", "-b", "main")
+        git(encoder, "config", "user.name", "Workflow Test")
+        git(encoder, "config", "user.email", "workflow-test@example.com")
+        git(encoder, "commit", "-q", "--allow-empty", "-m", "older encoder")
+        older = git(encoder, "rev-parse", "HEAD")
+        git(encoder, "commit", "-q", "--allow-empty", "-m", "add the retired root flag")
+        flag_commit = git(encoder, "rev-parse", "HEAD")
+        git(encoder, "commit", "-q", "--allow-empty", "-m", "newer encoder")
+        newer = git(encoder, "rev-parse", "HEAD")
+        # The fixture repository cannot hold the real commit, so the gate tests
+        # its own copy, pointed at the fixture's commit that adds the flag.
+        span = retired_root_gate_through_array(run)
+        assert span.count(RETIRED_ROOT_PROVISIONER_COMMIT) == 1
+        fixture_span = span.replace(RETIRED_ROOT_PROVISIONER_COMMIT, flag_commit)
+        probe = (
+            fixture_span
+            + '\nshow() { echo "n=$#"; for arg in "$@"; do printf "<%s>\\n" "$arg"; done; }'
+            + '\nshow ${retired_root_args[@]+"${retired_root_args[@]}"}'
+        )
+        passed = f"n=2\n<--retired-corpus-release-root>\n<{RETIRED}>\n"
+        cases = (
+            # (base encoder ref, retired root, exit status, stdout, stderr fragment)
+            (newer, RETIRED, 0, passed, ""),
+            (flag_commit, RETIRED, 0, passed, ""),
+            (older, RETIRED, 0,
+             f"::notice::Base encoder {older} predates axiom-encode #1233; its runtime gets no retired corpus release root.\nn=0\n", ""),
+            # No retired root: the gate runs no Git command at all.
+            ("not-a-commit", None, 0, "n=0\n", ""),
+            ("not-a-commit", "", 0, "n=0\n", ""),
+            # A ref Git cannot resolve stops the audit instead of guessing.
+            ("f" * 40, RETIRED, 1, "", "ManifestAuditError: base encoder #1233 ancestry check failed (status 128)"),
+        )
+        for ref, value, status, stdout, stderr in cases:
+            env = {k: v for k, v in os.environ.items() if k != "TRUST_RETIRED_CORPUS_RELEASE_ROOT"}
+            env.update({
+                "BASE_DEPENDENCY_ROOT": str(encoder.parent), "BASE_ENCODER_REF": ref,
+                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+            })
+            if value is not None:
+                env["TRUST_RETIRED_CORPUS_RELEASE_ROOT"] = value
+            result = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", probe],
+                env=env, capture_output=True, text=True, timeout=30, check=False,
+            )
+            label = (ref, value)
+            assert result.returncode == status, (label, result.stdout, result.stderr)
+            assert result.stdout == stdout, (label, result.stdout)
+            assert stderr in result.stderr, (label, result.stderr)
+    print("base audit retired root gate: ok")
+
+
+# GitHub turns each workflow string that contains a ${{ }} expression into one
+# format() expression and rejects the whole workflow, before any job starts,
+# when that expression exceeds 21,000 characters ("Exceeded max expression
+# length 21000"). Strings without an expression have no such limit. The check
+# keeps 1,000 characters of headroom in case this model of GitHub's conversion
+# undercounts.
+GITHUB_MAX_EXPRESSION_LENGTH = 21_000
+EXPRESSION_LENGTH_HEADROOM = 1_000
+TEMPLATE_EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+
+
+def github_template_expression_length(value: str) -> int:
+    """Return the length of the format() expression GitHub builds from a template.
+
+    Literal text doubles quotes and braces, and each ${{ }} becomes {N} in the
+    format string plus one argument.
+    """
+    literal: list[str] = []
+    arguments: list[str] = []
+    position = 0
+    for index, match in enumerate(TEMPLATE_EXPRESSION.finditer(value)):
+        text = value[position:match.start()]
+        literal.append(text.replace("'", "''").replace("{", "{{").replace("}", "}}"))
+        literal.append("{%d}" % index)
+        arguments.append(match.group(1).strip())
+        position = match.end()
+    text = value[position:]
+    literal.append(text.replace("'", "''").replace("{", "{{").replace("}", "}}"))
+    return len("format('" + "".join(literal) + "'" + "".join(", " + argument for argument in arguments) + ")")
+
+
+def test_workflow_expression_templates_fit_github_limit() -> None:
+    import yaml
+
+    assert github_template_expression_length("a'{b}${{ x }}") == len("format('a''{{b}}{0}', x)")
+    assert github_template_expression_length("${{ x }}-${{ y }}") == len("format('{0}-{1}', x, y)")
+    limit = GITHUB_MAX_EXPRESSION_LENGTH - EXPRESSION_LENGTH_HEADROOM
+    workflows = sorted((ROOT / ".github/workflows").glob("*.y*ml"))
+    assert WORKFLOW in workflows
+    checked = 0
+    for path in workflows:
+        pending = [yaml.compose(path.read_text(), Loader=yaml.SafeLoader)]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, yaml.MappingNode):
+                for key, value in node.value:
+                    pending.extend((key, value))
+            elif isinstance(node, yaml.SequenceNode):
+                pending.extend(node.value)
+            elif isinstance(node, yaml.ScalarNode) and "${{" in node.value:
+                checked += 1
+                length = github_template_expression_length(node.value)
+                assert length <= limit, (
+                    f"{path.relative_to(ROOT)}:{node.start_mark.line + 1}: a string with ${{{{ }}}} expands to a "
+                    f"{length}-character expression; GitHub rejects more than {GITHUB_MAX_EXPRESSION_LENGTH}. "
+                    "Pass the value through env: so the script carries no expression."
+                )
+    assert checked
+    print(f"workflow expression templates: {checked} within GitHub's length limit")
+
+
+def test_whole_repo_oracle_coverage_fails_on_empty_only_on_opt_in() -> None:
+    import shutil
+
+    import yaml
+
+    workflow = yaml.safe_load(WORKFLOW.read_text())
+    inputs = workflow.get("on", workflow.get(True))["workflow_call"]["inputs"]
+    flag = inputs["oracle-coverage-fail-on-empty"]
+    assert flag["type"] == "boolean", flag
+    assert flag["required"] is False and flag["default"] is False, flag
+    steps = {step.get("name"): step for step in workflow["jobs"]["validate"]["steps"]}
+    step = steps["Validate PolicyEngine oracle coverage classification"]
+    assert step["env"] == {
+        "ORACLE_COVERAGE_FAIL_ON_EMPTY": "${{ inputs.oracle-coverage-fail-on-empty }}"
+    }, step["env"]
+    assert "${{" not in step["run"]
+    bash = shutil.which("bash")
+    assert bash, "bash is required"
+    with tempfile.TemporaryDirectory() as raw:
+        temp = Path(raw)
+        stubs = temp / "bin"
+        stubs.mkdir()
+        argv_log = temp / "argv"
+        (stubs / "python").write_text("#!/bin/sh\nexit 0\n")
+        (stubs / "axiom-encode").write_text(
+            f'#!/bin/sh\nprintf \'%s\\n\' "$@" > {shlex.quote(str(argv_log))}\n'
+        )
+        for stub in stubs.iterdir():
+            stub.chmod(0o755)
+        for value, opted_in in (("true", True), ("false", False), ("", False)):
+            argv_log.unlink(missing_ok=True)
+            env = {
+                "PATH": f"{stubs}:/usr/bin:/bin",
+                "GITHUB_WORKSPACE": str(temp),
+                "ORACLE_COVERAGE_FAIL_ON_EMPTY": value,
+            }
+            subprocess.run([bash, "-c", step["run"]], env=env, check=True, timeout=60)
+            # Compare the whole ordered argument list. The stub writes one
+            # argument per line, so an extra empty argument shows up as an
+            # extra empty line and an unexpected option as an extra line.
+            expected = [
+                "oracle-coverage",
+                "--root",
+                str(temp),
+                "--fail-on-unmapped",
+                "--fail-on-untested-comparable",
+                *(["--fail-on-empty"] if opted_in else []),
+                "--limit",
+                "50",
+            ]
+            text = argv_log.read_text()
+            assert text.endswith("\n"), (value, text)
+            argv = text[:-1].split("\n")
+            assert argv == expected, (value, argv, expected)
+    print("whole-repo oracle coverage: --fail-on-empty only on opt-in")
+
+
 def main() -> None:
     if any(argument != "--selectors-only" for argument in sys.argv[1:]):
         raise SystemExit("usage: test_validate_rulespec_workflow.py [--selectors-only]")
     run_selector_tests()
     if "--selectors-only" in sys.argv[1:]:
         return
+    test_workflow_expression_templates_fit_github_limit()
     test_retired_corpus_release_root_is_passed_only_when_set()
+    test_base_audit_passes_retired_root_only_to_encoders_that_take_it()
     test_caller_scalar_loader_matches_ruleset_guard()
     test_literal_numeric_looking_pins_keep_exact_string_identity()
     test_binding_rejects_caller_pin_lines_outside_printable_ascii_lf()
@@ -8119,11 +9699,15 @@ def main() -> None:
     test_release_object_fetch_retries_transient_failures_and_still_verifies_over_https()
     test_protected_base_placement_reruns_the_same_way_with_its_credentials()
     print("pinned corpus placement: 15 regression checks passed")
+    test_waiver_ratchet_rejects_invalid_ledger_schema()
+    test_waiver_ratchet_metadata_comparisons_are_type_strict()
+    test_waiver_ratchet_growth_entry_shape_property()
     test_release_pin_companion_requires_strict_retirement()
     test_release_pin_companion_accepts_exact_staged_consumption()
     run_rollback_rewind_tests()
     test_generated_guard_resolves_scheduled_base_to_exact_commit()
     test_unmanifested_precheck_guards_programs_only_on_opt_in()
+    test_whole_repo_oracle_coverage_fails_on_empty_only_on_opt_in()
     test_unmanifested_precheck_requires_a_manifest_record()
     test_unmanifested_precheck_leaves_restored_trees_to_the_supervised_guard()
     test_parallel_validation_workers_are_bounded_and_fail_closed()
