@@ -169,7 +169,8 @@ class LayoutTests(unittest.TestCase):
     def test_step_sequence_leaves_caller_root_clean_on_every_branch(self):
         compose = "${{ needs.shards.outputs.axiom_compose_ref != '' }}"
         oracle = ("${{ github.event_name == 'pull_request' && "
-                  "steps.validation_targets.outputs.mode != 'full-toolchain-bump' }}")
+                  "steps.validation_targets.outputs.mode != 'full-toolchain-bump' && "
+                  "steps.validation_targets.outputs.mode != 'full-caller-inputs' }}")
         stage_expr = '${{ env.AXIOM_DEPENDENCY_STAGE }}/'
         for with_compose in (True, False):
             for with_oracle in (True, False):

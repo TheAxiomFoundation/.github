@@ -75,6 +75,30 @@ on:
         required: false
         type: boolean
         default: false
+      encoder-verifier:
+        description: >-
+          Which axiom-encode verifies a pull request (axiom-encode#2093).
+          `pinned` (default) runs axiom_encode_ref, as before. `main` runs
+          the protected encoder_verifier_hold (required; an official
+          axiom-encode first-parent main commit) and records it in the check
+          summary, and makes axiom_encode_ref the
+          producer floor (axiom-encode#2095). With `main`, an
+          axiom_encode_ref-only change no longer forces full validation, and a
+          waiver-ledger-only change validates only the files whose waiver
+          records changed. Engine, corpus, composer and workflow pins stay full
+          gates. Needs an axiom-encode main with `verifier-identity`.
+        required: false
+        type: string
+        default: pinned
+      drift-targets:
+        description: >-
+          JSON list of repository-relative RuleSpec module paths for a scoped
+          drift run (axiom-encode#2094). Honored only for schedule and
+          workflow_dispatch events; pull requests ignore it. Empty (default)
+          keeps the full run. Invalid entries fall back to the full run.
+        required: false
+        type: string
+        default: ""
       run-pytest:
         description: Whether to run pytest when the repository has a tests directory.
         required: false
@@ -146,6 +170,22 @@ on:
         required: false
         type: boolean
         default: true
+      oracle-coverage-fail-on-empty:
+        description: >-
+          Whether the whole-repository oracle coverage step also fails when
+          the classifier finds no executable outputs to gate (`axiom-encode
+          oracle-coverage --fail-on-empty`). Turn it on once a correctly
+          routed checkout is expected to produce at least one executable
+          output in the coverage report, so a routing fault that hides every
+          module fails the step instead of passing on zero outputs. A
+          checkout with no executable output in any module or ProgramSpec
+          (for example, every module defines only source relations and no
+          ProgramSpec declares an output) reports zero and fails with it on.
+          Leave it off for a bootstrap repository with no content yet. The
+          pinned encoder must accept the flag.
+        required: false
+        type: boolean
+        default: false
 
 # Inherit the caller's token ceiling: existing contents-only callers must keep
 # running when the optional PR-landing lookup is denied. To enable rewind,
@@ -545,8 +585,11 @@ jobs:
       first: ${{ steps.compute.outputs.first }}
       roots: ${{ steps.compute.outputs.roots }}
       allowed-extra: ${{ steps.compute.outputs.allowed-extra }}
+      caller-validation-roots: ${{ steps.compute.outputs.caller-validation-roots }}
+      caller-roots-mode: ${{ steps.compute.outputs.caller-roots-mode }}
       revalidate-shards: ${{ steps.compute.outputs.revalidate-shards }}
       full-targets: ${{ steps.compute.outputs.full-targets }}
+      drift-targets-valid: ${{ steps.compute.outputs.drift-targets-valid }}
       axiom_encode_ref: ${{ steps.dependency_inputs.outputs.axiom_encode_ref }}
       axiom_rules_engine_ref: ${{ steps.dependency_inputs.outputs.axiom_rules_engine_ref }}
       axiom_corpus_ref: ${{ steps.dependency_inputs.outputs.axiom_corpus_ref }}
@@ -555,6 +598,14 @@ jobs:
       base_axiom_encode_ref: ${{ steps.dependency_inputs.outputs.base_axiom_encode_ref }}
       base_axiom_corpus_ref: ${{ steps.dependency_inputs.outputs.base_axiom_corpus_ref }}
       dependency_pins_changed: ${{ steps.dependency_inputs.outputs.dependency_pins_changed }}
+      caller_inputs_changed: ${{ steps.dependency_inputs.outputs.caller_inputs_changed }}
+      encoder_floor_only: ${{ steps.dependency_inputs.outputs.encoder_floor_only }}
+      encoder_floor_changed: ${{ steps.dependency_inputs.outputs.encoder_floor_changed }}
+      encoder_verifier: ${{ steps.dependency_inputs.outputs.encoder_verifier }}
+      caller_workflows_changed: ${{ steps.dependency_inputs.outputs.caller_workflows_changed }}
+      verifier_encode_ref: ${{ steps.verifier_scope.outputs.verifier_encode_ref }}
+      verifier_scope_drop: ${{ steps.verifier_scope.outputs.scope_drop }}
+      verifier_scope_add: ${{ steps.verifier_scope.outputs.scope_add }}
     steps:
       - name: Checkout rules repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -596,6 +647,8 @@ jobs:
           RELEASE_REGISTRY_URL: ${{ inputs.corpus-release-registry-url }}
           RELEASE_REGISTRY_ANON_KEY: ${{ inputs.corpus-release-registry-anon-key }}
           PYTHON_VERSION: ${{ inputs.python-version }}
+          ENCODER_VERIFIER: ${{ inputs.encoder-verifier }}
+          RUN_GENERATED_GUARD: ${{ inputs.run-generated-guard }}
         run: |
           set -euo pipefail
           for value in "$AXIOM_ENCODE_SHA" "$AXIOM_RULES_ENGINE_SHA" "$AXIOM_CORPUS_SHA" "$RULESPEC_US_SHA"; do
@@ -638,6 +691,8 @@ jobs:
           import re
           import subprocess
           import tomllib
+
+          import yaml
 
           # strict-caller-loader-start
           def caller_mapping(lines):
@@ -750,6 +805,22 @@ jobs:
               ".github/workflows/repository-checks.yml",
               ".github/workflows/repository-checks.yaml",
           )
+          DEFAULT_VALIDATE_ROOTS = "statutes regulations policies"
+          YAML_TAG = "tag:yaml.org,2002:"
+
+          class CallerYamlLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
+              # Actions uses YAML 1.2 core scalar types. PyYAML's default
+              # resolver treats strings such as `on` and dates as other types.
+              yaml_implicit_resolvers = {}
+
+          for kind, pattern in (
+              ("null", r"(?:~|null|Null|NULL)?"),
+              ("bool", r"true|True|TRUE|false|False|FALSE"),
+              ("float", r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?"
+                        r"|0o[0-7]+|0x[0-9a-fA-F]+|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)"),
+          ):
+              CallerYamlLoader.add_implicit_resolver(YAML_TAG + kind, re.compile(rf"(?:{pattern})\Z"), None)
+
           INPUTS = {
               "axiom_encode_ref": "AXIOM_ENCODE_SHA",
               "axiom_rules_engine_ref": "AXIOM_RULES_ENGINE_SHA",
@@ -801,6 +872,110 @@ jobs:
                   fail(f"protected configuration must be a regular Git blob: {path}")
               return git("cat-file", "blob", oid.decode("ascii"))
 
+          def yaml_12_source(source):
+              # PyYAML scans these YAML 1.2 content characters as line breaks.
+              # Mask them before scanning and preserve source mark offsets.
+              breaks = [ord(character) for character in "\x85\u2028\u2029" if character in source]
+              if not breaks:
+                  return source, {}
+              occupied = set(map(ord, source))
+              occupied.update(int(escape[1:], 16) for escape in re.findall(
+                  r"\\(u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})", source,
+              ))
+              private_use = ((0xE000, 0xF900), (0xF0000, 0xFFFFE), (0x100000, 0x10FFFE))
+              available = (code for start, end in private_use for code in range(start, end) if code not in occupied)
+              replacements = dict(zip(breaks, available))
+              if len(replacements) != len(breaks):
+                  fail("cannot preserve Unicode content when scanning canonical validator inputs")
+              return source.translate(replacements), {placeholder: code for code, placeholder in replacements.items()}
+
+          def caller_input_nodes(source):
+              # The isolated YAML parser supplies scalar values and source
+              # positions for comparison. The strict loader above still
+              # decides which callers and binding pins are admitted.
+              scan_source, restore = yaml_12_source(source)
+              try:
+                  document = yaml.compose(scan_source, Loader=CallerYamlLoader)
+              except (yaml.YAMLError, RecursionError):
+                  fail("cannot compare canonical validator inputs as YAML")
+
+              def fields(node):
+                  if not isinstance(node, yaml.MappingNode):
+                      return {}
+                  return {key.value: (key, value) for key, value in node.value
+                          if isinstance(key, yaml.ScalarNode)}
+
+              jobs = fields(document).get("jobs", (None, None))[1]
+              inputs = {name: fields(fields(job).get("with", (None, None))[1])
+                        for name, (_, job) in fields(jobs).items()}
+              if restore:
+                  for fields_by_name in inputs.values():
+                      for _, node in fields_by_name.values():
+                          if isinstance(node, yaml.ScalarNode):
+                              node.value = node.value.translate(restore)
+              return inputs, scan_source
+
+          def compare_caller_input(source, scan_source, key, node):
+              if isinstance(node, yaml.ScalarNode):
+                  if node.tag == YAML_TAG + "bool":
+                      return ("boolean", node.value.lower())
+                  if node.tag == YAML_TAG + "null":
+                      return ("null",)
+                  if node.tag in (YAML_TAG + "float", YAML_TAG + "int"):
+                      value = node.value.lower()
+                      try:
+                          if value.startswith(("0o", "0x")):
+                              integer = int(value, 0)
+                              if integer < 2**32:
+                                  return ("number", integer if integer < 2**31 else integer - 2**32)
+                          elif value == ".nan":
+                              return ("number", "nan")
+                          else:
+                              return ("number", float(value.replace(".inf", "inf")))
+                      except ValueError:
+                          pass
+                  # YAML has already decoded folding, chomping and quoting.
+                  return ("scalar", node.tag, node.value)
+              start, end = node.start_mark, node.end_mark
+              raw_value = source[start.index:end.index]
+              if start.index < key.end_mark.index:
+                  # A composed alias points to its definition. Compare both
+                  # the alias token and its source value.
+                  alias = next(token for token in yaml.scan(scan_source, Loader=CallerYamlLoader)
+                               if isinstance(token, yaml.AliasToken)
+                               and token.start_mark.index >= key.end_mark.index)
+                  return ("alias", source[alias.start_mark.index:alias.end_mark.index], raw_value)
+              return ("source", raw_value)
+
+          def literal_validation_roots(node):
+              if (isinstance(node, yaml.ScalarNode) and node.tag == YAML_TAG + "str"
+                      and "$" + "{{" not in node.value):
+                  return node.value
+              return None
+
+          def literal_caller_input(key, node):
+              # A composed alias can point to a scalar defined earlier in
+              # the document. It is not evidence of a literal at this call.
+              return (isinstance(node, yaml.ScalarNode)
+                      and node.start_mark.index >= key.end_mark.index
+                      and node.tag in {YAML_TAG + kind for kind in ("str", "bool", "null", "int", "float")}
+                      and "$" + "{{" not in node.value)
+
+          def same_caller_inputs(before, after):
+              # Across a one-to-one extension move, even an unchanged
+              # expression could evaluate differently (e.g. workflow_ref).
+              # Require the same jobs and only typed literal input values.
+              if len(before) == len(after) == 1:
+                  before_inputs, before_jobs, before_literal = next(iter(before.values()))
+                  after_inputs, after_jobs, after_literal = next(iter(after.values()))
+                  return before_inputs == after_inputs and (
+                      before.keys() == after.keys()
+                      or (before_literal and after_literal and before_jobs == after_jobs)
+                  )
+              # Otherwise retain the path and job identity of compared inputs.
+              return ({path: inputs for path, (inputs, _, _) in before.items() if inputs}
+                      == {path: inputs for path, (inputs, _, _) in after.items() if inputs})
+
           def configuration_pins(revision):
               raw = protected_blob(TABLE_PATH, revision)
               if raw is None and git("log", "--full-history", "--format=%H", revision, "--", TABLE_PATH).strip():
@@ -822,29 +997,55 @@ jobs:
 
               VALIDATOR = re.compile(r"TheAxiomFoundation/\.github/\.github/workflows/validate-rulespec\.ya?ml@[0-9a-f]{40}")
 
-              def workflow_jobs(raw, path):
-                  workflow = caller_document(raw)
-                  jobs = caller_block(workflow.get("jobs"))
-                  return [caller_block(job) for job in jobs.values()]
-
               caller_values = {}
+              caller_inputs = {}
+              caller_roots = []
               direct_caller = False
               opaque_caller = False
               for path in CALLER_PATHS:
                   caller = protected_blob(path, revision)
                   if caller is None:
                       continue
-                  for job in workflow_jobs(caller, path):
+                  path_inputs = {}
+                  path_jobs = set()
+                  literal_only = True
+                  jobs = caller_block(caller_document(caller).get("jobs"))
+                  source = caller.decode("utf-8")
+                  source_jobs = None
+                  for name, job_field in jobs.items():
+                      job = caller_block(job_field)
                       uses = caller_scalar(job["uses"]) if "uses" in job else ""
                       if not VALIDATOR.fullmatch(uses):
                           opaque_caller |= bool(uses)
                           continue
                       direct_caller = True
+                      path_jobs.add(name)
                       supplied = caller_block(job["with"]) if "with" in job else {}
+                      if source_jobs is None:
+                          source_jobs, scan_source = caller_input_nodes(source)
+                      source_inputs = source_jobs.get(name, {})
+                      if source_inputs.keys() != supplied.keys():
+                          fail("cannot identify canonical validator input source values")
+                      if "validate-roots" in source_inputs:
+                          caller_roots.append(literal_validation_roots(source_inputs["validate-roots"][1]))
+                      else:
+                          caller_roots.append(DEFAULT_VALIDATE_ROOTS)
                       for key, field in supplied.items():
                           normalized = key.replace("-", "_")
                           if normalized in {*INPUTS, "axiom_compose_ref"}:
-                              caller_values.setdefault(normalized, []).append(caller_scalar(field))
+                              literal = caller_scalar(field)
+                              caller_values.setdefault(normalized, []).append(literal)
+                          if normalized in {*INPUTS, "shared_workflow_ref"}:
+                              continue
+                          literal_only &= literal_caller_input(*source_inputs[key])
+                          # Compare where composer is supplied. Pin rotations
+                          # at the same call are already compared in the table.
+                          if normalized == "axiom_compose_ref" and SHA.fullmatch(literal):
+                              value = ("composer-pin",)
+                          else:
+                              value = compare_caller_input(source, scan_source, *source_inputs[key])
+                          path_inputs.setdefault(name, {})[key] = value
+                  caller_inputs[path] = (path_inputs, path_jobs, literal_only)
 
               def protected_pin(key):
                   if key in pins:
@@ -856,9 +1057,33 @@ jobs:
                       fail(f"{key} requires a protected table pin or canonical literal input")
                   return values[0]
 
-              return protected_pin, pins, caller_values, direct_caller, opaque_caller
+              return protected_pin, pins, caller_values, direct_caller, opaque_caller, caller_inputs, caller_roots
 
-          protected_pin, pins, caller_values, direct_caller, opaque_caller = configuration_pins(base)
+          protected_pin, pins, caller_values, direct_caller, opaque_caller, base_caller_inputs, base_caller_roots = configuration_pins(base)
+          base_table = dict(pins)
+
+          def verifier_mode(table):
+              # The verifier mode is protected configuration, never a caller
+              # choice: a pull request controls its own caller workflow.
+              mode = table.get("encoder_verifier", "pinned")
+              if mode not in ("pinned", "main"):
+                  fail("[workflow_toolchain].encoder_verifier must be pinned or main")
+              return mode
+
+          def verifier_hold(table):
+              # Optional protected hold: in main mode, verify with this exact
+              # axiom-encode commit instead of the main tip (a way back when an
+              # encoder merge breaks validation). verifier-identity proves it
+              # is on first-parent main at or after the floor.
+              hold = table.get("encoder_verifier_hold")
+              if hold is None:
+                  return ""
+              if not isinstance(hold, str) or SHA.fullmatch(hold) is None:
+                  fail("[workflow_toolchain].encoder_verifier_hold must be a full lowercase commit")
+              if verifier_mode(table) != "main":
+                  fail("[workflow_toolchain].encoder_verifier_hold requires encoder_verifier = \"main\"")
+              return hold
+
           base_inputs = {key: protected_pin(key) for key in INPUTS}
           base_compose = pins.get("axiom_compose_ref", "")
           base_shared_workflow = pins.get("shared_workflow_ref", "")
@@ -884,9 +1109,20 @@ jobs:
                       changed.append(key)
               if base_validator != validator_refs(revision):
                   changed.append("shared_validator_ref")
+              if verifier_mode(toolchain) != verifier_mode(base_table):
+                  changed.append("encoder_verifier")
+              if verifier_hold(toolchain) != verifier_hold(base_table):
+                  changed.append("encoder_verifier_hold")
               return changed
 
           configuration = base
+          candidate_caller_inputs = base_caller_inputs
+          candidate_caller_roots = base_caller_roots
+          # Evidence integrity for the waiver shadow: a pull request that
+          # changes a workflow controls its caller and can upload forged
+          # waiver-shadow artifacts. Computed from the event's own Git diff
+          # (protected base to the validation commit), not from caller text.
+          caller_workflows_changed = False
           # Only a content-free update of the canonical configuration can test
           # proposed pins. Every other path keeps exact protected-base binding.
           # Release/waiver toolchain metadata may accompany that configuration;
@@ -899,14 +1135,86 @@ jobs:
               changed = {os.fsdecode(path) for path in git(
                   "diff", "--name-only", "-z", "--no-renames", base, candidate,
               ).split(b"\0") if path}
-              if changed and changed <= {TABLE_PATH, *CALLER_PATHS, ".axiom/toolchain.toml"}:
+              caller_workflows_changed = any(path.startswith(".github/") for path in changed)
+              configuration_paths = {TABLE_PATH, *CALLER_PATHS, ".axiom/toolchain.toml"}
+              def verifier_restate_candidate():
+                  # A change of the verifier mode moves the failure
+                  # fingerprints of waived modules. That one configuration
+                  # change may carry the waiver ledger. This step only admits
+                  # the path: the waiver ratchet proves the ledger change is a
+                  # mechanical restate, and the supervised audit proves every
+                  # record under the resolved verifier. A revert to the pinned
+                  # verifier must keep axiom_encode_ref, so no unreviewed
+                  # encoder becomes the verifier here.
+                  ledger = "known-validation-gaps.yaml"
+                  if not (
+                      {TABLE_PATH, ledger} <= changed
+                      and changed <= configuration_paths | {ledger}
+                  ):
+                      return False
+                  candidate_pin, candidate_pins, *_ = configuration_pins(candidate)
+                  candidate_mode = verifier_mode(candidate_pins)
+                  if candidate_mode == verifier_mode(base_table):
+                      return False
+                  # No engine, corpus or composer pin moves with a restate.
+                  # The producer floor may move with a switch to main (the
+                  # guard step checks its direction); a revert keeps it.
+                  free = {"encoder_verifier", "encoder_verifier_hold", "shared_validator_ref", "shared_workflow_ref"}
+                  if candidate_mode == "main":
+                      free.add("axiom_encode_ref")
+                  return set(dependency_ref_changes(candidate_pin, candidate_pins, candidate)) <= free
+              def corpus_release_repin_candidate():
+                  # A new signed corpus release may need a new corpus checkout
+                  # and may consume or retire waivers. This step only admits
+                  # the path: the waiver ratchet's release-companion check
+                  # proves the toolchain and ledger change, and the supervised
+                  # head audit and head guard prove the rest. Keep the entire
+                  # workflow toolchain byte-identical except for the corpus
+                  # ref, so the verifier and every other pin stay protected.
+                  if changed != {TABLE_PATH, ".axiom/toolchain.toml", "known-validation-gaps.yaml"}:
+                      return False
+                  try:
+                      before = protected_blob(TABLE_PATH, base)
+                      after = protected_blob(TABLE_PATH, candidate)
+                      if before is None or after is None:
+                          return False
+                      pattern = re.compile(rb'(?m)^axiom_corpus_ref = "(?P<ref>[0-9a-f]{40})"$')
+                      old_matches = list(pattern.finditer(before))
+                      new_matches = list(pattern.finditer(after))
+                      if len(old_matches) != 1 or len(new_matches) != 1:
+                          return False
+                      old, new = old_matches[0], new_matches[0]
+                      if old.group("ref") == new.group("ref"):
+                          return False
+                      expected = before[:old.start("ref")] + new.group("ref") + before[old.end("ref"):]
+                      if after != expected:
+                          return False
+
+                      def corpus_release(revision):
+                          raw = protected_blob(".axiom/toolchain.toml", revision)
+                          if raw is None:
+                              raise ValueError("missing toolchain")
+                          toolchain = tomllib.loads(raw.decode("utf-8"))["toolchain"]
+                          identity = (toolchain["axiom_corpus_release"], toolchain["axiom_corpus_release_content_sha256"])
+                          if not all(isinstance(value, str) for value in identity):
+                              raise ValueError("invalid corpus release identity")
+                          return identity
+
+                      if corpus_release(base) == corpus_release(candidate):
+                          return False
+                      candidate_pin, candidate_pins, *_ = configuration_pins(candidate)
+                      return dependency_ref_changes(candidate_pin, candidate_pins, candidate) == ["axiom_corpus_ref"]
+                  except (KeyError, TypeError, ValueError, SystemExit):
+                      # Unreadable or malformed configuration cannot qualify.
+                      return False
+              if changed and (changed <= configuration_paths or verifier_restate_candidate() or corpus_release_repin_candidate()):
                   git("merge-base", "--is-ancestor", base, candidate)
                   configuration = candidate
-                  protected_pin, pins, caller_values, direct_caller, opaque_caller = configuration_pins(configuration)
+                  protected_pin, pins, caller_values, direct_caller, opaque_caller, candidate_caller_inputs, candidate_caller_roots = configuration_pins(configuration)
               elif changed & {TABLE_PATH, *CALLER_PATHS}:
                   # Base inputs cannot hide a pin bump accompanied by helpers,
                   # docs or content and skip proposed-pin audit/revalidation.
-                  candidate_pin, candidate_pins, _, _, _ = configuration_pins(candidate)
+                  candidate_pin, candidate_pins, _, _, _, candidate_caller_inputs, candidate_caller_roots = configuration_pins(candidate)
                   changed_refs = dependency_ref_changes(candidate_pin, candidate_pins, candidate)
                   if changed_refs:
                       fail("dependency pin changes require a configuration-only change: " + ", ".join(changed_refs))
@@ -942,22 +1250,230 @@ jobs:
           )):
               fail("effective axiom_compose_ref must match the protected configuration")
           resolved["axiom_compose_ref"] = protected_pin("axiom_compose_ref") if compose else ""
-          dependency_pins_changed = bool(dependency_ref_changes(protected_pin, pins, configuration))
+          dependency_changes = dependency_ref_changes(protected_pin, pins, configuration)
+          encoder_verifier = verifier_mode(pins)
+          if encoder_verifier == "main" and not verifier_hold(pins):
+              # The main tip would let every axiom-encode merge change the
+              # verifier of every file with no rules pull request. Verify
+              # with a reviewed hold; a hold move is a full dependency bump.
+              fail("[workflow_toolchain].encoder_verifier = \"main\" requires encoder_verifier_hold (a reviewed axiom-encode commit); the main tip is not accepted")
+          requested_verifier = os.environ.get("ENCODER_VERIFIER") or "pinned"
+          if requested_verifier not in ("pinned", "main"):
+              fail("encoder-verifier must be pinned or main")
+          if requested_verifier != encoder_verifier:
+              fail("encoder-verifier must match the protected [workflow_toolchain].encoder_verifier")
+          # With the encoder-main verifier, axiom_encode_ref is only the
+          # producer floor (axiom-encode#2095). Moving it alone changes no
+          # validator, so it is not a full dependency bump; the generated guard
+          # still checks every manifest against the new floor. Every other pin
+          # (engine, corpus, composer, workflow) stays a full gate.
+          # The floor is enforced by the generated guard; without the guard a
+          # floor-only change keeps the full dependency bump.
+          # A change of the hold is NOT floor-only: it changes which encoder
+          # verifies every file and waiver, so it is a full dependency bump
+          # (every file, every waiver, the protected-base manifest audit) and
+          # a hold move cannot reach main without that full run.
+          encoder_hold = verifier_hold(pins)
+          encoder_floor_only = (
+              encoder_verifier == "main"
+              and bool(dependency_changes)
+              and set(dependency_changes) <= {"axiom_encode_ref"}
+              and os.environ.get("RUN_GENERATED_GUARD") == "true"
+          )
+          dependency_pins_changed = bool(dependency_changes) and not encoder_floor_only
+          caller_inputs_changed = (
+              event in ("pull_request", "pull_request_target")
+              and not same_caller_inputs(base_caller_inputs, candidate_caller_inputs)
+          )
+          # Any change that leaves the head in main mode with another floor
+          # (a floor move beside other pins, or a switch from pinned to main)
+          # must move the floor forward too; the guard step checks this.
+          encoder_floor_changed = encoder_verifier == "main" and (
+              protected_pin("axiom_encode_ref") != base_inputs["axiom_encode_ref"]
+              # A switch from pinned keeps the value but makes it a floor,
+              # which must be on first-parent main.
+              or verifier_mode(base_table) != "main"
+          )
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               for key, value in resolved.items():
                   output.write(f"{key}={value}\n")
               output.write(f"base_axiom_encode_ref={base_inputs['axiom_encode_ref']}\n")
               output.write(f"base_axiom_corpus_ref={base_inputs['axiom_corpus_ref']}\n")
               output.write(f"dependency_pins_changed={str(dependency_pins_changed).lower()}\n")
+              output.write(f"caller_inputs_changed={str(caller_inputs_changed).lower()}\n")
+              root_scopes = {"base": base_caller_roots, "candidate": candidate_caller_roots}
+              output.write(f"caller_validation_roots={json.dumps(root_scopes, separators=(',', ':'))}\n")
+              output.write(f"encoder_floor_only={str(encoder_floor_only).lower()}\n")
+              output.write(f"encoder_floor_changed={str(encoder_floor_changed).lower()}\n")
+              output.write(f"encoder_verifier={encoder_verifier}\n")
+              output.write(f"encoder_verifier_hold={encoder_hold}\n")
+              output.write(f"caller_workflows_changed={str(caller_workflows_changed).lower()}\n")
           print("Effective dependency inputs match the protected workflow configuration.")
           PYPINS
+
+      - name: Resolve the encoder-main verifier and its scope
+        id: verifier_scope
+        shell: bash
+        env:
+          ENCODER_VERIFIER: ${{ steps.dependency_inputs.outputs.encoder_verifier }}
+          RUN_GENERATED_GUARD: ${{ inputs.run-generated-guard }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          HEAD_SHA: ${{ github.sha }}
+          FLOOR_REF: ${{ steps.dependency_inputs.outputs.axiom_encode_ref }}
+          ENCODER_FLOOR_ONLY: ${{ steps.dependency_inputs.outputs.encoder_floor_only }}
+          ENCODER_VERIFIER_HOLD: ${{ steps.dependency_inputs.outputs.encoder_verifier_hold }}
+        run: |
+          set -euo pipefail
+          # verifier-scope-start
+          verifier="$FLOOR_REF"
+          if [ "${ENCODER_VERIFIER:-pinned}" = "main" ] && [ -n "${ENCODER_VERIFIER_HOLD:-}" ]; then
+            # The protected hold replaces the main tip. "Authenticate
+            # dependency commits" proves in workflow shell that it is on
+            # first-parent main at or after the floor, before any verifier
+            # code runs; "Record the encoder-main verifier" records it.
+            if [[ ! "$ENCODER_VERIFIER_HOLD" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "EncoderMainVerifier: the verifier hold must be an exact commit" >&2
+              exit 1
+            fi
+            verifier="$ENCODER_VERIFIER_HOLD"
+          elif [ "${ENCODER_VERIFIER:-pinned}" = "main" ]; then
+            # One resolution per run: every matrix leg uses this exact commit,
+            # and the guard step records it with its producer floor.
+            # Exact ref name: ls-remote patterns also match */refs/heads/main.
+            verifier="$(git ls-remote https://github.com/TheAxiomFoundation/axiom-encode.git refs/heads/main \
+              | awk -F '\t' '$2 == "refs/heads/main" { print $1 }')"
+            if [[ ! "$verifier" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "EncoderMainVerifier: cannot resolve axiom-encode main" >&2
+              exit 1
+            fi
+          fi
+          echo "verifier_encode_ref=$verifier" >> "$GITHUB_OUTPUT"
+          echo "Encoder verifier: $verifier (${ENCODER_VERIFIER:-pinned}${ENCODER_VERIFIER_HOLD:+, held}); producer floor: $FLOOR_REF"
+          # Scoping relies on the generated guard and waiver audit covering
+          # the whole repository, so it is off when the guard is off.
+          if [ "${ENCODER_VERIFIER:-pinned}" != "main" ] || [ "$EVENT_NAME" != "pull_request" ] \
+              || [ "${RUN_GENERATED_GUARD:-true}" != "true" ]; then
+            printf 'scope_drop=[]\nscope_add=[]\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python -I <<'PY'
+          import json
+          import os
+          import subprocess
+          import tomllib
+          import yaml
+
+          LEDGER = "known-validation-gaps.yaml"
+          TOOLCHAIN = ".axiom/toolchain.toml"
+          WORKFLOW_TOOLCHAIN = ".axiom/workflow-toolchain.toml"
+          base = os.environ["PR_BASE_SHA"]
+          head = os.environ["HEAD_SHA"]
+
+
+          def show(ref, path):
+              result = subprocess.run(
+                  ["git", "show", f"{ref}:{path}"],
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.DEVNULL,
+              )
+              return result.stdout if result.returncode == 0 else None
+
+
+          def toolchain_table(raw):
+              table = tomllib.loads(raw.decode()).get("toolchain")
+              if not isinstance(table, dict):
+                  raise ValueError("toolchain.toml has no [toolchain] table")
+              return table
+
+
+          def ledger_records(raw):
+              payload = yaml.safe_load(raw.decode())
+              records = payload.get("validate_failures") if isinstance(payload, dict) else None
+              if not isinstance(records, dict):
+                  raise ValueError("the waiver ledger has no validate_failures mapping")
+              return payload, records
+
+
+          def module_path(path):
+              # Split literally: PurePosixPath would collapse "//" and ".".
+              parts = path.split("/") if isinstance(path, str) else []
+              if (not parts or path.startswith("/") or "\\" in path
+                      or any(ord(char) < 32 or ord(char) == 127 for char in path)
+                      or any(part in {"", ".", ".."} for part in parts)
+                      or not path.endswith((".yaml", ".yml"))):
+                  raise ValueError(f"invalid waiver path {path!r}")
+              return path
+
+
+          drop, add = [], []
+          try:
+              diff = subprocess.run(
+                  ["git", "diff", "--name-only", "-z", "--no-renames", base, head],
+                  check=True, stdout=subprocess.PIPE,
+              ).stdout
+              changed = {os.fsdecode(path) for path in diff.split(b"\0") if path}
+              if os.environ.get("ENCODER_FLOOR_ONLY") == "true" and WORKFLOW_TOOLCHAIN in changed:
+                  drop.append(WORKFLOW_TOOLCHAIN)
+              toolchain_waiver_only = False
+              if TOOLCHAIN in changed:
+                  before_raw, after_raw = show(base, TOOLCHAIN), show(head, TOOLCHAIN)
+                  if before_raw is not None and after_raw is not None:
+                      before, after = toolchain_table(before_raw), toolchain_table(after_raw)
+                      keys = {key for key in set(before) | set(after) if before.get(key) != after.get(key)}
+                      toolchain_waiver_only = keys == {"validation_waiver_set_sha256"}
+                  if toolchain_waiver_only:
+                      drop.append(TOOLCHAIN)
+              # A ledger-only change validates the files whose waiver records
+              # changed; per-file waiver bindings (axiom-encode#2092) keep the
+              # signed manifests of every other file admissible. The whole-repo
+              # waiver audit and generated guard still run.
+              if LEDGER in changed and (TOOLCHAIN not in changed or toolchain_waiver_only):
+                  before_raw, after_raw = show(base, LEDGER), show(head, LEDGER)
+                  if before_raw is None or after_raw is None:
+                      raise ValueError("the waiver ledger was added or removed")
+                  (before_payload, before), (after_payload, after) = (
+                      ledger_records(before_raw), ledger_records(after_raw)
+                  )
+                  # Only per-file records scope the run; any other ledger
+                  # change keeps the default selection.
+                  others = {
+                      key for key in set(before_payload) | set(after_payload)
+                      if key != "validate_failures"
+                      and before_payload.get(key) != after_payload.get(key)
+                  }
+                  if others:
+                      raise ValueError("the waiver ledger changed outside validate_failures: "
+                                       + ", ".join(sorted(map(str, others))))
+                  add = sorted(
+                      module_path(path) for path in set(before) | set(after)
+                      if before.get(path) != after.get(path)
+                  )
+                  drop.append(LEDGER)
+          except (OSError, ValueError, UnicodeError, subprocess.CalledProcessError,
+                  tomllib.TOMLDecodeError, yaml.YAMLError) as exc:
+              print(f"Encoder-main scope keeps the default selection: {exc}")
+              drop, add = [], []
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write("scope_drop=" + json.dumps(sorted(drop)) + "\n")
+              output.write("scope_add=" + json.dumps(add) + "\n")
+          print("Encoder-main scope: drop " + json.dumps(sorted(drop)) + ", add " + json.dumps(add))
+          PY
+          # verifier-scope-end
 
       - name: Reject unsupported tracked paths
         shell: bash
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || '' }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
+          # A merge group always names its base. Without it the diff below is
+          # skipped and paths the group deletes are never checked, so stop.
+          if [ "$EVENT_NAME" = "merge_group" ] && { [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; }; then
+            echo "UnsupportedTrackedPathBaseMissing: merge group base must be an exact commit" >&2
+            exit 1
+          fi
           if [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
             if git rev-parse --verify "$GITHUB_SHA^" >/dev/null 2>&1; then
               BASE_SHA="$(git rev-parse "$GITHUB_SHA^")"
@@ -1002,7 +1518,7 @@ jobs:
       - name: Reject unmanifested RuleSpec content
         shell: bash
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || '' }}
           EVENT_NAME: ${{ github.event_name }}
           RUN_GENERATED_GUARD: ${{ inputs.run-generated-guard }}
           GUARD_PROGRAMS_ROOT: ${{ inputs.guard-programs-root }}
@@ -1044,6 +1560,13 @@ jobs:
           # manifest lists the file. Once one does, the content must match a
           # digest listed for it, unless one of those reads `deleted`. This
           # repository supplies no ProgramSpec manifest producer.
+          if [ "$EVENT_NAME" = "merge_group" ] && { [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; }; then
+            # A merge group is a change set against the queue's base
+            # (`merge_group.base_sha`). Never fall through to SCAN_MODE=none:
+            # that would pass every queued change without looking at it.
+            echo "UnmanifestedRuleSpecBaseMissing: merge group base must be an exact commit" >&2
+            exit 1
+          fi
           if [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
             if git rev-parse --verify "$GITHUB_SHA^" >/dev/null 2>&1; then
               BASE_SHA="$(git rev-parse "$GITHUB_SHA^")"
@@ -1751,51 +2274,126 @@ jobs:
         shell: bash
         env:
           VALIDATE_ROOTS_INPUT: ${{ inputs.validate-roots }}
+          CALLER_INPUTS_CHANGED: ${{ steps.dependency_inputs.outputs.caller_inputs_changed }}
+          CALLER_VALIDATION_ROOTS: ${{ steps.dependency_inputs.outputs.caller_validation_roots }}
           GUARD_PROGRAMS_ROOT: ${{ inputs.guard-programs-root }}
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
           HEAD_SHA: ${{ github.sha }}
           IMPORT_AWARE_SELECTION: ${{ inputs.import-aware-selection }}
+          VERIFIER_SCOPE_DROP: ${{ steps.verifier_scope.outputs.scope_drop }}
+          VERIFIER_SCOPE_ADD: ${{ steps.verifier_scope.outputs.scope_add }}
+          DRIFT_TARGETS: ${{ inputs.drift-targets }}
         run: |
           set -euo pipefail
           # Safe defaults also cover callers using explicit validation roots.
           {
             echo 'revalidate-shards=[]'
             echo 'full-targets=false'
+            echo 'drift-targets-valid=false'
           } >> "$GITHUB_OUTPUT"
+          # The layout gate uses the effective candidate roots, as on a push.
+          # Use a single line for the output. The layout shell splits roots
+          # on ASCII whitespace whether the caller used a block or one line.
+          roots="${VALIDATE_ROOTS_INPUT//$'\n'/ }"
+          target_roots="$roots"
+          roots_mode="explicit"
+          allowed_extra="sources"
+          auto_roots=()
           if [ "$VALIDATE_ROOTS_INPUT" = "auto" ]; then
+            roots_mode="auto"
+            target_roots=""
             all_shards=()
             for dir in */; do
               dir="${dir%/}"
               case "$dir" in _*|.*) continue ;; esac
               if printf '%s' "$dir" | grep -Eq '^[a-z]{2}(-[a-z0-9-]+)*$'; then
+                jurisdiction=false
                 for marker in statutes regulations policies legislation; do
                   if [ -d "$dir/$marker" ]; then
-                    all_shards+=("$dir")
-                    break
+                    jurisdiction=true
+                    auto_roots+=("$dir/$marker")
                   fi
                 done
+                if [ "$jurisdiction" = "true" ]; then
+                  all_shards+=("$dir")
+                fi
               fi
             done
             if [ "${#all_shards[@]}" -eq 0 ]; then
               echo "validate-roots=auto found no jurisdiction directories" >&2
               exit 1
             fi
-            # roots always covers every discovered jurisdiction, even when the
-            # matrix is scoped to one shard: the repo-wide gates (layout,
-            # obsolete-file, manual-change guard, money-atom) run on the first
-            # shard against this full set, so their whole-repo scope is
-            # preserved regardless of which single shard the matrix selects.
-            roots="${all_shards[*]}"
-            if [ "$GUARD_PROGRAMS_ROOT" = "true" ]; then
-              # Guard the composed-pilot programs/ root instead of merely
-              # tolerating it as an allowed extra (encode#1053).
-              roots="$roots programs"
-              allowed_extra="sources"
-            else
+            if [ "$GUARD_PROGRAMS_ROOT" != "true" ]; then
               allowed_extra="sources programs"
             fi
+            roots="${all_shards[*]}"
+          fi
+          if [ "${CALLER_INPUTS_CHANGED:-false}" = "true" ]; then
+            # Resolve each revision's auto scope in its Git tree and pass the
+            # surviving roots to target selection in the candidate checkout.
+            target_roots="$(EFFECTIVE_AUTO_ROOTS="${auto_roots[*]:-}" python3 -I <<'CALLER_ROOTS'
+          import json
+          import os
+          import re
+          import subprocess
 
+          scopes = json.loads(os.environ["CALLER_VALIDATION_ROOTS"])
+          effective = os.environ["VALIDATE_ROOTS_INPUT"]
+          values = [effective, *scopes["base"], *scopes["candidate"]]
+          if any(value is None for value in values):
+              raise SystemExit("Cannot establish full validation scope from nonliteral caller validate-roots")
+
+          roots = dict.fromkeys(os.environ["EFFECTIVE_AUTO_ROOTS"].split())
+          roots.update(dict.fromkeys(
+              root for value in values if value != "auto"
+              for root in re.split(r"[ \t\n]+", value) if root
+          ))
+
+          def tree_directories(revision):
+              return subprocess.check_output(
+                  ["git", "ls-tree", "--full-tree", "-d", "-r", "--name-only", "-z", revision],
+                  env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"},
+              ).split(b"\0")
+
+          def auto_roots(directories, revision):
+              markers = [path for path in directories if re.fullmatch(
+                  rb"[a-z]{2}(?:-[a-z0-9-]+)*/(?:statutes|regulations|policies|legislation)", path,
+              )]
+              if not markers:
+                  raise SystemExit(f"validate-roots=auto found no jurisdiction directories in the {revision} tree")
+              return markers
+
+          if "auto" in scopes["base"] or "auto" in scopes["candidate"]:
+              candidate_dirs = set(tree_directories(os.environ["HEAD_SHA"]))
+              if "auto" in scopes["base"]:
+                  base_dirs = tree_directories(os.environ["PR_BASE_SHA"])
+                  roots.update(dict.fromkeys(path.decode("ascii") for path in auto_roots(base_dirs, "protected base")
+                                             if path in candidate_dirs))
+              if "auto" in scopes["candidate"]:
+                  roots.update(dict.fromkeys(path.decode("ascii") for path in auto_roots(sorted(candidate_dirs), "candidate")))
+          print(" ".join(roots))
+          CALLER_ROOTS
+            )"
+            # Keep the candidate's auto shards when they cover the union.
+            # A surviving root outside those shards needs one explicit leg.
+            if [ "$roots_mode" = "auto" ]; then
+              for root in $target_roots; do
+                if [ -d "$root" ]; then
+                  case " ${auto_roots[*]} " in
+                    *" $root "*) ;;
+                    *) roots_mode="explicit"; break ;;
+                  esac
+                fi
+              done
+              if [ "$roots_mode" = "auto" ]; then
+                target_roots=""
+              fi
+            fi
+          fi
+          if [ "$roots_mode" = "auto" ] && [ "${CALLER_INPUTS_CHANGED:-false}" = "true" ]; then
+            shards=("${all_shards[@]}")
+          elif [ "$roots_mode" = "auto" ]; then
             # Default callers retain single-subtree selection. Opted-in callers
             # classify the complete diff and expand dependencies from both Git
             # trees. Global gates always use all roots on the first selected leg.
@@ -1839,6 +2437,47 @@ jobs:
           base = os.environ.get("PR_BASE_SHA", "").strip()
           head = os.environ.get("HEAD_SHA", "").strip()
 
+          # A scoped drift run (axiom-encode#2094) validates exactly the listed
+          # modules; it never applies to pull requests. Any invalid entry keeps
+          # the full run.
+          drift_raw = os.environ.get("DRIFT_TARGETS", "").strip()
+          if event in ("schedule", "workflow_dispatch") and drift_raw:
+              try:
+                  drift = json.loads(drift_raw)
+                  if not isinstance(drift, list) or not drift or len(drift) > 20000:
+                      raise ValueError("drift targets must be a nonempty list")
+                  touched_drift = set()
+                  for path in drift:
+                      parts = path.split("/") if isinstance(path, str) else []
+                      if (len(parts) < 3 or path.startswith("/") or "\\" in path
+                              or any(ord(char) < 32 or ord(char) == 127 for char in path)
+                              or any(part in {"", ".", ".."} for part in parts)
+                              or not path.endswith((".yaml", ".yml"))
+                              or parts[0] not in shard_set
+                              or parts[1] not in {"statutes", "regulations", "policies", "legislation"}
+                              or "programs" in parts):
+                          raise ValueError(f"invalid drift target {path!r}")
+                      # Validate before narrowing the matrix. The target step
+                      # cannot restore shards that have already been omitted,
+                      # and it deliberately discards non-atomic program paths.
+                      module = re.sub(r"\.test\.(ya?ml)$", r".\1", path)
+                      for target in {path, module}:
+                          target_parts = target.split("/")
+                          if not os.path.isfile(target) or any(
+                              os.path.islink("/".join(target_parts[:length]))
+                              for length in range(1, len(target_parts) + 1)
+                          ):
+                              raise ValueError(f"missing or non-regular drift target {target!r}")
+                      touched_drift.add(parts[0])
+              except (ValueError, TypeError) as exc:
+                  # drift-targets-valid stays false: every leg validates all
+                  # of its targets (full-drift-fallback).
+                  full(f"drift targets rejected: {exc}")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  output.write("drift-targets-valid=true\n")
+              print(f"scope=drift-targets ({len(drift)} modules)", file=sys.stderr)
+              emit(touched_drift)
+              raise SystemExit
           if event != "pull_request":
               full(f"event={event or 'unknown'}")
           if not base or not head:
@@ -1857,6 +2496,19 @@ jobs:
           ]
           if not changed:
               full("empty diff")
+
+          # Encoder-main verifier (axiom-encode#2093): a floor-only pin change
+          # and a ledger-only waiver change select only the modules whose
+          # waiver records changed. With nothing left, run the first shard
+          # alone: it carries the generated guard and the whole-repo gates.
+          verifier_drop = set(json.loads(os.environ.get("VERIFIER_SCOPE_DROP") or "[]"))
+          verifier_add = set(json.loads(os.environ.get("VERIFIER_SCOPE_ADD") or "[]"))
+          if verifier_drop or verifier_add:
+              changed = sorted((set(changed) - verifier_drop) | verifier_add)
+              if not changed:
+                  print("scope=encoder-floor-only (first shard)", file=sys.stderr)
+                  emit({all_shards[0]})
+                  raise SystemExit
 
           if import_aware:
               try:
@@ -2898,14 +3550,19 @@ jobs:
             shards=("${selected_shards[@]}")
           else
             shards=("__all__")
-            roots="$VALIDATE_ROOTS_INPUT"
-            if [ "$GUARD_PROGRAMS_ROOT" = "true" ]; then
-              case " $roots " in
-                *" programs "*) : ;;
-                *) roots="$roots programs" ;;
-              esac
-            fi
-            allowed_extra="sources"
+          fi
+          if [ "$GUARD_PROGRAMS_ROOT" = "true" ]; then
+            # Guard the composed-pilot programs/ root (encode#1053).
+            case " $roots " in
+              *" programs "*) : ;;
+              *) roots="$roots programs" ;;
+            esac
+          fi
+          if [ "${CALLER_INPUTS_CHANGED:-false}" = "true" ]; then
+            {
+              echo "caller-validation-roots=$target_roots"
+              echo "caller-roots-mode=$roots_mode"
+            } >> "$GITHUB_OUTPUT"
           fi
           matrix=$(printf '%s\n' "${shards[@]}" | python3 -I -c 'import json,sys; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')
           {
@@ -3119,12 +3776,12 @@ jobs:
         id: resolve_roots
         shell: bash
         env:
-          VALIDATE_ROOTS_INPUT: ${{ inputs.validate-roots }}
+          VALIDATE_ROOTS_INPUT: ${{ needs.shards.outputs.caller-validation-roots || inputs.validate-roots }}
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
           if [ "$SHARD" = "__all__" ]; then
-            roots="$VALIDATE_ROOTS_INPUT"
+            roots="${VALIDATE_ROOTS_INPUT//$'\n'/ }"
           else
             roots="$SHARD"
           fi
@@ -3289,7 +3946,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: TheAxiomFoundation/axiom-encode
-          ref: ${{ needs.shards.outputs.axiom_encode_ref }}
+          ref: ${{ needs.shards.outputs.verifier_encode_ref }}
           path: ${{ env.AXIOM_DEPENDENCY_STAGE }}/axiom-encode
           persist-credentials: false
 
@@ -3368,10 +4025,12 @@ jobs:
       - name: Authenticate dependency commits
         shell: bash
         env:
-          AXIOM_ENCODE_SHA: ${{ needs.shards.outputs.axiom_encode_ref }}
+          AXIOM_ENCODE_SHA: ${{ needs.shards.outputs.verifier_encode_ref }}
           AXIOM_RULES_ENGINE_SHA: ${{ needs.shards.outputs.axiom_rules_engine_ref }}
           AXIOM_CORPUS_SHA: ${{ needs.shards.outputs.axiom_corpus_ref }}
           RULESPEC_US_SHA: ${{ needs.shards.outputs.rulespec_us_ref }}
+          ENCODER_VERIFIER: ${{ needs.shards.outputs.encoder_verifier }}
+          PRODUCER_FLOOR: ${{ needs.shards.outputs.axiom_encode_ref }}
         run: |
           set -euo pipefail
           verify_ancestor() {
@@ -3390,6 +4049,26 @@ jobs:
           verify_ancestor "${AXIOM_DEPENDENCY_ROOT}/axiom-rules-engine" "$AXIOM_RULES_ENGINE_SHA"
           verify_ancestor "${AXIOM_DEPENDENCY_ROOT}/axiom-corpus" "$AXIOM_CORPUS_SHA"
           verify_ancestor "${AXIOM_DEPENDENCY_ROOT}/rulespec-us" "$RULESPEC_US_SHA"
+          # encoder-main-verifier-authentication-start
+          # In encoder-main mode the verifier (the main tip or the protected
+          # hold) must be on first-parent main at or after the floor. This
+          # workflow-owned check runs before any verifier code is built or
+          # provisioned, so the verifier never attests to itself.
+          if [ "${ENCODER_VERIFIER:-pinned}" = "main" ]; then
+            encoder_history="${AXIOM_DEPENDENCY_ROOT}/axiom-encode"
+            if [[ ! "$PRODUCER_FLOOR" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "EncoderMainVerifier: the producer floor must be an exact commit" >&2
+              exit 1
+            fi
+            # Capture first: `rev-list | grep -q` ends in SIGPIPE under pipefail.
+            first_parent_main="$(git -C "$encoder_history" rev-list --first-parent refs/remotes/origin/main)"
+            if ! grep -qxF -- "$AXIOM_ENCODE_SHA" <<< "$first_parent_main" \
+                || ! git -C "$encoder_history" merge-base --is-ancestor "$PRODUCER_FLOOR" "$AXIOM_ENCODE_SHA"; then
+              echo "EncoderMainVerifier: the verifier $AXIOM_ENCODE_SHA must be on first-parent axiom-encode main at or after the floor $PRODUCER_FLOOR" >&2
+              exit 1
+            fi
+          fi
+          # encoder-main-verifier-authentication-end
 
       - name: Validate composer pin
         if: ${{ needs.shards.outputs.axiom_compose_ref != '' }}
@@ -3710,7 +4389,7 @@ jobs:
       - name: Verify immutable retired-schema freeze
         shell: bash
         env:
-          BASE_SHA: ${{ (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && steps.rollback_rewind.outputs.effective_base || (github.event.pull_request.base.sha || github.event.before) }}
+          BASE_SHA: ${{ (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && steps.rollback_rewind.outputs.effective_base || (github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before) }}
           BOOTSTRAP_SHA256: ${{ inputs.retired-schema-bootstrap-sha256 }}
           CALLER_REPOSITORY: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
@@ -3812,6 +4491,12 @@ jobs:
 
           head_ref = os.environ["GITHUB_SHA"]
           base_ref = os.environ.get("BASE_SHA", "")
+          if os.environ.get("EVENT_NAME") == "merge_group" and (
+              not re.fullmatch(r"[0-9a-f]{40}", base_ref) or base_ref == "0" * 40
+          ):
+              # A merge group can hold several commits, so `HEAD^` is not its
+              # base. Compare against `merge_group.base_sha` or stop.
+              fail("merge group base must be an exact commit")
           if not base_ref or base_ref == "0000000000000000000000000000000000000000":
               base_ref = f"{head_ref}^"
 
@@ -4512,6 +5197,389 @@ jobs:
             exit 1
           fi
 
+      - name: Stage the waiver shadow preparation
+        shell: bash
+        # The waiver ratchet runs this script on pull requests before the
+        # audit (axiom-encode#2329). It is a separate file because one step
+        # script has a size limit. It leaves exactly one of two files next to
+        # expected.json in $RUNNER_TEMP/waiver-shadow: nothing yet (the
+        # verifier then writes record.json) or unavailable.json with the
+        # reason this leg runs no shadow. expected.json is written by the
+        # workflow, not by the verifier, so the "waiver shadow" job can bind
+        # the verifier's record to this leg's head and audit inputs. It
+        # prints the reason, or nothing when the shadow runs.
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/waiver-shadow-prepare.sh" <<'SHADOWPREP'
+          set -euo pipefail
+          audit_help="$1" partition_count="$2" comparison_base="$3" base_ref="$4"
+          protected_base="$5" changed_paths="$6" shard="$7"
+          shadow_dir="$RUNNER_TEMP/waiver-shadow"
+          rm -rf "$shadow_dir"
+          mkdir -p "$shadow_dir"
+          reason=""
+          if ! grep -qE -- '(^|[[:space:],])--incremental-shadow-report([[:space:]=,]|$)' "$audit_help" \
+            || ! grep -qE -- '(^|[[:space:],])--incremental-shadow-summary([[:space:]=,]|$)' "$audit_help"; then
+            reason="verifier-without-shadow"
+          elif [ "$partition_count" -eq 0 ]; then
+            reason="unpartitioned-audit"
+          elif [ "$comparison_base" != "$base_ref" ]; then
+            # docs/validation-waiver-audit-scope.md, precondition 6.
+            reason="comparison-base-differs-from-event-base"
+          fi
+          SHADOW_DIR="$shadow_dir" SHADOW_SHARD="$shard" \
+            SHADOW_ENCODER_PYPROJECT="${AXIOM_DEPENDENCY_ROOT:-/nonexistent}/axiom-encode/pyproject.toml" \
+            SHADOW_HEAD="$(git rev-parse --verify 'HEAD^{commit}')" \
+            SHADOW_BASE_SHA256="sha256:$(sha256sum "$protected_base" | cut -d ' ' -f 1)" \
+            SHADOW_CHANGED_SHA256="sha256:$(sha256sum "$changed_paths" | cut -d ' ' -f 1)" \
+            SHADOW_REASON="$reason" python -I - <<'PYSHADOW'
+          import json
+          import os
+          from pathlib import Path
+
+          directory = Path(os.environ["SHADOW_DIR"])
+          shard = os.environ["SHADOW_SHARD"]
+          expected = {
+              "schema": "validate-rulespec/waiver-shadow-expected/v1",
+              "partition": shard,
+              "head_commit": os.environ["SHADOW_HEAD"],
+              "protected_base_sha256": os.environ["SHADOW_BASE_SHA256"],
+              "changed_paths_sha256": os.environ["SHADOW_CHANGED_SHA256"],
+          }
+          (directory / "expected.json").write_text(json.dumps(expected, sort_keys=True) + "\n")
+          reason = os.environ["SHADOW_REASON"]
+          if reason:
+              # The collector accepts a run without a shadow only for a pinned
+              # verifier older than the shadow option (0.2.2395), so the marker
+              # names the verifier: version from the verifier checkout's
+              # pyproject.toml, mode from the protected toolchain.
+              try:
+                  import tomllib
+
+                  version = tomllib.loads(
+                      Path(os.environ["SHADOW_ENCODER_PYPROJECT"]).read_text(encoding="utf-8")
+                  )["project"]["version"]
+                  if not isinstance(version, str):
+                      version = None
+              except Exception:
+                  version = None
+              marker = {
+                  "schema": "validate-rulespec/waiver-shadow-unavailable/v1",
+                  "partition": shard,
+                  "reason": reason,
+                  "verifier_version": version,
+                  "verifier_mode": os.environ.get("SHADOW_VERIFIER_MODE") or None,
+              }
+              (directory / "unavailable.json").write_text(json.dumps(marker, sort_keys=True) + "\n")
+          PYSHADOW
+          printf '%s' "$reason"
+          SHADOWPREP
+
+      - name: Stage the verifier restate check
+        shell: bash
+        # The waiver ratchet runs this check when one change switches the
+        # verifier mode (pinned <-> main) and changes the waiver ledger. It
+        # is a separate file because one step script has a size limit.
+        #
+        # The check reads only bytes. The head ledger must be the
+        # protected-base ledger with these edits and no other:
+        #   - the fingerprint value of an active record is another
+        #     sha256:<64 hex>; owner, issue, expiry and any pending record
+        #     stay byte-identical;
+        #   - an entry with an active record and no pending record is
+        #     removed (the module passes under the new verifier).
+        # No entry is added, moved or duplicated, and comments stay.
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/waiver-verifier-restate-check.py" <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          import yaml
+
+
+          def refuse(reason):
+              raise SystemExit("ValidationWaiverVerifierRestate: " + reason)
+
+
+          LAYOUT = (
+              "the protected-base ledger layout does not allow a mechanical restate "
+              "(one block-style validate_failures mapping, two-space entries, LF line ends)"
+          )
+          UNEQUAL = (
+              "the head ledger must equal the protected-base ledger with only restated "
+              "active fingerprints and removed active-only entries"
+          )
+          HEADER = re.compile(rb"validate_failures:[ \t]*(#[^\n]*)?\n")
+          FINGERPRINT = re.compile(rb" {6}fingerprint: (?P<value>[^\n]*)(?P<end>\n?)")
+          RESTATED = re.compile(rb"sha256:[0-9a-f]{64}")
+
+
+          def split(raw):
+              """Return (lines before the entries, items, lines after the entries).
+
+              An item is ("entry", lines) for one path, or ("other", lines) for blank
+              and comment lines between entries. They are copied, never interpreted.
+              """
+              lines = raw.splitlines(keepends=True)
+              headers = [index for index, line in enumerate(lines) if HEADER.fullmatch(line)]
+              if len(headers) != 1:
+                  return None
+              start = end = headers[0] + 1
+              while end < len(lines) and lines[end][:1] in (b" ", b"#", b"\n"):
+                  end += 1
+              items, held = [], []
+              for line in lines[start:end]:
+                  if line.startswith(b"  ") and line[2:3] not in (b" ", b"#", b"\n", b""):
+                      items.extend(("other", [other]) for other in held)
+                      held = []
+                      items.append(("entry", [line]))
+                  elif line.startswith(b"   ") and items and items[-1][0] == "entry":
+                      # Deeper lines belong to the entry, with any lines held before.
+                      items[-1][1].extend(held + [line])
+                      held = []
+                  else:
+                      held.append(line)
+              items.extend(("other", [other]) for other in held)
+              return lines[:start], items, lines[end:]
+
+
+          WORKFLOW_TOOLCHAIN = ".axiom/workflow-toolchain.toml"
+          LEDGER = "known-validation-gaps.yaml"
+
+
+          def verifier_configuration(path):
+              # Returns (mode, table). An absent file, table or key means the pinned
+              # verifier, as in the dependency step.
+              if not path.is_file():
+                  return "pinned", {}
+              try:
+                  payload = tomllib.loads(path.read_bytes().decode())
+                  if set(payload) - {"workflow_toolchain"}:
+                      refuse(f"{WORKFLOW_TOOLCHAIN} may hold only the workflow_toolchain table")
+                  table = payload.get("workflow_toolchain", {})
+              except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+                  refuse(f"{WORKFLOW_TOOLCHAIN} is invalid: {error}")
+              mode = table.get("encoder_verifier", "pinned") if isinstance(table, dict) else None
+              if mode not in ("pinned", "main"):
+                  refuse("encoder_verifier must be pinned or main")
+              return mode, table
+
+
+          base_path, head_path, base_table_path, head_table_path, changed_path = map(
+              Path, sys.argv[1:6]
+          )
+          base_mode, base_table = verifier_configuration(base_table_path)
+          head_mode, head_table = verifier_configuration(head_table_path)
+          if base_mode == head_mode:
+              # Content decides, so a push of the merged change gets the same rule as
+              # its pull request. No switch: the strict ratchet applies.
+              json.dump({"switch": False, "restated": [], "removed": []}, sys.stdout)
+              raise SystemExit(0)
+          if os.environ.get("VERIFIER_RESTATE_ELIGIBLE") != "true":
+              refuse("a bootstrap or rewound comparison base cannot carry a verifier restate")
+          # The dependency step admits the same paths. Nothing under a RuleSpec root,
+          # no manifest and no receipt may ride with a restate.
+          changed_paths = frozenset(changed_path.read_text().splitlines())
+          allowed_paths = {
+              LEDGER,
+              ".axiom/toolchain.toml",
+              WORKFLOW_TOOLCHAIN,
+              ".github/workflows/repository-checks.yml",
+              ".github/workflows/repository-checks.yaml",
+          }
+          if not {LEDGER, WORKFLOW_TOOLCHAIN} <= changed_paths or not changed_paths <= allowed_paths:
+              refuse(
+                  "a verifier-mode switch that changes the waiver ledger must be "
+                  "configuration-only; also changed: "
+                  + ", ".join(sorted(changed_paths - allowed_paths))
+              )
+          if sys.argv[6] != "True":
+              # The ratchet proved (or not) the digest-only toolchain companion.
+              refuse("only the exact waiver-set digest may change in .axiom/toolchain.toml")
+          # No engine, corpus or other pin may move with a restate: a failure that
+          # such a pin changes is not a verifier restate. The producer floor may move
+          # with a switch to main (the guard step checks its direction); a revert must
+          # keep it, because it becomes the verifier.
+          free = {"encoder_verifier", "encoder_verifier_hold", "shared_workflow_ref"}
+          if head_mode == "main":
+              free.add("axiom_encode_ref")
+          moved = sorted(
+              key for key in set(base_table) | set(head_table)
+              if key not in free
+              and (type(base_table.get(key)), base_table.get(key))
+              != (type(head_table.get(key)), head_table.get(key))
+          )
+          if moved:
+              refuse(
+                  "a verifier restate cannot change other pins"
+                  + (
+                      " (a revert to the pinned verifier may restate the ledger only "
+                      "with axiom_encode_ref unchanged)"
+                      if "axiom_encode_ref" in moved else ""
+                  )
+                  + ": " + ", ".join(moved)
+              )
+          if head_mode == "pinned" and re.fullmatch(
+              r"[0-9a-f]{40}", str(head_table.get("axiom_encode_ref"))
+          ) is None:
+              refuse("a revert to the pinned verifier needs an exact axiom_encode_ref")
+
+          base_raw, head_raw = base_path.read_bytes(), head_path.read_bytes()
+          base_split, head_split = split(base_raw), split(head_raw)
+          if base_split is None:
+              refuse(LAYOUT)
+          if head_split is None:
+              refuse(UNEQUAL)
+          base_before, base_items, base_after = base_split
+          head_before, head_items, head_after = head_split
+          if (base_before, base_after) != (head_before, head_after):
+              refuse(UNEQUAL + "; only validate_failures records may change")
+
+          # Each protected-base entry must read alone as it reads in the whole ledger,
+          # so a split error cannot hide a pending record.
+          try:
+              whole = yaml.safe_load(base_raw)["validate_failures"]
+              entries = {}
+              for kind, lines in base_items:
+                  if kind != "entry":
+                      continue
+                  (module, states), = yaml.safe_load(
+                      b"validate_failures:\n" + b"".join(lines)
+                  )["validate_failures"].items()
+                  if module in entries or not isinstance(states, dict):
+                      refuse(LAYOUT)
+                  entries[module] = (lines[0], states)
+          except (yaml.YAMLError, TypeError, ValueError, KeyError, AttributeError):
+              refuse(LAYOUT)
+          if not isinstance(whole, dict) or {
+              module: states for module, (_, states) in entries.items()
+          } != whole or len({key for key, _ in entries.values()}) != len(entries):
+              refuse(LAYOUT)
+
+          base_keys = [lines[0] for kind, lines in base_items if kind == "entry"]
+          head_keys = [lines[0] for kind, lines in head_items if kind == "entry"]
+          added = [key for key in head_keys if key not in set(base_keys)]
+          if added:
+              refuse(
+                  "a verifier restate cannot add a waiver entry: "
+                  + ", ".join(key.decode(errors="replace").strip().rstrip(":") for key in added)
+              )
+          remaining = iter(base_keys)
+          if not all(key in remaining for key in head_keys):
+              refuse(UNEQUAL + "; entries keep their order and appear once")
+
+          restated, removed = [], []
+          position = 0
+          for kind, lines in base_items:
+              head_item = head_items[position] if position < len(head_items) else None
+              if kind == "other":
+                  if head_item != (kind, lines):
+                      refuse(UNEQUAL)
+                  position += 1
+                  continue
+              module, (_, states) = next(
+                  (module, value) for module, value in entries.items() if value[0] == lines[0]
+              )
+              if head_item is None or head_item[0] != "entry" or head_item[1][0] != lines[0]:
+                  if set(states) != {"active"}:
+                      refuse(
+                          f"{module}: only an entry with an active record and no pending "
+                          "record may be removed"
+                      )
+                  removed.append(module)
+                  continue
+              position += 1
+              head_lines = head_item[1]
+              if head_lines == lines:
+                  continue
+              changed = (
+                  [index for index, pair in enumerate(zip(lines, head_lines)) if pair[0] != pair[1]]
+                  if len(lines) == len(head_lines) else []
+              )
+              active = [index for index, line in enumerate(lines) if line == b"    active:\n"]
+              old = FINGERPRINT.fullmatch(lines[changed[0]]) if len(changed) == 1 else None
+              new = FINGERPRINT.fullmatch(head_lines[changed[0]]) if len(changed) == 1 else None
+              value = states.get("active", {}).get("fingerprint") if isinstance(
+                  states.get("active"), dict
+              ) else None
+              if not (
+                  old and new and len(active) == 1 and isinstance(value, str) and value
+                  and active[0] < changed[0]
+                  and all(
+                      line.startswith(b"      ") for line in lines[active[0] + 1:changed[0] + 1]
+                  )
+                  and old["end"] == new["end"]
+                  and old["value"].count(value.encode()) == 1
+                  and b"&" not in old["value"] and b"*" not in old["value"]
+              ):
+                  refuse(
+                      f"{module}: only the fingerprint of an active record may change; "
+                      "owner, issue, expiry and pending records must stay exactly as on "
+                      "the protected base"
+                  )
+              before, after = old["value"].split(value.encode())
+              if not (
+                  new["value"].startswith(before) and new["value"].endswith(after)
+                  and len(new["value"]) >= len(before) + len(after)
+                  and RESTATED.fullmatch(new["value"][len(before):len(new["value"]) - len(after)])
+              ):
+                  refuse(f"{module}: the restated fingerprint must be sha256:<64 hex>")
+              # The entry as a parser reads it must agree with the byte rule: only
+              # the active fingerprint differs. This refuses an alias, a duplicate
+              # key or a fingerprint-like line inside another scalar.
+              token = new["value"][len(before):len(new["value"]) - len(after)].decode()
+              expected = {
+                  state: (
+                      {**record, "fingerprint": token} if state == "active" else record
+                  )
+                  for state, record in states.items()
+              }
+              try:
+                  parsed = yaml.safe_load(
+                      b"validate_failures:\n" + b"".join(head_lines)
+                  )["validate_failures"]
+              except (yaml.YAMLError, TypeError, KeyError):
+                  refuse(UNEQUAL)
+              block = lines[active[0] + 1:]
+              block = block[:next(
+                  (index for index, line in enumerate(block) if not line.startswith(b"      ")),
+                  len(block),
+              )]
+              if (
+                  parsed != {module: expected} or token == value
+                  or sum(1 for line in block if FINGERPRINT.fullmatch(line)) != 1
+              ):
+                  refuse(
+                      f"{module}: only the fingerprint of an active record may change; "
+                      "the entry must read as one plain active fingerprint"
+                  )
+              restated.append(module)
+          if position != len(head_items):
+              refuse(UNEQUAL)
+          if not (restated or removed):
+              refuse("the ledger changed without a restated or removed record")
+          if not all(isinstance(module, str) for module in (*restated, *removed)):
+              refuse(LAYOUT)
+          json.dump(
+              {
+                  "switch": True,
+                  "restated": restated,
+                  "removed": removed,
+                  "summary": (
+                      f"Verifier restate ({base_mode} -> {head_mode}): "
+                      f"{len(restated)} fingerprint(s) restated, "
+                      f"{len(removed)} active-only entr(ies) removed."
+                  ),
+              },
+              sys.stdout,
+          )
+          PY
+
       - name: Enforce validation waiver ratchet
         shell: bash
         # Green rulespec-us legs, September 2026: p50 13, at most 125
@@ -4541,20 +5609,36 @@ jobs:
           AXIOM_ENCODE_WAIVER_AUDIT_WORKERS: ${{ github.repository == 'TheAxiomFoundation/rulespec-us' && '4' || '1' }}
           BOOTSTRAP_SHA256: ${{ inputs.validation-waiver-bootstrap-sha256 }}
           EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PYTHON_VERSION: ${{ inputs.python-version }}
+          AUDIT_PARTITION_KEYS_JSON: ${{ needs.shards.outputs.matrix }}
+          SHADOW_SHARD: ${{ matrix.shard }}
+          SHADOW_VERIFIER_MODE: ${{ needs.shards.outputs.encoder_verifier }}
           HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
           MIGRATION_AUTHORIZED: ${{ steps.migration_authorization.outputs.authorized }}
           MIGRATION_CANDIDATE: ${{ steps.migration_authorization.outputs.candidate }}
           EFFECTIVE_BASE: ${{ (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && steps.rollback_rewind.outputs.effective_base || '' }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha || '' }}
         run: |
           set -euo pipefail
           unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
           python -I /opt/axiom-dependency-integrity/check.py verify
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            base_ref="${{ github.event.pull_request.base.sha }}"
-          elif [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
-            base_ref="${{ github.event.before }}"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base_ref="$PR_BASE_SHA"
+          elif [ "$EVENT_NAME" = "merge_group" ]; then
+            # A merge group can hold several commits (several queued pull
+            # requests, or one rebased pull request), so `HEAD~1` is not its
+            # base and would hide every commit but the last from the ratchet.
+            base_ref="${MERGE_GROUP_BASE_SHA:-}"
+            if [[ ! "$base_ref" =~ ^[0-9a-f]{40}$ ]] || [ "$base_ref" = "0000000000000000000000000000000000000000" ]; then
+              echo "ValidationWaiverBaseMissing: merge group base must be an exact commit" >&2
+              exit 1
+            fi
+          elif [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            base_ref="$PUSH_BEFORE_SHA"
           else
             base_ref="HEAD~1"
           fi
@@ -4610,12 +5694,36 @@ jobs:
               exit 1
             }
           fi
+          # A verifier-mode switch may restate the ledger (see the ratchet).
+          # The mode comes from the same protected comparison base as the
+          # ledger. An absent table means the pinned verifier.
+          base_workflow_toolchain="$RUNNER_TEMP/protected-workflow-toolchain.toml"
+          verifier_restate_marker="$RUNNER_TEMP/waiver-verifier-restate"
+          rm -f "$base_workflow_toolchain" "$verifier_restate_marker"
+          if [ -z "$BOOTSTRAP_SHA256" ] \
+              && git cat-file -e "$comparison_base:.axiom/workflow-toolchain.toml" 2>/dev/null; then
+            git show "$comparison_base:.axiom/workflow-toolchain.toml" > "$base_workflow_toolchain"
+          fi
+          export BASE_WORKFLOW_TOOLCHAIN="$base_workflow_toolchain"
+          export VERIFIER_RESTATE_MARKER="$verifier_restate_marker"
+          export VERIFIER_RESTATE_CHECK="$RUNNER_TEMP/waiver-verifier-restate-check.py"
+          if [ -z "$BOOTSTRAP_SHA256" ] && [ "$comparison_base" = "$base_ref" ]; then
+            export VERIFIER_RESTATE_ELIGIBLE=true
+          else
+            # A bootstrap or a rewound comparison base has no single
+            # protected state to restate from.
+            export VERIFIER_RESTATE_ELIGIBLE=false
+          fi
           # waiver-ratchet-python-start
           python -I - "$protected_base" known-validation-gaps.yaml \
             "$protected_base_toolchain" .axiom/toolchain.toml "$changed_paths" \
             "$audit_changed_paths" <<'PY'
+          from collections.abc import Hashable
           import hashlib
+          import json
+          import os
           import re
+          import subprocess
           import sys
           import tomllib
           from pathlib import Path
@@ -4631,14 +5739,57 @@ jobs:
               audit_changed_path,
           ) = map(Path, sys.argv[1:])
           changed_paths = frozenset(changed_path.read_text().splitlines())
-          base = yaml.safe_load(base_path.read_bytes())
-          head = yaml.safe_load(head_path.read_bytes())
-          base_entries = base.get("validate_failures", {}) if isinstance(base, dict) else {}
-          head_entries = head.get("validate_failures", {}) if isinstance(head, dict) else {}
-          if not isinstance(base_entries, dict) or not isinstance(head_entries, dict):
-              raise SystemExit(
-                  "ValidationWaiverRatchetSchema: validate_failures must be a mapping"
-              )
+
+          class UniqueKeyLoader(yaml.SafeLoader):
+              def construct_mapping(self, node, deep=False):
+                  if not isinstance(node, yaml.MappingNode):
+                      return super().construct_mapping(node, deep=deep)
+                  self.flatten_mapping(node)
+                  mapping = {}
+                  for key_node, value_node in node.value:
+                      key = self.construct_object(key_node, deep=deep)
+                      if not isinstance(key, Hashable) or key in mapping:
+                          problem = f"duplicate key {key!r}" if isinstance(key, Hashable) else "unhashable key"
+                          raise yaml.constructor.ConstructorError(
+                              "while constructing a mapping", node.start_mark,
+                              problem, key_node.start_mark,
+                          )
+                      mapping[key] = self.construct_object(value_node, deep=deep)
+                  return mapping
+
+          def load_entries(path):
+              try:
+                  document = yaml.load(path.read_bytes(), Loader=UniqueKeyLoader)
+              except (OSError, yaml.YAMLError) as exc:
+                  raise SystemExit(f"ValidationWaiverRatchetSchema: {path}: {exc}") from None
+              if not isinstance(document, dict) or set(document) != {"validate_failures"}:
+                  raise SystemExit(
+                      "ValidationWaiverRatchetSchema: the root must contain exactly validate_failures"
+                  )
+              if not isinstance(document["validate_failures"], dict):
+                  raise SystemExit(
+                      "ValidationWaiverRatchetSchema: validate_failures must be a mapping"
+                  )
+              return document["validate_failures"]
+
+          base_entries = load_entries(base_path)
+          head_entries = load_entries(head_path)
+
+          def exactly_equal(left, right):
+              # Type-strict: 1, 1.0, and True must not stand in for
+              # one another when matching a staged approval.
+              if type(left) is not type(right):
+                  return False
+              if isinstance(left, dict):
+                  return set(left) == set(right) and all(
+                      exactly_equal(left[key], right[key]) for key in left
+                  )
+              if isinstance(left, list):
+                  return len(left) == len(right) and all(
+                      exactly_equal(a, b) for a, b in zip(left, right)
+                  )
+              return left == right
+
           pin_companion_verified = False
           companion_paths = frozenset(
               {"known-validation-gaps.yaml", ".axiom/toolchain.toml"}
@@ -4706,21 +5857,6 @@ jobs:
                           "toolchain key must stay unchanged"
                       )
 
-                  def exactly_equal(left, right):
-                      # Type-strict: 1, 1.0, and True must not stand in for
-                      # one another when matching a staged approval.
-                      if type(left) is not type(right):
-                          return False
-                      if isinstance(left, dict):
-                          return set(left) == set(right) and all(
-                              exactly_equal(left[key], right[key]) for key in left
-                          )
-                      if isinstance(left, list):
-                          return len(left) == len(right) and all(
-                              exactly_equal(a, b) for a, b in zip(left, right)
-                          )
-                      return left == right
-
                   retired = [module for module in base_entries if module not in head_entries]
                   consumed = []
                   unsanctioned = []
@@ -4764,10 +5900,55 @@ jobs:
                   # Keep full changed paths and do not enable pending approvals.
               else:
                   pin_companion_verified = True
+          # One change that switches the verifier mode (pinned <-> main) may
+          # restate the ledger for the new verifier and nothing more: see
+          # the step "Stage the verifier restate check", which holds the
+          # rule. The audit below then runs with --verifier-restate under
+          # the resolved verifier. Without the protected-base file name the
+          # rule is off and the strict ratchet applies.
+          restated, restate_removed = [], []
+          if (
+              os.environ.get("BASE_WORKFLOW_TOOLCHAIN")
+              and "known-validation-gaps.yaml" in changed_paths
+          ):
+              check = subprocess.run(
+                  [
+                      sys.executable, "-I", os.environ["VERIFIER_RESTATE_CHECK"],
+                      str(base_path), str(head_path),
+                      os.environ["BASE_WORKFLOW_TOOLCHAIN"],
+                      str(head_path.parent / ".axiom/workflow-toolchain.toml"),
+                      str(changed_path), str(pin_companion_verified),
+                  ],
+                  capture_output=True, text=True,
+              )
+              if check.returncode != 0:
+                  raise SystemExit(
+                      check.stderr.strip()
+                      or "ValidationWaiverVerifierRestate: the restate check failed"
+                  )
+              restate = json.loads(check.stdout)
+              restated, restate_removed = restate["restated"], restate["removed"]
+              if restate["switch"]:
+                  # The byte check and this step's own parse must agree.
+                  if set(restate_removed) != set(base_entries) - set(
+                      head_entries
+                  ) or set(restated) != {
+                      module for module in head_entries
+                      if not exactly_equal(head_entries[module], base_entries.get(module))
+                  }:
+                      raise SystemExit(
+                          "ValidationWaiverVerifierRestate: the restate check and "
+                          "the parsed ledgers disagree"
+                      )
+                  Path(os.environ["VERIFIER_RESTATE_MARKER"]).write_text("restate\n")
+                  print(restate["summary"])
           growth = []
           for module, head_states in head_entries.items():
+              if module in restated:
+                  # Byte reconstruction above proved a fingerprint-only edit.
+                  continue
               base_states = base_entries.get(module)
-              if not isinstance(head_states, dict):
+              if not isinstance(head_states, dict) or not head_states:
                   growth.append(str(module))
                   continue
               if base_states is None:
@@ -4776,9 +5957,14 @@ jobs:
                   growth.append(str(module))
                   continue
               for state, metadata in head_states.items():
-                  if base_states.get(state) == metadata:
+                  if state in base_states and exactly_equal(base_states[state], metadata):
                       continue
-                  if state == "active" and base_states.get("pending") == metadata:
+                  if (
+                      state == "active"
+                      and "pending" in base_states
+                      and exactly_equal(base_states["pending"], metadata)
+                      and "pending" not in head_states
+                  ):
                       # A protected-base pending approval being consumed
                       # (pending -> active) is the sanctioned transition; the
                       # supervised audit still enforces the full protocol
@@ -4835,8 +6021,8 @@ jobs:
             /opt/axiom-verification/axiom-encode-signing-supervisor \
               --trusted-signing-roots /opt/axiom-verification/signing-trust-roots.json \
               --trusted-python-runtime-root /opt/axiom-verification/python \
-              --trusted-python-import-root /opt/axiom-verification/python/lib/python${{ inputs.python-version }}/site-packages \
-              --trusted-python-package-root /opt/axiom-verification/python/lib/python${{ inputs.python-version }}/site-packages/axiom_encode \
+              --trusted-python-import-root "/opt/axiom-verification/python/lib/python${PYTHON_VERSION}/site-packages" \
+              --trusted-python-package-root "/opt/axiom-verification/python/lib/python${PYTHON_VERSION}/site-packages/axiom_encode" \
               -- /opt/axiom-verification/axiom-encode validation-waivers audit "${composer_args[@]}" "${dependency_args[@]}" "$@"
           }
           audit_help="$RUNNER_TEMP/validation-waivers-audit-help.txt"
@@ -4851,12 +6037,22 @@ jobs:
             echo "::error::Validation waiver audit capability probe returned no help." >&2
             exit 1
           fi
+          restate_args=()
+          if [ -e "$RUNNER_TEMP/waiver-verifier-restate" ]; then
+            # The ratchet proved the ledger change is a mechanical restate.
+            # Only an audit that knows the restate rule may accept it.
+            if ! grep -qE -- '(^|[[:space:],])--verifier-restate([[:space:]=,]|$)' "$audit_help"; then
+              echo "::error::ValidationWaiverVerifierRestate: the resolved verifier has no --verifier-restate audit. Use a verifier at or after axiom-encode#2101 (main tip, or a hold or pin on such a commit)." >&2
+              exit 1
+            fi
+            restate_args=(--verifier-restate)
+          fi
           partition_args=()
           if grep -qE -- '(^|[[:space:],])--partition-key([[:space:]=,]|$)' "$audit_help" \
             && grep -qE -- '(^|[[:space:],])--partition-keys-json([[:space:]=,]|$)' "$audit_help"; then
             partition_args=(
-              --partition-key "${{ matrix.shard }}"
-              --partition-keys-json '${{ needs.shards.outputs.matrix }}'
+              --partition-key "$SHADOW_SHARD"
+              --partition-keys-json "$AUDIT_PARTITION_KEYS_JSON"
             )
           else
             # Pre-partition encoders must audit EVERY waiver on EVERY shard.
@@ -4864,6 +6060,32 @@ jobs:
             export AXIOM_ENCODE_WAIVER_AUDIT_WORKERS=1
             echo "Pinned encoder lacks audit partition flags; running the complete unpartitioned waiver audit on this shard."
           fi
+          # waiver-shadow-start
+          # Report-only shadow of the incremental waiver audit (axiom-encode
+          # #2329), pull requests only; see "Stage the waiver shadow
+          # preparation". The full audit, its output and its exit code do not
+          # change: a failed preparation only leaves a marker for the
+          # "waiver shadow" job and the audit runs as before.
+          shadow_args=()
+          if [ "${EVENT_NAME:-}" = "pull_request" ]; then
+            shadow_reason="$(bash "$RUNNER_TEMP/waiver-shadow-prepare.sh" "$audit_help" \
+              "${#partition_args[@]}" "$comparison_base" "$base_ref" "$protected_base" \
+              "$audit_changed_paths" "${SHADOW_SHARD:-}")" || shadow_reason="prepare-failed"
+            if [ -z "$shadow_reason" ]; then
+              shadow_args=(
+                --incremental-shadow-report "$RUNNER_TEMP/waiver-shadow/record.json"
+                --incremental-shadow-summary "$GITHUB_STEP_SUMMARY"
+              )
+            else
+              if [ "$shadow_reason" = "prepare-failed" ]; then
+                mkdir -p "$RUNNER_TEMP/waiver-shadow" 2>/dev/null || true
+                printf '{"partition": "%s", "reason": "prepare-failed", "schema": "validate-rulespec/waiver-shadow-unavailable/v1"}\n' \
+                  "${SHADOW_SHARD:-}" > "$RUNNER_TEMP/waiver-shadow/unavailable.json" 2>/dev/null || true
+              fi
+              echo "Incremental waiver shadow not run on this leg: $shadow_reason"
+            fi
+          fi
+          # waiver-shadow-end
           run_waiver_audit \
             --json \
             --root "$GITHUB_WORKSPACE" \
@@ -4871,7 +6093,26 @@ jobs:
             --protected-base "$protected_base" \
             --changed-paths "$audit_changed_paths" \
             "${partition_args[@]}" \
+            "${restate_args[@]}" \
+            "${shadow_args[@]}" \
             --axiom-rules-engine-path "${AXIOM_DEPENDENCY_ROOT}/axiom-rules-engine"
+
+      - name: Upload incremental waiver shadow record
+        # Report only; never gates. One artifact per leg for the
+        # "waiver shadow" job. A leg that failed before the ratchet uploads
+        # nothing, and the collector reports that leg as missing.
+        # continue-on-error: an artifact-service failure or a name clash on a
+        # re-run must never turn the required leg red; the collector reports
+        # that leg as missing instead.
+        if: ${{ always() && github.event_name == 'pull_request' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: waiver-shadow-${{ matrix.shard }}
+          path: ${{ runner.temp }}/waiver-shadow/
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 30
 
       - name: Prepare protected-base manifest audit
         if: ${{ needs.shards.outputs.dependency_pins_changed == 'true' && matrix.shard == needs.shards.outputs.first }}
@@ -4879,8 +6120,11 @@ jobs:
         working-directory: ${{ runner.temp }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          DEPENDENCY_PINS_CHANGED: ${{ needs.shards.outputs.dependency_pins_changed }}
           BASE_ENCODER_REF: ${{ needs.shards.outputs.base_axiom_encode_ref }}
+          HEAD_ENCODER_REF: ${{ needs.shards.outputs.verifier_encode_ref }}
           BASE_CORPUS_REF: ${{ needs.shards.outputs.base_axiom_corpus_ref }}
+          PYTHON_VERSION: ${{ inputs.python-version }}
           RELEASE_BASE_URL: ${{ inputs.corpus-release-base-url }}
           RELEASE_REGISTRY_URL: ${{ inputs.corpus-release-registry-url }}
           RELEASE_REGISTRY_ANON_KEY: ${{ inputs.corpus-release-registry-anon-key }}
@@ -4955,6 +6199,75 @@ jobs:
               handle.write(record)
           PYMAINRECORD
           # base-encoder-main-record-end
+          BASE_DEPENDENCY_ROOT="$base_dependencies"
+          # pre1883-bridge-gate-start
+          pre1883_base_bridge=false
+          if [ "$DEPENDENCY_PINS_CHANGED" = "true" ]; then
+            # axiom-encode #1859 (630aa739) added the guard's encoder Git
+            # metadata check, and #1883 (b5e85ab4) made it call the trusted
+            # Git wrapper with -C first. Only a base encoder between them needs
+            # the bridge.
+            base_contains_1859=0
+            git -C "$BASE_DEPENDENCY_ROOT/axiom-encode" merge-base --is-ancestor \
+              630aa73931e5aa87c51d25fe448e38dbcfaed50f "$BASE_ENCODER_REF" || base_contains_1859=$?
+            case "$base_contains_1859" in
+              0|1) ;;
+              *) echo "ManifestAuditError: base encoder ancestry check failed (status $base_contains_1859)" >&2; exit 1 ;;
+            esac
+            base_contains_1883=0
+            git -C "$BASE_DEPENDENCY_ROOT/axiom-encode" merge-base --is-ancestor \
+              b5e85ab4135be6ed4acaf2b2cd2b783648af2f6e "$BASE_ENCODER_REF" || base_contains_1883=$?
+            case "$base_contains_1883" in
+              0|1) ;;
+              *) echo "ManifestAuditError: base encoder ancestry check failed (status $base_contains_1883)" >&2; exit 1 ;;
+            esac
+            head_contains_1883=0
+            git -C "$AXIOM_DEPENDENCY_ROOT/axiom-encode" merge-base --is-ancestor \
+              b5e85ab4135be6ed4acaf2b2cd2b783648af2f6e "$HEAD_ENCODER_REF" || head_contains_1883=$?
+            case "$head_contains_1883" in
+              0|1) ;;
+              *) echo "ManifestAuditError: head encoder ancestry check failed (status $head_contains_1883)" >&2; exit 1 ;;
+            esac
+            if [ "$base_contains_1859" = 0 ] && [ "$base_contains_1883" = 1 ] && [ "$head_contains_1883" = 0 ]; then
+              pre1883_base_bridge=true
+            fi
+          fi
+          # pre1883-bridge-gate-end
+          # pre1883-attestation-source-start
+          encoder_attestation_args=()
+          if [ "$pre1883_base_bridge" = true ]; then
+            # Authentication unshallowed the head checkout's official main,
+            # and the loop above proved the base pin belongs to that history.
+            # A local clone copies that entire object store, including main
+            # beyond detached HEAD. Do not share objects or hardlink them:
+            # the provisioner copies .git into its root-owned snapshot.
+            attestation_source="$audit_root/encoder-attestation-source"
+            test "$(git -C "$AXIOM_DEPENDENCY_ROOT/axiom-encode" rev-parse --is-shallow-repository)" = false
+            test ! -e "$AXIOM_DEPENDENCY_ROOT/axiom-encode/.git/objects/info/alternates"
+            test ! -L "$AXIOM_DEPENDENCY_ROOT/axiom-encode/.git/objects/info/alternates"
+            test ! -e "$AXIOM_DEPENDENCY_ROOT/axiom-encode/.git/objects/info/http-alternates"
+            test ! -L "$AXIOM_DEPENDENCY_ROOT/axiom-encode/.git/objects/info/http-alternates"
+            git -c core.hooksPath=/dev/null clone --no-hardlinks --no-checkout \
+              "$AXIOM_DEPENDENCY_ROOT/axiom-encode" "$attestation_source"
+            git -C "$attestation_source" remote set-url origin https://github.com/TheAxiomFoundation/axiom-encode
+            git -C "$attestation_source" -c core.hooksPath=/dev/null checkout --detach "$BASE_ENCODER_REF"
+            test -d "$attestation_source/.git" && test ! -L "$attestation_source/.git"
+            test ! -e "$attestation_source/.git/objects/info/alternates"
+            test ! -L "$attestation_source/.git/objects/info/alternates"
+            test ! -e "$attestation_source/.git/objects/info/http-alternates"
+            test ! -L "$attestation_source/.git/objects/info/http-alternates"
+            test "$(git -C "$attestation_source" rev-parse --is-shallow-repository)" = false
+            test "$(git -C "$attestation_source" rev-parse HEAD)" = "$BASE_ENCODER_REF"
+            test -z "$(git -C "$attestation_source" status --porcelain --untracked-files=all --ignored)"
+            sudo "$(command -v python)" -I /opt/axiom-dependency-integrity/check.py add \
+              base-encoder-attestation-source "$attestation_source" repository
+            encoder_attestation_args=(
+              --encoder-origin-repository github.com/TheAxiomFoundation/axiom-encode
+              --encoder-commit "$BASE_ENCODER_REF" --encoder-git-root "$attestation_source"
+            )
+            echo "Prepared manifest audit base attestation source at $BASE_ENCODER_REF (full history, independent objects)."
+          fi
+          # pre1883-attestation-source-end
           sudo "$(command -v python)" -I /opt/axiom-dependency-integrity/check.py add base-rules "$base_rules" repository
           sudo "$(command -v python)" -I /opt/axiom-dependency-integrity/check.py add base-encoder "$base_dependencies/axiom-encode" repository
           sudo "$(command -v python)" -I /opt/axiom-dependency-integrity/check.py add base-corpus "$base_dependencies/axiom-corpus" repository
@@ -5058,21 +6371,44 @@ jobs:
             CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-buildid=' \
               -o "$audit_root/supervisor" ./cmd/axiom-encode-signing-supervisor
           )
+          # retired-root-base-gate-start
+          # axiom-encode #1233 (b9d37668) taught the provisioner to accept a
+          # retired corpus release root. An older base encoder's provisioner
+          # exits on that unknown option, so its runtime gets the current corpus
+          # release root alone.
+          base_takes_retired_root=true
+          if [ -n "${TRUST_RETIRED_CORPUS_RELEASE_ROOT:-}" ]; then
+            base_contains_1233=0
+            git -C "$BASE_DEPENDENCY_ROOT/axiom-encode" merge-base --is-ancestor \
+              b9d376684cfb5e86202daa3451b8fc716703ed19 "$BASE_ENCODER_REF" || base_contains_1233=$?
+            case "$base_contains_1233" in
+              0) ;;
+              1)
+                base_takes_retired_root=false
+                echo "::notice::Base encoder $BASE_ENCODER_REF predates axiom-encode #1233; its runtime gets no retired corpus release root."
+                ;;
+              *) echo "ManifestAuditError: base encoder #1233 ancestry check failed (status $base_contains_1233)" >&2; exit 1 ;;
+            esac
+          fi
+          # retired-root-base-gate-end
           # The retired corpus release root is optional: pass it only while the
           # organization still sets it, so deleting the variable after re-signing
           # does not hand the provisioner an empty root (which it refuses).
           retired_root_args=()
-          if [ -n "${TRUST_RETIRED_CORPUS_RELEASE_ROOT:-}" ]; then
+          if [ -n "${TRUST_RETIRED_CORPUS_RELEASE_ROOT:-}" ] && [ "$base_takes_retired_root" = true ]; then
             retired_root_args=(--retired-corpus-release-root "$TRUST_RETIRED_CORPUS_RELEASE_ROOT")
           fi
           python -I /opt/axiom-dependency-integrity/check.py verify
           sudo rm -rf /opt/axiom-base-verification
+          # base-runtime-provision-start
           sudo "$(command -v python)" -I -B "$base_dependencies/axiom-encode/scripts/provision_verification_supervisor.py" \
             --destination /opt/axiom-base-verification --supervisor "$audit_root/supervisor" \
             --site-packages "$audit_root/site-packages" \
             --apply-root "$TRUST_APPLY_ROOT" --eval-root "$TRUST_EVAL_ROOT" \
             --corpus-release-root "$TRUST_CORPUS_RELEASE_ROOT" \
+            ${encoder_attestation_args[@]+"${encoder_attestation_args[@]}"} \
             ${retired_root_args[@]+"${retired_root_args[@]}"} --git "$(command -v git)"
+          # base-runtime-provision-end
           sudo chown -R root:root /opt/axiom-base-verification
           sudo chmod -R go-w /opt/axiom-base-verification
           python -I /opt/axiom-dependency-integrity/check.py verify
@@ -5085,7 +6421,7 @@ jobs:
           base_corpus_fetch() {
             # Conditional probes suppress errexit inside this function.
             python -I /opt/axiom-dependency-integrity/check.py verify || return "$?"
-            /opt/axiom-base-verification/python/bin/python${{ inputs.python-version }} -I -B -c \
+            "/opt/axiom-base-verification/python/bin/python${PYTHON_VERSION}" -I -B -c \
               'from axiom_encode.entrypoint import main; raise SystemExit(main())' "$@"
           }
           # corpus-fetch places only the artifacts that are missing and verifies
@@ -5210,11 +6546,17 @@ jobs:
         shell: bash
         env:
           VALIDATE_ROOTS: ${{ steps.resolve_roots.outputs.roots }}
-          VALIDATE_ROOTS_INPUT: ${{ inputs.validate-roots }}
+          VALIDATE_ROOTS_INPUT: ${{ needs.shards.outputs.caller-roots-mode || inputs.validate-roots }}
           REVALIDATE_SHARDS: ${{ needs.shards.outputs.revalidate-shards }}
           FULL_TARGETS: ${{ needs.shards.outputs.full-targets }}
           VALIDATION_SHARD: ${{ matrix.shard }}
           DEPENDENCY_PINS_CHANGED: ${{ needs.shards.outputs.dependency_pins_changed }}
+          CALLER_INPUTS_CHANGED: ${{ needs.shards.outputs.caller_inputs_changed }}
+          VERIFIER_SCOPE_DROP: ${{ needs.shards.outputs.verifier_scope_drop }}
+          VERIFIER_SCOPE_ADD: ${{ needs.shards.outputs.verifier_scope_add }}
+          DRIFT_TARGETS: ${{ inputs.drift-targets }}
+          DRIFT_TARGETS_VALID: ${{ needs.shards.outputs.drift-targets-valid }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
 
@@ -5353,8 +6695,26 @@ jobs:
             if [ "$DEPENDENCY_PINS_CHANGED" = "true" ]; then
               mode="full-toolchain-bump"
             fi
+            # Encoder-main verifier scope (axiom-encode#2093): drop a
+            # floor-only or waiver-digest-only toolchain path, and add the
+            # modules whose waiver records changed.
+            python3 -I -c 'import json, os; [print(p) for p in json.loads(os.environ.get("VERIFIER_SCOPE_DROP") or "[]")]' > "$RUNNER_TEMP/verifier-scope-drop.txt"
+            python3 -I -c 'import json, os; [print(p) for p in json.loads(os.environ.get("VERIFIER_SCOPE_ADD") or "[]")]' > "$RUNNER_TEMP/verifier-scope-add.txt"
+            mapfile -t verifier_scope_drop < "$RUNNER_TEMP/verifier-scope-drop.txt"
+            mapfile -t verifier_scope_add < "$RUNNER_TEMP/verifier-scope-add.txt"
+            if [ "${#verifier_scope_add[@]}" -gt 0 ]; then
+              if [ "$mode" = "changed" ]; then
+                mode="changed-waiver-ledger"
+              fi
+              all_changed_paths+=("${verifier_scope_add[@]}")
+            fi
             # Preserve zero iterations for empty diffs, including on Bash 3.
             for path in ${all_changed_paths[@]+"${all_changed_paths[@]}"}; do
+              for dropped in ${verifier_scope_drop[@]+"${verifier_scope_drop[@]}"}; do
+                if [ "$path" = "$dropped" ]; then
+                  continue 2
+                fi
+              done
               case "$path" in
                 .axiom/toolchain.toml)
                   if [ "$(classify_toolchain_change)" = "corpus-only" ]; then
@@ -5369,7 +6729,13 @@ jobs:
               esac
             done
 
-            if [ "$mode" = "full-toolchain-bump" ]; then
+            # Apply caller input changes after path classification so a
+            # corpus-only or waiver-ledger change cannot narrow their scope.
+            if [ "${CALLER_INPUTS_CHANGED:-false}" = "true" ] && [ "$mode" != "full-toolchain-bump" ]; then
+              mode="full-caller-inputs"
+            fi
+
+            if [ "$mode" = "full-toolchain-bump" ] || [ "$mode" = "full-caller-inputs" ]; then
               add_all_rulespec_targets
             elif [ "${FULL_TARGETS:-false}" = "true" ]; then
               mode="full-selection-fallback"
@@ -5387,6 +6753,55 @@ jobs:
                   esac
                 done
               done
+            fi
+          elif { [ "${EVENT_NAME:-}" = "schedule" ] || [ "${EVENT_NAME:-}" = "workflow_dispatch" ]; } \
+              && [ -n "${DRIFT_TARGETS:-}" ] \
+              && [ "${FULL_TARGETS:-false}" != "true" ]; then
+            # Scoped drift run (axiom-encode#2094). Check the list again here:
+            # an invalid list must give a full run, never a partial one.
+            drift_list="$RUNNER_TEMP/drift-targets.txt"
+            # The shard selector is the one validator (shard membership and
+            # path shape); this step re-checks the shape and requires its
+            # verdict, so an invalid list never yields a partial run.
+            if [ "${DRIFT_TARGETS_VALID:-false}" = "true" ] && python3 -I - "$drift_list" <<'PY'
+          import json
+          import os
+          import sys
+
+          try:
+              targets = json.loads(os.environ["DRIFT_TARGETS"])
+          except ValueError:
+              raise SystemExit(1)
+          if not isinstance(targets, list) or not targets or len(targets) > 20000:
+              raise SystemExit(1)
+          # A listed module that does not exist gives a full run, never a
+          # leg that is green with zero files.
+          if any(not os.path.isfile(path) for path in targets if isinstance(path, str)):
+              raise SystemExit(1)
+          for path in targets:
+              parts = path.split("/") if isinstance(path, str) else []
+              if (len(parts) < 3 or path.startswith("/") or "\\" in path
+                      or any(ord(char) < 32 or ord(char) == 127 for char in path)
+                      or any(part in {"", ".", ".."} for part in parts)
+                      or not path.endswith((".yaml", ".yml"))):
+                  raise SystemExit(1)
+          with open(sys.argv[1], "w", encoding="utf-8") as handle:
+              handle.write("".join(path + "\n" for path in targets))
+          PY
+            then
+              mode="drift-targets"
+              while IFS= read -r path; do
+                for root in $VALIDATE_ROOTS; do
+                  case "$path" in
+                    "$root"/*)
+                      add_rulespec_target "$path"
+                      ;;
+                  esac
+                done
+              done < "$drift_list"
+            else
+              mode="full-drift-fallback"
+              add_all_rulespec_targets
             fi
           else
             add_all_rulespec_targets
@@ -5408,11 +6823,280 @@ jobs:
           echo "RuleSpec companion tests selected:"
           sed 's/^/- /' "$test_file_list" || true
 
+      - name: Record the encoder-main verifier
+        # Its own step, so the record and the floor-ancestry proof exist also
+        # when the generated guard is off (axiom-encode#2093).
+        if: ${{ needs.shards.outputs.encoder_verifier == 'main' && matrix.shard == needs.shards.outputs.first }}
+        shell: bash
+        env:
+          PRODUCER_FLOOR: ${{ needs.shards.outputs.axiom_encode_ref }}
+        run: |
+          set -euo pipefail
+          unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
+          if [[ ! "$PRODUCER_FLOOR" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "EncoderMainVerifier: the producer floor must be an exact commit" >&2
+            exit 1
+          fi
+          python -I /opt/axiom-dependency-integrity/check.py verify
+          /opt/axiom-verification/axiom-encode-signing-supervisor \
+            --trusted-signing-roots /opt/axiom-verification/signing-trust-roots.json \
+            --trusted-python-runtime-root /opt/axiom-verification/python \
+            --trusted-python-import-root /opt/axiom-verification/python/lib/python${{ inputs.python-version }}/site-packages \
+            --trusted-python-package-root /opt/axiom-verification/python/lib/python${{ inputs.python-version }}/site-packages/axiom_encode \
+            -- /opt/axiom-verification/axiom-encode verifier-identity \
+            --expected-encoder-checkout "$AXIOM_DEPENDENCY_ROOT/axiom-encode" \
+            --encoder-producer-floor "$PRODUCER_FLOOR" > "$RUNNER_TEMP/verifier-identity.json"
+          {
+            echo "### Encoder verifier"
+            echo
+            echo '```json'
+            cat "$RUNNER_TEMP/verifier-identity.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Stage the carry base-release placement
+        if: ${{ inputs.run-generated-guard && matrix.shard == needs.shards.outputs.first }}
+        shell: bash
+        # The corpus attestation carry (axiom-encode corpus_attestation_carry.py)
+        # reads the protected base's release A from the head guard's corpus
+        # root. "Reject manual RuleSpec changes" places A's release object and
+        # A-only provisions files there before the head guard and removes them
+        # after it. A separate file because one step script has a size limit.
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/carry-base-release-placement.py" <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import shutil
+          import sys
+          import tomllib
+          from pathlib import Path, PurePosixPath
+
+          # Corpus attestation carry (axiom-encode corpus_attestation_carry.py) reads
+          # the protected base's corpus release A from the head guard's corpus root:
+          # releases/<A>/<sha>.json and A's provisions files. The head corpus holds
+          # only the pinned release B, so without this placement the carry is never
+          # active in CI. This places A's release object and A-only provisions files
+          # from the protected-base corpus (already fetched, content-addressed and
+          # placed by "Prepare protected-base manifest audit") and records exactly what
+          # it created so that "remove" takes it away after the head guard.
+          #
+          # It never overwrites: a path that exists in the head corpus must already
+          # hold the same bytes, or the placement refuses. It authenticates nothing;
+          # the encoder verifies A's signature and every artifact digest itself.
+
+          SWITCH_KEY = "corpus_attestation_carry"
+          SWITCH_ON = "verified-carry"
+          PROVISIONS_PREFIX = "data/corpus/provisions/"
+          MAX_OBJECT_BYTES = 128 * 1024 * 1024
+
+
+          def refuse(reason):
+              raise SystemExit("CarryBaseReleasePlacement: " + reason)
+
+
+          def sha256_file(path):
+              digest = hashlib.sha256()
+              with open(path, "rb") as handle:
+                  for block in iter(lambda: handle.read(1 << 20), b""):
+                      digest.update(block)
+              return digest.hexdigest()
+
+
+          def regular_file(root, relative):
+              """root / relative when it is a regular file reached without symlinks."""
+              current = root
+              for part in PurePosixPath(relative).parts:
+                  current = current / part
+                  if current.is_symlink():
+                      refuse(f"symlink on the path {relative}")
+              if not current.is_file():
+                  return None
+              return current
+
+
+          def safe_relative(path):
+              if not isinstance(path, str) or not path or path.startswith("/") or "\\" in path:
+                  refuse(f"invalid artifact path {path!r}")
+              parts = PurePosixPath(path).parts
+              if any(part in ("", ".", "..") for part in parts):
+                  refuse(f"invalid artifact path {path!r}")
+              return path
+
+
+          def read_toml(path):
+              if path.is_symlink() or not path.is_file():
+                  return None
+              try:
+                  return tomllib.loads(path.read_text(encoding="utf-8"))
+              except (OSError, ValueError):
+                  refuse(f"cannot read {path.name}")
+
+
+          def release_pin(rules):
+              table = (read_toml(rules / ".axiom/toolchain.toml") or {}).get("toolchain", {})
+              name = table.get("axiom_corpus_release")
+              sha = table.get("axiom_corpus_release_content_sha256")
+              if not isinstance(name, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) is None:
+                  refuse("invalid corpus release name")
+              if not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{64}", sha) is None:
+                  refuse("invalid corpus release content sha256")
+              return name, sha
+
+
+          def make_parents(head_corpus, relative, created_dirs):
+              current = head_corpus
+              for part in PurePosixPath(relative).parts[:-1]:
+                  current = current / part
+                  if current.is_symlink():
+                      refuse(f"symlink on the path {relative}")
+                  if not current.exists():
+                      current.mkdir()
+                      created_dirs.append(str(current.relative_to(head_corpus)))
+                  elif not current.is_dir():
+                      refuse(f"not a directory on the path {relative}")
+
+
+          def place_file(source, head_corpus, relative, expected_sha, placed, created_dirs):
+              existing = regular_file(head_corpus, relative)
+              if existing is not None:
+                  if sha256_file(existing) != expected_sha:
+                      refuse(f"{relative} exists in the head corpus with other bytes")
+                  return
+              if (head_corpus / relative).exists():
+                  refuse(f"{relative} exists in the head corpus and is not a regular file")
+              make_parents(head_corpus, relative, created_dirs)
+              destination = head_corpus / relative
+              with open(source, "rb") as reader, open(destination, "xb") as writer:
+                  shutil.copyfileobj(reader, writer)
+              if sha256_file(destination) != expected_sha:
+                  destination.unlink()
+                  refuse(f"{relative} changed while it was copied")
+              placed.append({"path": relative, "sha256": expected_sha})
+
+
+          def place(base_rules, head_rules, base_corpus, head_corpus, record):
+              result = {"placed": [], "created_dirs": [], "reason": ""}
+
+              def finish(reason):
+                  result["reason"] = reason
+                  record.write_text(json.dumps(result, sort_keys=True) + "\n")
+                  print("Carry base-release placement: " + reason)
+
+              switch = (read_toml(base_rules / ".axiom/workflow-toolchain.toml") or {}).get(
+                  "workflow_toolchain", {}
+              ).get(SWITCH_KEY)
+              if switch != SWITCH_ON:
+                  return finish("the protected base does not turn the carry on; nothing placed")
+              base_release = release_pin(base_rules)
+              head_release = release_pin(head_rules)
+              if base_release == head_release:
+                  return finish("the change does not move the corpus pin; nothing placed")
+              name, sha = base_release
+              object_relative = f"releases/{name}/{sha}.json"
+              source = regular_file(base_corpus, object_relative)
+              if source is None:
+                  refuse("the protected-base corpus holds no release object for the base pin")
+              if source.stat().st_size > MAX_OBJECT_BYTES:
+                  refuse("the base release object is too large")
+              raw = source.read_bytes()
+              try:
+                  release = json.loads(raw)
+              except ValueError:
+                  refuse("the base release object is not JSON")
+              if not isinstance(release, dict) or not isinstance(release.get("content"), dict):
+                  refuse("the base release object has no content")
+              canonical = json.dumps(
+                  release["content"], sort_keys=True, separators=(",", ":"), ensure_ascii=True
+              ).encode()
+              if (
+                  release.get("release") != name
+                  or release.get("content_sha256") != sha
+                  or hashlib.sha256(canonical).hexdigest() != sha
+              ):
+                  refuse("the base release object does not match the base pin")
+              artifacts = release["content"].get("artifacts")
+              if not isinstance(artifacts, list):
+                  refuse("the base release object lists no artifacts")
+              placed, created_dirs = result["placed"], result["created_dirs"]
+              try:
+                  place_file(source, head_corpus, object_relative, hashlib.sha256(raw).hexdigest(), placed, created_dirs)
+                  missing = 0
+                  for artifact in artifacts:
+                      if not isinstance(artifact, dict) or artifact.get("artifact_class") != "provisions":
+                          continue
+                      relative = safe_relative(artifact.get("path"))
+                      if not relative.startswith(PROVISIONS_PREFIX):
+                          refuse(f"provisions artifact outside {PROVISIONS_PREFIX}: {relative}")
+                      expected = artifact.get("sha256")
+                      if not isinstance(expected, str) or re.fullmatch(r"[0-9a-f]{64}", expected) is None:
+                          refuse(f"invalid sha256 for {relative}")
+                      base_file = regular_file(base_corpus, relative)
+                      if base_file is None:
+                          # Not placed in the base corpus: the carry then cannot
+                          # resolve it and refuses those manifests itself.
+                          missing += 1
+                          continue
+                      if sha256_file(base_file) != expected:
+                          refuse(f"{relative} in the protected-base corpus does not match release {name}")
+                      place_file(base_file, head_corpus, relative, expected, placed, created_dirs)
+              except BaseException:
+                  record.write_text(json.dumps(result, sort_keys=True) + "\n")
+                  raise
+              if placed:
+                  # Tells the step that the head corpus changed (integrity refresh).
+                  Path(str(record) + ".placed").write_text("")
+              finish(
+                  f"placed release {name} and {len(placed) - 1 if placed else 0} provisions file(s) "
+                  f"absent from the head corpus; {missing} base artifact(s) not available"
+              )
+
+
+          def remove(head_corpus, record):
+              if record.is_symlink() or not record.is_file():
+                  return
+              data = json.loads(record.read_text())
+              for item in reversed(data.get("placed", [])):
+                  relative = safe_relative(item["path"])
+                  path = regular_file(head_corpus, relative)
+                  if path is None:
+                      continue
+                  if sha256_file(path) != item["sha256"]:
+                      refuse(f"{relative} changed after placement")
+                  path.unlink()
+              for relative in reversed(data.get("created_dirs", [])):
+                  path = head_corpus / safe_relative(relative)
+                  if path.is_dir() and not path.is_symlink() and not any(path.iterdir()):
+                      path.rmdir()
+              record.unlink()
+              flag = Path(str(record) + ".placed")
+              if flag.is_file() and not flag.is_symlink():
+                  flag.unlink()
+              print(f"Carry base-release placement: removed {len(data.get('placed', []))} placed file(s)")
+
+
+          if __name__ == "__main__":
+              action = sys.argv[1] if len(sys.argv) > 1 else ""
+              if action == "place" and len(sys.argv) == 7:
+                  place(*(Path(arg) for arg in sys.argv[2:6]), Path(sys.argv[6]))
+              elif action == "remove" and len(sys.argv) == 4:
+                  remove(Path(sys.argv[2]), Path(sys.argv[3]))
+              else:
+                  refuse("usage: place BASE_RULES HEAD_RULES BASE_CORPUS HEAD_CORPUS RECORD | remove HEAD_CORPUS RECORD")
+          PY
       - name: Reject manual RuleSpec changes
         if: ${{ inputs.run-generated-guard && matrix.shard == needs.shards.outputs.first }}
         shell: bash
         env:
+          ENCODER_VERIFIER: ${{ needs.shards.outputs.encoder_verifier }}
+          ENCODER_FLOOR_ONLY: ${{ needs.shards.outputs.encoder_floor_only }}
+          ENCODER_FLOOR_CHANGED: ${{ needs.shards.outputs.encoder_floor_changed }}
+          PRODUCER_FLOOR: ${{ needs.shards.outputs.axiom_encode_ref }}
           DEPENDENCY_PINS_CHANGED: ${{ needs.shards.outputs.dependency_pins_changed }}
+          BASE_ENCODER_REF: ${{ needs.shards.outputs.base_axiom_encode_ref }}
+          HEAD_ENCODER_REF: ${{ needs.shards.outputs.verifier_encode_ref }}
           # Unsupported events retain each gate's original comparison base.
           EFFECTIVE_BASE: ${{ (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && steps.rollback_rewind.outputs.effective_base || '' }}
         run: |
@@ -5434,7 +7118,7 @@ jobs:
             # its exact commit here. Checkout uses fetch-depth: 0.
             base_ref="$(git rev-parse --verify 'HEAD~1^{commit}')"
           fi
-          if [[ ! "$base_ref" =~ ^[0-9a-f]{40}$ ]]; then
+          if [[ ! "$base_ref" =~ ^[0-9a-f]{40}$ ]] || [ "$base_ref" = "0000000000000000000000000000000000000000" ]; then
             echo "GeneratedGuardBaseRef: base ref must be an exact 40-hex commit, got '$base_ref'" >&2
             exit 1
           fi
@@ -5450,9 +7134,47 @@ jobs:
           fi
           # generated-guard-base-ref-end
 
+          # encoder-main-verifier-guard-start
+          # With the encoder-main verifier, the head runtime admits producers
+          # by the repository's axiom_encode_ref as a floor (axiom-encode#2095).
+          # A floor-only change checks every manifest against the new floor
+          # (--all), so moving the floor revokes the producers below it.
+          # Base runtimes keep their own admission rules.
+          head_floor_args=()
+          if [ "${ENCODER_VERIFIER:-pinned}" = "main" ]; then
+            if [[ ! "$PRODUCER_FLOOR" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "EncoderMainVerifier: the producer floor must be an exact commit" >&2
+              exit 1
+            fi
+            head_floor_args=(--encoder-producer-floor "$PRODUCER_FLOOR")
+            if [ "${ENCODER_FLOOR_ONLY:-false}" = "true" ] || [ "${ENCODER_FLOOR_CHANGED:-false}" = "true" ]; then
+              # The floor only moves forward on first-parent main: lowering
+              # it would re-admit revoked producers (axiom-encode#2095). This
+              # holds for a floor-only change, a floor move beside other pins
+              # (a full dependency bump), and a switch from pinned to main.
+              # This check runs with the generated guard only; without the
+              # guard the floor enforces nothing (scoping is off then).
+              encoder_history="$AXIOM_DEPENDENCY_ROOT/axiom-encode"
+              # Capture first: `rev-list | grep -q` would end in SIGPIPE under
+              # pipefail on a long history and reject every valid floor.
+              first_parent_main="$(git -C "$encoder_history" rev-list --first-parent refs/remotes/origin/main)"
+              if [[ ! "$BASE_ENCODER_REF" =~ ^[0-9a-f]{40}$ ]] \
+                  || ! grep -qxF -- "$PRODUCER_FLOOR" <<< "$first_parent_main" \
+                  || ! git -C "$encoder_history" merge-base --is-ancestor "$BASE_ENCODER_REF" "$PRODUCER_FLOOR"; then
+                echo "EncoderMainVerifier: a floor change must move axiom_encode_ref forward on first-parent main (base $BASE_ENCODER_REF, new $PRODUCER_FLOOR)" >&2
+                exit 1
+              fi
+            fi
+          fi
+          # encoder-main-verifier-guard-end
+
           run_generated_guard() {
             local runtime="$1" repo="$2" dependencies="$3" head="$4"
             shift 4
+            local floor_args=()
+            if [ "$runtime" = /opt/axiom-verification ]; then
+              floor_args=(${head_floor_args[@]+"${head_floor_args[@]}"})
+            fi
             # Audit status capture suppresses Bash errexit inside this function.
             # Return explicitly so a failed integrity check cannot run the CLI.
             python -I /opt/axiom-dependency-integrity/check.py verify || return "$?"
@@ -5464,21 +7186,176 @@ jobs:
               -- "$runtime/axiom-encode" guard-generated \
               --repo "$repo" --base-ref "$base_ref" --head-ref "$head" \
               --corpus-path "$dependencies/axiom-corpus" \
-              --expected-encoder-checkout "$dependencies/axiom-encode" "$@"
+              --expected-encoder-checkout "$dependencies/axiom-encode" \
+              ${floor_args[@]+"${floor_args[@]}"} "$@"
           }
-          if [ "$DEPENDENCY_PINS_CHANGED" != "true" ]; then
+          if [ "$DEPENDENCY_PINS_CHANGED" != "true" ] && [ "${ENCODER_FLOOR_ONLY:-false}" != "true" ]; then
             run_generated_guard /opt/axiom-verification "$GITHUB_WORKSPACE" "$AXIOM_DEPENDENCY_ROOT" "$GITHUB_SHA"
             exit 0
           fi
+
+          # encoder-floor-ratchet-start
+          # A floor-only change (encoder-main mode, configuration only)
+          # checks every manifest (--all) with the head verifier, once at the
+          # base floor and once at the new floor. Only issues new at the new
+          # floor fail: moving the floor revokes the producers below it, and
+          # the repository's standing issues stay inherited.
+          if [ "${ENCODER_FLOOR_ONLY:-false}" = "true" ]; then
+            if [[ ! "$BASE_ENCODER_REF" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "EncoderMainVerifier: the base floor must be an exact commit" >&2
+              exit 1
+            fi
+            # The ordinary guard of the pull request's own changes must pass
+            # at the new floor: the ratchet below compares two runs of the
+            # same tree, so it cannot see issues that do not depend on the
+            # floor.
+            run_generated_guard /opt/axiom-verification "$GITHUB_WORKSPACE" "$AXIOM_DEPENDENCY_ROOT" "$GITHUB_SHA"
+            new_floor_args=("${head_floor_args[@]}")
+            head_floor_args=(--encoder-producer-floor "$BASE_ENCODER_REF")
+            base_status=0
+            run_generated_guard /opt/axiom-verification "$GITHUB_WORKSPACE" "$AXIOM_DEPENDENCY_ROOT" "$GITHUB_SHA" --all --json \
+              > "$RUNNER_TEMP/generated-guard-base.json" || base_status=$?
+            head_floor_args=("${new_floor_args[@]}")
+            BASE_RULESPEC_ROOT="$GITHUB_WORKSPACE"
+            BASE_DEPENDENCY_ROOT="$AXIOM_DEPENDENCY_ROOT"
+          else
+
+          # pre1883-bridge-gate-start
+          pre1883_base_bridge=false
+          if [ "$DEPENDENCY_PINS_CHANGED" = "true" ]; then
+            # axiom-encode #1859 (630aa739) added the guard's encoder Git
+            # metadata check, and #1883 (b5e85ab4) made it call the trusted
+            # Git wrapper with -C first. Only a base encoder between them needs
+            # the bridge.
+            base_contains_1859=0
+            git -C "$BASE_DEPENDENCY_ROOT/axiom-encode" merge-base --is-ancestor \
+              630aa73931e5aa87c51d25fe448e38dbcfaed50f "$BASE_ENCODER_REF" || base_contains_1859=$?
+            case "$base_contains_1859" in
+              0|1) ;;
+              *) echo "ManifestAuditError: base encoder ancestry check failed (status $base_contains_1859)" >&2; exit 1 ;;
+            esac
+            base_contains_1883=0
+            git -C "$BASE_DEPENDENCY_ROOT/axiom-encode" merge-base --is-ancestor \
+              b5e85ab4135be6ed4acaf2b2cd2b783648af2f6e "$BASE_ENCODER_REF" || base_contains_1883=$?
+            case "$base_contains_1883" in
+              0|1) ;;
+              *) echo "ManifestAuditError: base encoder ancestry check failed (status $base_contains_1883)" >&2; exit 1 ;;
+            esac
+            head_contains_1883=0
+            git -C "$AXIOM_DEPENDENCY_ROOT/axiom-encode" merge-base --is-ancestor \
+              b5e85ab4135be6ed4acaf2b2cd2b783648af2f6e "$HEAD_ENCODER_REF" || head_contains_1883=$?
+            case "$head_contains_1883" in
+              0|1) ;;
+              *) echo "ManifestAuditError: head encoder ancestry check failed (status $head_contains_1883)" >&2; exit 1 ;;
+            esac
+            if [ "$base_contains_1859" = 0 ] && [ "$base_contains_1883" = 1 ] && [ "$head_contains_1883" = 0 ]; then
+              pre1883_base_bridge=true
+            fi
+          fi
+          # pre1883-bridge-gate-end
 
           # Audit each revision with its own encoder and corpus. Only exact
           # issue identities newly present at head block adoption or a pin update.
           base_status=0
           run_generated_guard /opt/axiom-base-verification "$BASE_RULESPEC_ROOT" "$BASE_DEPENDENCY_ROOT" "$base_ref" --all --json \
             > "$RUNNER_TEMP/generated-guard-base.json" || base_status=$?
+          # Pre-#1883 encoders send global git options to a trusted wrapper
+          # that rejects them before loading any manifests. Only this exact
+          # failure may retry with the provisioner-verified runtime identity.
+          bridge_status=1
+          if [ "$pre1883_base_bridge" = true ] && [ "$base_status" = 1 ]; then
+            bridge_status=0
+            python -I - "$RUNNER_TEMP/generated-guard-base.json" <<'PYBASEBRIDGE' || bridge_status=$?
+          import json
+          from pathlib import Path
+          import sys
+
+          try:
+              payload = json.loads(Path(sys.argv[1]).read_bytes())
+          except (OSError, ValueError):
+              raise SystemExit(1)  # The unchanged ratchet validates this result.
+          expected = "Cannot verify the running pinned encoder identity: encoder Git metadata is unavailable: git rev-parse failed"
+          raise SystemExit(0 if isinstance(payload, dict) and payload.get("passed") is False
+                           and payload.get("issues") == [expected] else 1)
+          PYBASEBRIDGE
+            case "$bridge_status" in
+              0|1) ;;
+              *) echo "ManifestAuditError: base bridge predicate failed (status $bridge_status)" >&2; exit 1 ;;
+            esac
+          fi
+          if [ "$bridge_status" = 0 ]; then
+            # Keep run_generated_guard (ordinary and head execution) unchanged.
+            # The base retry changes only the explicit checkout identity flag.
+            run_base_attested_guard() {
+              local runtime="$1" repo="$2" dependencies="$3" head="$4"
+              shift 4
+              python -I /opt/axiom-dependency-integrity/check.py verify || return "$?"
+              "$runtime/axiom-encode-signing-supervisor" \
+                --trusted-signing-roots "$runtime/signing-trust-roots.json" \
+                --trusted-python-runtime-root "$runtime/python" \
+                --trusted-python-import-root "$runtime/python/lib/python${{ inputs.python-version }}/site-packages" \
+                --trusted-python-package-root "$runtime/python/lib/python${{ inputs.python-version }}/site-packages/axiom_encode" \
+                -- "$runtime/axiom-encode" guard-generated \
+                --repo "$repo" --base-ref "$base_ref" --head-ref "$head" \
+                --corpus-path "$dependencies/axiom-corpus" "$@"
+            }
+            echo "Base manifest audit used the pre-#1883 attestation bridge: the old trusted git wrapper rejects the guard's global git options."
+            base_status=0
+            run_base_attested_guard /opt/axiom-base-verification "$BASE_RULESPEC_ROOT" "$BASE_DEPENDENCY_ROOT" "$base_ref" --all --json \
+              > "$RUNNER_TEMP/generated-guard-base.json" || base_status=$?
+            python -I - "$RUNNER_TEMP/generated-guard-base.json" <<'PYBRIDGEIDENTITY'
+          import json
+          from pathlib import Path
+          import sys
+
+          try:
+              payload = json.loads(Path(sys.argv[1]).read_bytes())
+          except (OSError, ValueError):
+              raise SystemExit("ManifestAuditError: bridged base guard must return valid JSON")
+          # The unchanged issue_set below validates the complete JSON/status
+          # contract. Identity failures must never become inherited issue keys.
+          # The encoder words them these two ways, and a bad runtime attestation
+          # reaches the run-level form through identity resolution. Ordinary
+          # issues can name identity or attestation, in a filename or a field.
+          RUN_LEVEL = "Cannot verify the running pinned encoder identity:"
+          MANIFEST_LEVEL = " cannot verify pinned encoder identity:"
+          if isinstance(payload, dict) and isinstance(payload.get("issues"), list):
+              if any(isinstance(issue, str) and (issue.startswith(RUN_LEVEL) or MANIFEST_LEVEL in issue)
+                     for issue in payload["issues"]):
+                  raise SystemExit("ManifestAuditError: bridged base guard still reports an identity or attestation failure")
+          PYBRIDGEIDENTITY
+          fi
+          fi
+          # encoder-floor-ratchet-end
+          # carry-base-release-placement-start
+          # A pin change can be admitted by the corpus attestation carry only
+          # when the head guard sees the protected base's release A. Place it
+          # (no-op unless the protected base turns the carry on and the corpus
+          # pin moves), run the head guard, then remove exactly what was placed.
+          # A floor-only change compares the PR workspace with itself
+          # (BASE_RULESPEC_ROOT is the workspace), so the switch would be read
+          # from the head: never place then.
+          carry_record="$RUNNER_TEMP/carry-base-release-placed.json"
+          if [ "${ENCODER_FLOOR_ONLY:-false}" != "true" ]; then
+            python -I "$RUNNER_TEMP/carry-base-release-placement.py" place \
+              "$BASE_RULESPEC_ROOT" "$GITHUB_WORKSPACE" \
+              "$BASE_DEPENDENCY_ROOT/axiom-corpus" "$AXIOM_DEPENDENCY_ROOT/axiom-corpus" "$carry_record"
+            # Refresh the integrity record only when the head corpus changed.
+            if [ -f "$carry_record.placed" ]; then
+              sudo "$(command -v python)" -I /opt/axiom-dependency-integrity/check.py refresh-corpus
+            fi
+          fi
+          # carry-base-release-placement-end
           head_status=0
           run_generated_guard /opt/axiom-verification "$GITHUB_WORKSPACE" "$AXIOM_DEPENDENCY_ROOT" "$GITHUB_SHA" --all --json \
             > "$RUNNER_TEMP/generated-guard-head.json" || head_status=$?
+          # carry-base-release-removal-start
+          if [ -f "$carry_record.placed" ]; then
+            python -I "$RUNNER_TEMP/carry-base-release-placement.py" remove \
+              "$AXIOM_DEPENDENCY_ROOT/axiom-corpus" "$carry_record"
+            sudo "$(command -v python)" -I /opt/axiom-dependency-integrity/check.py refresh-corpus
+          fi
+          # carry-base-release-removal-end
           python -I - "$RUNNER_TEMP/generated-guard-base.json" "$base_status" \
             "$RUNNER_TEMP/generated-guard-head.json" "$head_status" \
             "$BASE_RULESPEC_ROOT" "$GITHUB_WORKSPACE" "$BASE_DEPENDENCY_ROOT" "$AXIOM_DEPENDENCY_ROOT" <<'PYRATCHET'
@@ -5635,11 +7512,24 @@ jobs:
               > "$log_path" 2>&1
           }
 
+          # One result line per chunk, after its log (axiom-encode#2094): the
+          # drift report needs it because the validator prints no failure
+          # summary for a one-file chunk or after a crash.
+          chunk_result() {
+            local count="$1" chunk_status="$2" single="-"
+            if [ "$count" -eq 1 ]; then
+              single="$3"
+            fi
+            printf 'RULESPEC_VALIDATION_CHUNK files=%s status=%s single=%s\n' "$count" "$chunk_status" "$single"
+          }
+
           if [ "$worker_count" -eq 1 ]; then
             log_path="$RUNNER_TEMP/rulespec-validation-0.log"
             status=0
             run_validation "$log_path" "${selected[@]}" || status=$?
             cat "$log_path"
+            chunk_result "${#selected[@]}" "$status" "${selected[0]:-}"
+            echo "RULESPEC_VALIDATION_CHUNKS total=1"
             exit "$status"
           fi
 
@@ -5664,14 +7554,21 @@ jobs:
           done
 
           status=0
+          statuses=()
           for pid in "${pids[@]}"; do
-            if ! wait "$pid"; then
+            chunk_status=0
+            wait "$pid" || chunk_status=$?
+            statuses+=("$chunk_status")
+            if [ "$chunk_status" -ne 0 ]; then
               status=1
             fi
           done
-          for log_path in "${logs[@]}"; do
-            cat "$log_path"
+          for ((worker = 0; worker < worker_count; worker++)); do
+            cat "${logs[$worker]}"
+            mapfile -t chunk < "$chunk_dir/$worker.txt"
+            chunk_result "${#chunk[@]}" "${statuses[$worker]}" "${chunk[0]:-}"
           done
+          echo "RULESPEC_VALIDATION_CHUNKS total=$worker_count"
           exit "$status"
 
       - name: Execute RuleSpec companion tests
@@ -5819,8 +7716,8 @@ jobs:
         if: ${{ inputs.run-money-atom-check && matrix.shard == needs.shards.outputs.first }}
         shell: bash
         env:
-          VALIDATE_ROOTS: ${{ needs.shards.outputs.roots }}
-          VALIDATE_ROOTS_INPUT: ${{ inputs.validate-roots }}
+          VALIDATE_ROOTS: ${{ needs.shards.outputs.caller-validation-roots || needs.shards.outputs.roots }}
+          VALIDATE_ROOTS_INPUT: ${{ needs.shards.outputs.caller-roots-mode || inputs.validate-roots }}
         run: |
           set -euo pipefail
           unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
@@ -5883,23 +7780,33 @@ jobs:
             "${ratchet_args[@]}"
 
       - name: Validate PolicyEngine oracle coverage classification
-        if: ${{ github.event_name != 'pull_request' || steps.validation_targets.outputs.mode == 'full-toolchain-bump' }}
+        if: ${{ github.event_name != 'pull_request' || steps.validation_targets.outputs.mode == 'full-toolchain-bump' || steps.validation_targets.outputs.mode == 'full-caller-inputs' }}
         shell: bash
+        env:
+          ORACLE_COVERAGE_FAIL_ON_EMPTY: ${{ inputs.oracle-coverage-fail-on-empty }}
         run: |
           set -euo pipefail
           unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
           python -I /opt/axiom-dependency-integrity/check.py verify
+          # An empty report passes unless the caller opts in
+          # (TheAxiomFoundation/axiom-oracles#712).
+          if [ "$ORACLE_COVERAGE_FAIL_ON_EMPTY" = "true" ]; then
+            set -- --fail-on-empty
+          else
+            set --
+          fi
           axiom-encode oracle-coverage \
             --root "$GITHUB_WORKSPACE" \
             --fail-on-unmapped \
             --fail-on-untested-comparable \
+            "$@" \
             --limit 50
 
       # The startup stage was released before validation. Reserve a fresh one
       # the same way (mktemp creates it exclusively) instead of letting
       # checkout recreate the released path.
       - name: Reserve oracle coverage staging directory
-        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' }}
+        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' && steps.validation_targets.outputs.mode != 'full-caller-inputs' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -5907,16 +7814,16 @@ jobs:
           printf 'AXIOM_DEPENDENCY_STAGE=%s\n' "${stage#"$GITHUB_WORKSPACE/"}" >> "$GITHUB_ENV"
 
       - name: Checkout changed-file oracle coverage classifier
-        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' }}
+        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' && steps.validation_targets.outputs.mode != 'full-caller-inputs' }}
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: TheAxiomFoundation/axiom-encode
-          ref: ${{ needs.shards.outputs.axiom_encode_ref }}
+          ref: ${{ needs.shards.outputs.verifier_encode_ref }}
           path: ${{ env.AXIOM_DEPENDENCY_STAGE }}/axiom-encode-oracle-coverage
           persist-credentials: false
 
       - name: Relocate dependency axiom-encode-oracle-coverage
-        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' }}
+        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' && steps.validation_targets.outputs.mode != 'full-caller-inputs' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -5929,7 +7836,7 @@ jobs:
           mv "$source" "$destination"
 
       - name: Release oracle coverage staging directory
-        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' }}
+        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' && steps.validation_targets.outputs.mode != 'full-caller-inputs' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -5942,7 +7849,7 @@ jobs:
           rmdir "$stage"
 
       - name: Install changed-file oracle coverage classifier
-        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' }}
+        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' && steps.validation_targets.outputs.mode != 'full-caller-inputs' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -5992,7 +7899,7 @@ jobs:
           python -I /opt/axiom-dependency-integrity/check.py verify
 
       - name: Validate changed PolicyEngine oracle coverage classification
-        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' }}
+        if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' && steps.validation_targets.outputs.mode != 'full-caller-inputs' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -6087,3 +7994,302 @@ jobs:
             exit 1
           fi
           echo "Validation matrix passed."
+
+  waiver-shadow:
+    permissions:
+      contents: read
+    # Report-only collector of the incremental waiver audit shadow
+    # (axiom-encode#2329, docs/validation-waiver-audit-scope.md). It is not
+    # part of `validate / validate`; a caller makes it gate only by adding
+    # `validate / waiver shadow` to its required checks. It requires exactly
+    # one record per matrix partition, bound to the leg's own inputs.
+    #   unsafe (fails): incremental_missed, inconclusive, any other verdict,
+    #     an unbound or malformed record, a duplicate, a foreign artifact;
+    #   missing (fails): a leg that was audited (validate succeeded) but has
+    #     no record, e.g. a failed upload;
+    #   incomplete (warning only): legs without a record while the validation
+    #     matrix itself failed; the required check is already red there;
+    #   off (notice, passes): every leg says its verifier has no shadow
+    #     option, and that verifier is pinned and older than 0.2.2395.
+    # It prints one `WAIVER_SHADOW_TALLY {json}` line for
+    # scripts/waiver_shadow_tally.py.
+    name: waiver shadow
+    needs: [shards, validate]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.shards.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download incremental waiver shadow records
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: waiver-shadow-*
+          path: ${{ runner.temp }}/waiver-shadow
+
+      - name: Check incremental waiver shadow records
+        shell: bash
+        env:
+          SHADOW_ROOT: ${{ runner.temp }}/waiver-shadow
+          SHADOW_MATRIX: ${{ needs.shards.outputs.matrix }}
+          SHADOW_HEAD: ${{ github.sha }}
+          SHADOW_VALIDATE_RESULT: ${{ needs.validate.result }}
+          SHADOW_WORKFLOWS_CHANGED: ${{ needs.shards.outputs.caller_workflows_changed }}
+        run: |
+          set -euo pipefail
+          # waiver-shadow-collector-start
+          python -I - <<'PYCOLLECT'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          RECORD_SCHEMA = "axiom-encode/validation-waiver-incremental-shadow/v1"
+          EXPECTED_SCHEMA = "validate-rulespec/waiver-shadow-expected/v1"
+          UNAVAILABLE_SCHEMA = "validate-rulespec/waiver-shadow-unavailable/v1"
+          SAFE = {"agree", "incremental_extra"}
+          FIRST_SHADOW_VERSION = (0, 2, 2395)
+          DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+          VERSION = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)")
+          ALLOWED = {"expected.json", "record.json", "unavailable.json"}
+
+          root = Path(os.environ["SHADOW_ROOT"])
+          head = os.environ["SHADOW_HEAD"]
+          validate_result = os.environ.get("SHADOW_VALIDATE_RESULT", "")
+          # Evidence integrity: a pull request that changes .github/ controls
+          # its caller workflow and could upload forged records. Its result
+          # still shows, but the tally does not count it as evidence. A
+          # missing flag counts as changed.
+          untrusted = os.environ.get("SHADOW_WORKFLOWS_CHANGED", "") != "false"
+
+          def safe(text):
+              # Record text is untrusted: no newline or control character may
+              # start a log line of its own (for example a forged tally line).
+              return "".join(ch if ch.isprintable() else ascii(ch)[1:-1] for ch in str(text))
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          unsafe = []
+          missing = []
+          rows = []
+          verdicts = {}
+          unavailable = {}
+
+          try:
+              matrix = json.loads(os.environ["SHADOW_MATRIX"])
+          except json.JSONDecodeError:
+              matrix = None
+          if (
+              not isinstance(matrix, list)
+              or not matrix
+              or not all(isinstance(item, str) and item for item in matrix)
+              or len(set(matrix)) != len(matrix)
+          ):
+              print("::error::Waiver shadow: the shard matrix is not a list of distinct names.")
+              sys.exit(1)
+
+          def load(path):
+              # Symlinks inside an artifact are refused before load() runs.
+              if not path.is_file():
+                  return None, "not a regular file"
+              try:
+                  value = json.loads(path.read_text(encoding="utf-8"))
+              except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                  return None, f"unreadable ({exc.__class__.__name__})"
+              if not isinstance(value, dict):
+                  return None, "not a JSON object"
+              return value, None
+
+          def no_record(shard, why):
+              # A leg that never audited is incomplete when the matrix failed;
+              # after a successful matrix it is missing, which fails.
+              if validate_result == "success":
+                  missing.append(f"{shard}: missing ({why})")
+              else:
+                  missing.append(f"{shard}: incomplete (leg not audited; {why})")
+
+          if root.is_dir():
+              for entry in sorted(root.iterdir()):
+                  name = entry.name
+                  if entry.is_symlink() or not entry.is_dir() or not name.startswith("waiver-shadow-"):
+                      unsafe.append(f"unexpected artifact {name}")
+                      continue
+                  shard = name.removeprefix("waiver-shadow-")
+                  if shard not in matrix:
+                      unsafe.append(f"{shard}: artifact for a partition that is not in the matrix")
+
+          for shard in matrix:
+              directory = root / f"waiver-shadow-{shard}"
+              if directory.is_symlink() or not directory.is_dir():
+                  no_record(shard, "the leg uploaded no shadow artifact")
+                  continue
+              entries = list(directory.iterdir())
+              names = sorted(item.name for item in entries)
+              if set(names) - ALLOWED or any(item.is_symlink() for item in entries):
+                  unsafe.append(f"{shard}: unexpected files {sorted(set(names) - ALLOWED) or names}")
+                  continue
+              has_record = "record.json" in names
+              has_marker = "unavailable.json" in names
+              if has_record and has_marker:
+                  unsafe.append(f"{shard}: duplicate (both a record and an unavailable marker)")
+                  continue
+              if has_marker:
+                  marker, error = load(directory / "unavailable.json")
+                  if (
+                      marker is None
+                      or marker.get("schema") != UNAVAILABLE_SCHEMA
+                      or marker.get("partition") != shard
+                      or not isinstance(marker.get("reason"), str)
+                      or not marker["reason"]
+                  ):
+                      unsafe.append(f"{shard}: malformed unavailable marker")
+                      continue
+                  unavailable[shard] = marker
+                  continue
+              expected, error = load(directory / "expected.json")
+              if expected is None:
+                  if not has_record:
+                      no_record(shard, "no expected.json and no record")
+                  else:
+                      unsafe.append(f"{shard}: expected.json {error}")
+                  continue
+              if (
+                  expected.get("schema") != EXPECTED_SCHEMA
+                  or expected.get("partition") != shard
+                  or expected.get("head_commit") != head
+                  or not isinstance(expected.get("protected_base_sha256"), str)
+                  or DIGEST.fullmatch(expected["protected_base_sha256"]) is None
+                  or not isinstance(expected.get("changed_paths_sha256"), str)
+                  or DIGEST.fullmatch(expected["changed_paths_sha256"]) is None
+              ):
+                  unsafe.append(f"{shard}: expected.json does not describe this leg at {head}")
+                  continue
+              if not has_record:
+                  no_record(shard, "no record; the audit did not finish or was killed")
+                  continue
+              record, error = load(directory / "record.json")
+              if record is None:
+                  unsafe.append(f"{shard}: record {error}")
+                  continue
+              partition = record.get("partition")
+              binding = record.get("binding")
+              if record.get("schema") != RECORD_SCHEMA:
+                  unsafe.append(f"{shard}: record has schema {record.get('schema')!r}")
+                  continue
+              if (
+                  not isinstance(partition, dict)
+                  or partition.get("key") != shard
+                  or partition.get("count") != len(matrix)
+              ):
+                  unsafe.append(f"{shard}: unbound (record partition {partition!r}, expected {shard!r} of {len(matrix)})")
+                  continue
+              if (
+                  not isinstance(binding, dict)
+                  or binding.get("head_commit") != expected["head_commit"]
+                  or binding.get("protected_base_sha256") != expected["protected_base_sha256"]
+                  or binding.get("changed_paths_sha256") != expected["changed_paths_sha256"]
+                  or not isinstance(binding.get("encoder_version"), str)
+                  or VERSION.fullmatch(binding["encoder_version"]) is None
+              ):
+                  unsafe.append(f"{shard}: unbound (record binding does not match this leg's inputs)")
+                  continue
+              verdict = record.get("verdict")
+              known = verdict if verdict in ("agree", "incremental_extra", "incremental_missed", "inconclusive") else "other"
+              verdicts[known] = verdicts.get(known, 0) + 1
+              incremental = record.get("incremental") if isinstance(record.get("incremental"), dict) else {}
+              rows.append(safe(
+                  f"| {shard} | {verdict} | {incremental.get('scope', '-')} | "
+                  f"{incremental.get('fallback_reason', '-')} | {binding['encoder_version']} |"
+              ))
+              if verdict not in SAFE or record.get("unsafe") is not False:
+                  missed = record.get("missed") if isinstance(record.get("missed"), list) else []
+                  errors = record.get("errors") if isinstance(record.get("errors"), list) else []
+                  detail = "; ".join(str(item) for item in (missed or errors)[:5])
+                  unsafe.append(f"{shard}: {verdict} (unsafe){': ' + detail if detail else ''}")
+
+          def shadow_off_is_expected(marker):
+              # Only a pinned verifier older than the shadow option may run
+              # without a shadow. A newer or main-mode verifier whose flag
+              # detection broke must be red.
+              if marker.get("reason") != "verifier-without-shadow":
+                  return False
+              if marker.get("verifier_mode") != "pinned":
+                  return False
+              version = marker.get("verifier_version")
+              match = VERSION.fullmatch(version) if isinstance(version, str) else None
+              return match is not None and tuple(int(part) for part in match.groups()) < FIRST_SHADOW_VERSION
+
+          off = False
+          if unavailable:
+              bad = {shard: marker for shard, marker in unavailable.items() if not shadow_off_is_expected(marker)}
+              for shard, marker in sorted(bad.items()):
+                  unsafe.append(
+                      f"{shard}: no shadow ({marker.get('reason')}; verifier "
+                      f"{marker.get('verifier_mode')} {marker.get('verifier_version')})"
+                  )
+              if not bad and len(unavailable) == len(matrix):
+                  off = True
+              elif not bad:
+                  # One run resolves one verifier, so a partial shadow is a defect.
+                  unsafe.append(
+                      "mixed: some legs did not run the shadow: "
+                      + ", ".join(sorted(unavailable))
+                  )
+
+          unsafe = [safe(item) for item in unsafe]
+          missing = [safe(item) for item in missing]
+          incomplete = [item for item in missing if ": incomplete " in item]
+          failing_missing = [item for item in missing if ": missing " in item]
+          tally = {
+              "matrix": len(matrix),
+              "records": len(rows),
+              "verdicts": verdicts,
+              "unavailable": len(unavailable),
+              "off": off,
+              "unsafe": len(unsafe),
+              "missing": len(failing_missing),
+              "incomplete": len(incomplete),
+              "validate_result": validate_result,
+              "untrusted": untrusted,
+          }
+          print("WAIVER_SHADOW_TALLY " + json.dumps(tally, sort_keys=True))
+
+          lines = ["### Incremental waiver audit shadow (report only)", ""]
+          if untrusted:
+              lines += [
+                  "**Untrusted evidence:** this pull request changes `.github/`, so it controls its "
+                  "caller workflow; the tally does not count this run.",
+                  "",
+              ]
+          if off and not unsafe and not missing:
+              versions = sorted({str(marker.get("verifier_version")) for marker in unavailable.values()})
+              lines.append(
+                  f"Shadow off on all {len(matrix)} legs: pinned verifier {', '.join(versions)} "
+                  "has no shadow option."
+              )
+              print(f"::notice::Waiver shadow off: pinned verifier {', '.join(versions)} has no shadow option.")
+          else:
+              if rows:
+                  lines += ["| Partition | Verdict | Selection | Fallback | Verifier |", "|---|---|---|---|---|", *rows, ""]
+              if unsafe:
+                  lines.append(f"**Unsafe ({len(unsafe)}):**")
+                  lines += [f"- {problem}" for problem in unsafe]
+              if failing_missing:
+                  lines.append(f"**Missing ({len(failing_missing)}):**")
+                  lines += [f"- {problem}" for problem in failing_missing]
+              if incomplete:
+                  lines.append(f"Incomplete ({len(incomplete)}), validation matrix {validate_result}:")
+                  lines += [f"- {problem}" for problem in incomplete]
+              if not unsafe and not missing:
+                  lines.append(f"All {len(matrix)} partitions agree.")
+          text = "\n".join(lines) + "\n"
+          print(text)
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as handle:
+                  handle.write(text)
+          for problem in incomplete[:50]:
+              print(f"::warning::Waiver shadow: {problem}")
+          if unsafe or failing_missing:
+              for problem in (unsafe + failing_missing)[:50]:
+                  print(f"::error::Waiver shadow: {problem}")
+              sys.exit(1)
+          PYCOLLECT
+          # waiver-shadow-collector-end

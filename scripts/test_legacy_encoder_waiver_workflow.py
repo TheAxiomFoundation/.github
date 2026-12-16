@@ -119,6 +119,7 @@ def run_audit(*, capability="old", shard="uk", first="uk", probe_status=0,
         supervisor.chmod(0o755)
         cli.chmod(0o755)
         shell = shell.replace("/opt/axiom-verification", str(protected))
+        # Also support older workflow copies selected for comparison.
         for expression, value in (
             ("${{ inputs.python-version }}", "3.13"),
             ("${{ matrix.shard }}", shard),
@@ -131,6 +132,8 @@ def run_audit(*, capability="old", shard="uk", first="uk", probe_status=0,
             **os.environ, "RUNNER_TEMP": str(root), "GITHUB_WORKSPACE": str(workspace),
             "AXIOM_DEPENDENCY_ROOT": str(root / "dependencies with spaces"),
             "AXIOM_COMPOSE_REF": "", "AXIOM_ENCODE_WAIVER_AUDIT_WORKERS": workers,
+            "PYTHON_VERSION": "3.13", "SHADOW_SHARD": shard,
+            "AUDIT_PARTITION_KEYS_JSON": json.dumps(matrix),
             "PROTECTED_RUNTIME": str(protected), "AUDIT_CALLS": str(calls),
             "AUDIT_CAPABILITY": capability, "PROBE_STATUS": str(probe_status),
             "AUDIT_MATRIX": json.dumps(matrix),
