@@ -1889,12 +1889,12 @@ def run_import_aware_selection(
         for shard in matrix:
             roots = run(resolve["run"], f"resolve-{shard}", {
                 "SHARD": shard,
-                "VALIDATE_ROOTS_INPUT": outputs.get("caller-validation-roots") or roots_input,
+                "VALIDATE_ROOTS_INPUT": outputs["caller-validation-roots"],
             })["roots"]
             target_outputs = run(source, f"targets-{shard}", {
                 "PROGRAM_SPEC_ROOT_RE": targets["env"]["PROGRAM_SPEC_ROOT_RE"],
                 "VALIDATE_ROOTS": roots,
-                "VALIDATE_ROOTS_INPUT": outputs.get("caller-roots-mode") or roots_input,
+                "VALIDATE_ROOTS_INPUT": outputs["caller-roots-mode"],
                 "VALIDATION_SHARD": shard,
                 "REVALIDATE_SHARDS": json.dumps(revalidate),
                 "FULL_TARGETS": outputs.get("full-targets", "false"),
@@ -5802,11 +5802,13 @@ def test_narrowed_caller_roots_preserve_protected_targets() -> None:
         assert jobs["shards"]["outputs"][key] == "${{ steps.compute.outputs." + key + " }}"
     steps = {step.get("id"): step for step in jobs["validate"]["steps"]}
     assert steps["resolve_roots"]["env"]["VALIDATE_ROOTS_INPUT"] == (
-        "${{ needs.shards.outputs.caller-validation-roots || inputs.validate-roots }}"
+        "${{ needs.shards.outputs.caller-validation-roots }}"
     )
     assert steps["validation_targets"]["env"]["VALIDATE_ROOTS_INPUT"] == (
-        "${{ needs.shards.outputs.caller-roots-mode || inputs.validate-roots }}"
+        "${{ needs.shards.outputs.caller-roots-mode }}"
     )
+    money = next(step for step in jobs["validate"]["steps"] if step.get("name") == "Require money proof atoms")
+    assert money["env"]["VALIDATE_ROOTS_INPUT"] == "${{ needs.shards.outputs.caller-roots-mode }}"
 
 
 def test_narrowed_caller_roots_use_candidate_layout() -> None:

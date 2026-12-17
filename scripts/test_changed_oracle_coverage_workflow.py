@@ -37,6 +37,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import unittest
 from dataclasses import dataclass
 from importlib.util import find_spec
 from pathlib import Path
@@ -46,7 +47,15 @@ from unittest.mock import patch
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from test_validate_rulespec_workflow import run_validation_targets, selection_workflow
+from test_validate_rulespec_workflow import (
+    CALLER_INPUTS_BASELINE,
+    SELECTOR_WORKFLOW_TOOLCHAIN,
+    VALIDATION_CALLER,
+    WORKFLOW_TOOLCHAIN,
+    run_import_aware_selection,
+    run_validation_targets,
+    selection_workflow,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/validate-rulespec.yml"
@@ -224,6 +233,20 @@ def guard_program_spec_path():
     return namespace["program_spec_path"]
 
 
+def money_scan(temp: str, roots: str, mode: str) -> list[str]:
+    steps = selection_workflow(WORKFLOW_TEXT)["jobs"]["validate"]["steps"]
+    money = next(s for s in steps if s.get("name") == "Require money proof atoms")
+    source = money["run"]
+    scan = source[source.index("atomic_roots=()"):source.index('if [ "${#money_atom_files[@]}"')]
+    scan += 'if [ "${#money_atom_files[@]}" -gt 0 ]; then printf "%s\\n" "${money_atom_files[@]}"; fi'
+    return sorted(subprocess.run(
+        ["bash", "-euc", scan],
+        cwd=temp, text=True, check=True, capture_output=True,
+        env={**os.environ, **money["env"], "RUNNER_TEMP": temp,
+             "VALIDATE_ROOTS": roots, "VALIDATE_ROOTS_INPUT": mode},
+    ).stdout.splitlines())
+
+
 @settings(max_examples=12, deadline=None, database=None)
 @example("0", 1)
 @given(st.text(alphabet="ab09_-", min_size=1, max_size=8), st.integers(1, 4))
@@ -234,7 +257,7 @@ def test_programs_exclusions_match_guard(suffix: str, depth: int) -> None:
         "us-ca-1_x/programs", "uk--x/programs", f"fr-{suffix}/programs",
         "il/statutes/" + "part/" * depth + "programs",
     ]
-    # Distinct stems prevent one find loop from adding the other loop's file.
+    # Distinct stems require discovery of both modules and companions.
     modules = [f"{directory}/benefit.yaml" for directory in directories]
     companions = [f"{directory}/other.test.yml" for directory in directories]
     program_spec_path = guard_program_spec_path()
@@ -242,11 +265,8 @@ def test_programs_exclusions_match_guard(suffix: str, depth: int) -> None:
     expected_tests = sorted(path for path in companions if not program_spec_path(path))
     steps = selection_workflow(WORKFLOW_TEXT)["jobs"]["validate"]["steps"]
     selector = next(s for s in steps if s.get("id") == "validation_targets")
-    money = next(s for s in steps if s.get("name") == "Require money proof atoms")
     source = selector["run"]
     functions = source[source.index("rulespec_file_list="):source.index("classify_toolchain_change()")]
-    source = money["run"]
-    scan = source[source.index("atomic_roots=()"):source.index('if [ "${#money_atom_files[@]}"')]
     roots = " ".join(sorted({path.split("/")[0] for path in modules}))
     with tempfile.TemporaryDirectory() as temp:
         for path in modules + companions:
@@ -267,11 +287,109 @@ def test_programs_exclusions_match_guard(suffix: str, depth: int) -> None:
         run(selector, functions + "add_all_rulespec_targets")
         full = sorted((Path(temp) / "rulespec-files.txt").read_text().splitlines())
         tests = sorted((Path(temp) / "rulespec-test-files.txt").read_text().splitlines())
-        atoms = sorted(run(money, scan + 'printf "%s\\n" "${money_atom_files[@]}"'))
+        atoms = money_scan(temp, roots, "explicit")
     assert direct == expected, (direct, expected)
     assert full == expected, (full, expected)
     assert tests == expected_tests, (tests, expected_tests)
     assert atoms == expected, (atoms, expected)
+
+
+ROOT_SPELLINGS = {
+    "il": "il", "./il": "il", "il/": "il", "./il/": "il", "il//": "il",
+    "il ./il il//": "il", "./programs": "programs", "./il ./programs": "il programs",
+    ".": ".", "": ".", "./": ".",
+}
+ATOMIC = "il/statutes/programs/benefit.yaml"
+COMPANION = "il/statutes/programs/benefit.test.yaml"
+PROGRAM_PATHS = [
+    f"{directory}/other{suffix}"
+    for directory in ("programs", "il/programs", "il/programs/nested")
+    for suffix in (".yaml", ".test.yml")
+]
+
+
+def test_explicit_root_scans_use_git_paths() -> None:
+    files = dict.fromkeys([ATOMIC, COMPANION, *PROGRAM_PATHS], "")
+    with tempfile.TemporaryDirectory() as temp:
+        for path in files:
+            target = Path(temp) / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.touch()
+        for spelling, canonical in ROOT_SPELLINGS.items():
+            result = run_import_aware_selection({}, files=files, roots_input=spelling, event="push")
+            roots = result.get("caller-validation-roots") or result["roots"]
+            atoms = money_scan(temp, roots, result.get("caller-roots-mode", "explicit"))
+            mode, modules, companions = result["targets"]["__all__"]
+            expected = [] if canonical == "programs" else [ATOMIC]
+            actual = (modules, companions, atoms)
+            assert actual == (expected, [COMPANION] if expected else [], expected), (spelling, actual)
+            assert mode == "full-push" and roots == result["roots"] == canonical, (spelling, roots)
+
+
+def test_changed_module_and_companion_use_git_paths() -> None:
+    for spelling, canonical in ROOT_SPELLINGS.items():
+        selected = {}
+        for changed, unchanged in ((ATOMIC, COMPANION), (COMPANION, ATOMIC)):
+            result = run_import_aware_selection(
+                {changed: "", **dict.fromkeys(PROGRAM_PATHS, "")},
+                files={unchanged: ""}, roots_input=spelling,
+            )
+            selected[changed] = result["targets"]["__all__"]
+        expected = ("changed", [], []) if canonical == "programs" else ("changed", [ATOMIC], [COMPANION])
+        assert selected == {ATOMIC: expected, COMPANION: expected}, (spelling, selected)
+        assert result["roots"] == canonical, (spelling, result["roots"])
+
+
+def test_root_spelling_change_preserves_caller_scope() -> None:
+    def caller(roots: str) -> str:
+        return CALLER_INPUTS_BASELINE.replace("validate-roots: auto", f"validate-roots: {roots}")
+
+    result = run_import_aware_selection(
+        {VALIDATION_CALLER: caller("il/")},
+        files={VALIDATION_CALLER: caller("./il"), WORKFLOW_TOOLCHAIN: SELECTOR_WORKFLOW_TOOLCHAIN,
+               ATOMIC: "", COMPANION: "", "il/programs/benefit.yaml": ""},
+        roots_input="il/", bind_workflow_inputs=True, check_layout=True,
+    )
+    assert result["layout"].returncode == 0, result["layout"]
+    assert result["caller-validation-roots"] == result["roots"] == "il"
+    assert result["targets"] == {"__all__": ("full-caller-inputs", [ATOMIC], [COMPANION])}
+
+
+def caller_root_lists(effective: str, base: str, candidate: str) -> list[str]:
+    """Exercise the shard step's input handling without setting up a Git tree per example."""
+    steps = selection_workflow(WORKFLOW_TEXT)["jobs"]["shards"]["steps"]
+    compute = next(s["run"] for s in steps if s.get("id") == "compute")
+    source = compute.split("python3 -I <<'CALLER_ROOTS'\n", 1)[1].split("\nCALLER_ROOTS", 1)[0]
+    env = {
+        "VALIDATE_ROOTS_INPUT": effective,
+        "AUTO_LAYOUT": "",
+        "EFFECTIVE_AUTO_ROOTS": "",
+        "CALLER_INPUTS_CHANGED": "true",
+        "CALLER_VALIDATION_ROOTS": json.dumps({"base": [base], "candidate": [candidate]}),
+    }
+    output = io.StringIO()
+    with patch.dict(os.environ, env), contextlib.redirect_stdout(output):
+        exec(source, {})
+    return output.getvalue().splitlines()
+
+
+def test_invalid_validation_roots_fail_at_compute() -> None:
+    for invalid in ("/il", "//il", "..", "../il", "il/../statutes", "./il//.."):
+        for index in range(3):
+            values = ["il"] * 3
+            values[index] = f"il {invalid}"
+            with unittest.TestCase().assertRaisesRegex(SystemExit, "validate-roots") as error:
+                caller_root_lists(*values)
+            assert invalid in str(error.exception)
+
+
+@settings(max_examples=64, deadline=None, database=None)
+@given(st.integers(0, 3), st.integers(1, 4), st.integers(0, 3))
+def test_property_equivalent_roots_select_one_canonical_target(leading: int, middle: int, trailing: int) -> None:
+    spelling = "./" * leading + "il" + "/" * middle + "statutes" + "/" * trailing
+    assert caller_root_lists(spelling, "./il/statutes/", "il/statutes") == [
+        "il/statutes", "il/statutes",
+    ]
 
 
 def test_checkout_relative_unmapped_outputs_fail_on_the_pull_request() -> None:

@@ -2293,17 +2293,13 @@ jobs:
             echo 'full-targets=false'
             echo 'drift-targets-valid=false'
           } >> "$GITHUB_OUTPUT"
-          # The layout gate uses the effective candidate roots, as on a push.
-          # Use a single line for the output. The layout shell splits roots
-          # on ASCII whitespace whether the caller used a block or one line.
-          roots="${VALIDATE_ROOTS_INPUT//$'\n'/ }"
-          target_roots="$roots"
+          roots=""
+          target_roots=""
           roots_mode="explicit"
           allowed_extra="sources"
           auto_roots=()
           if [ "$VALIDATE_ROOTS_INPUT" = "auto" ]; then
             roots_mode="auto"
-            target_roots=""
             all_shards=()
             for dir in */; do
               dir="${dir%/}"
@@ -2330,26 +2326,36 @@ jobs:
             fi
             roots="${all_shards[*]}"
           fi
-          if [ "${CALLER_INPUTS_CHANGED:-false}" = "true" ]; then
-            # Resolve each revision's auto scope in its Git tree and pass the
-            # surviving roots to target selection in the candidate checkout.
-            target_roots="$(EFFECTIVE_AUTO_ROOTS="${auto_roots[*]:-}" python3 -I <<'CALLER_ROOTS'
+          if [ "$roots_mode" = "explicit" ] || [ "${CALLER_INPUTS_CHANGED:-false}" = "true" ]; then
+            # Layout uses the effective candidate roots. When caller inputs
+            # change, selection also covers the surviving roots of both trees.
+            root_lists="$(AUTO_LAYOUT="$roots" EFFECTIVE_AUTO_ROOTS="${auto_roots[*]:-}" python3 -I <<'CALLER_ROOTS'
           import json
           import os
           import re
           import subprocess
+          from pathlib import PurePosixPath
 
-          scopes = json.loads(os.environ["CALLER_VALIDATION_ROOTS"])
-          effective = os.environ["VALIDATE_ROOTS_INPUT"]
-          values = [effective, *scopes["base"], *scopes["candidate"]]
-          if any(value is None for value in values):
-              raise SystemExit("Cannot establish full validation scope from nonliteral caller validate-roots")
+          def explicit_roots(value):
+              if value is None:
+                  raise SystemExit("Cannot establish full validation scope from nonliteral caller validate-roots")
+              if value == "auto":
+                  return
+              for raw in re.findall(r"[^ \t\r\n]+", value) or ["."]:
+                  path = PurePosixPath(raw)
+                  if path.is_absolute() or ".." in raw:
+                      raise SystemExit(f"Invalid validate-roots entry {raw!r}: use a repository-relative path without '..'")
+                  yield str(path)
 
+          effective = dict.fromkeys(explicit_roots(os.environ["VALIDATE_ROOTS_INPUT"]))
+          print(os.environ["AUTO_LAYOUT"] or " ".join(effective))
           roots = dict.fromkeys(os.environ["EFFECTIVE_AUTO_ROOTS"].split())
-          roots.update(dict.fromkeys(
-              root for value in values if value != "auto"
-              for root in re.split(r"[ \t\n]+", value) if root
-          ))
+          roots.update(effective)
+          scopes = {"base": [], "candidate": []}
+          if os.environ.get("CALLER_INPUTS_CHANGED") == "true":
+              scopes = json.loads(os.environ["CALLER_VALIDATION_ROOTS"])
+              for value in scopes["base"] + scopes["candidate"]:
+                  roots.update(dict.fromkeys(explicit_roots(value)))
 
           def tree_directories(revision):
               return subprocess.check_output(
@@ -2376,6 +2382,10 @@ jobs:
           print(" ".join(roots))
           CALLER_ROOTS
             )"
+            {
+              read -r roots
+              read -r target_roots
+            } <<< "$root_lists"
             # Keep the candidate's auto shards when they cover the union.
             # A surviving root outside those shards needs one explicit leg.
             if [ "$roots_mode" = "auto" ]; then
@@ -3559,14 +3569,10 @@ jobs:
               *) roots="$roots programs" ;;
             esac
           fi
-          if [ "${CALLER_INPUTS_CHANGED:-false}" = "true" ]; then
-            {
-              echo "caller-validation-roots=$target_roots"
-              echo "caller-roots-mode=$roots_mode"
-            } >> "$GITHUB_OUTPUT"
-          fi
           matrix=$(printf '%s\n' "${shards[@]}" | python3 -I -c 'import json,sys; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')
           {
+            echo "caller-validation-roots=$target_roots"
+            echo "caller-roots-mode=$roots_mode"
             echo "matrix=$matrix"
             echo "first=${shards[0]}"
             echo "roots=$roots"
@@ -3777,12 +3783,12 @@ jobs:
         id: resolve_roots
         shell: bash
         env:
-          VALIDATE_ROOTS_INPUT: ${{ needs.shards.outputs.caller-validation-roots || inputs.validate-roots }}
+          VALIDATE_ROOTS_INPUT: ${{ needs.shards.outputs.caller-validation-roots }}
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
           if [ "$SHARD" = "__all__" ]; then
-            roots="${VALIDATE_ROOTS_INPUT//$'\n'/ }"
+            roots="$VALIDATE_ROOTS_INPUT"
           else
             roots="$SHARD"
           fi
@@ -5182,7 +5188,11 @@ jobs:
 
           prune=( -path ./.git -o -path ./_axiom -o -path ./.venv -o -path ./.pytest_cache -o -path ./.github )
           for allowed in $VALIDATE_ROOTS $ALLOWED_EXTRA_ROOTS; do
-            prune+=( -o -path "./$allowed" )
+            if [ "$allowed" = "." ]; then
+              prune+=( -o -path . )
+            else
+              prune+=( -o -path "./$allowed" )
+            fi
           done
           while IFS= read -r path; do
             disallowed+=("$path")
@@ -6550,7 +6560,7 @@ jobs:
           # A deeper programs/ directory can contain atomic modules.
           PROGRAM_SPEC_ROOT_RE: &program-spec-root-re '^([a-z]{2}(-[a-z0-9_]+)*/)?programs/'
           VALIDATE_ROOTS: ${{ steps.resolve_roots.outputs.roots }}
-          VALIDATE_ROOTS_INPUT: ${{ needs.shards.outputs.caller-roots-mode || inputs.validate-roots }}
+          VALIDATE_ROOTS_INPUT: ${{ needs.shards.outputs.caller-roots-mode }}
           REVALIDATE_SHARDS: ${{ needs.shards.outputs.revalidate-shards }}
           FULL_TARGETS: ${{ needs.shards.outputs.full-targets }}
           VALIDATION_SHARD: ${{ matrix.shard }}
@@ -6619,23 +6629,24 @@ jobs:
             esac
           }
 
+          add_scoped_rulespec_target() {
+            local path="$1" root
+            for root in $VALIDATE_ROOTS; do
+              if [[ "$root" = . || "$path" = "$root"/* ]]; then
+                add_rulespec_target "$path"
+                return
+              fi
+            done
+          }
+
           add_all_rulespec_targets() {
             while IFS= read -r path; do
-              add_rulespec_target "$path"
+              # find . prefixes paths with ./ whereas Git omits it.
+              add_rulespec_target "${path#./}"
             done < <(
               for root in $VALIDATE_ROOTS; do
                 if [ -d "$root" ]; then
-                  find "$root" -type f \( -name "*.yaml" -o -name "*.yml" \) \
-                    ! -name "*.test.yaml" ! -name "*.test.yml"
-                fi
-              done
-            )
-            while IFS= read -r path; do
-              add_rulespec_target "$path"
-            done < <(
-              for root in $VALIDATE_ROOTS; do
-                if [ -d "$root" ]; then
-                  find "$root" -type f \( -name "*.test.yaml" -o -name "*.test.yml" \)
+                  find "$root" -type f \( -name "*.yaml" -o -name "*.yml" \)
                 fi
               done
             )
@@ -6743,13 +6754,7 @@ jobs:
               add_all_rulespec_targets
             else
               for path in ${all_changed_paths[@]+"${all_changed_paths[@]}"}; do
-                for root in $VALIDATE_ROOTS; do
-                  case "$path" in
-                    "$root"/*)
-                      add_rulespec_target "$path"
-                      ;;
-                  esac
-                done
+                add_scoped_rulespec_target "$path"
               done
             fi
           elif { [ "${EVENT_NAME:-}" = "schedule" ] || [ "${EVENT_NAME:-}" = "workflow_dispatch" ]; } \
@@ -6789,13 +6794,7 @@ jobs:
             then
               mode="drift-targets"
               while IFS= read -r path; do
-                for root in $VALIDATE_ROOTS; do
-                  case "$path" in
-                    "$root"/*)
-                      add_rulespec_target "$path"
-                      ;;
-                  esac
-                done
+                add_scoped_rulespec_target "$path"
               done < "$drift_list"
             else
               mode="full-drift-fallback"
@@ -7716,7 +7715,7 @@ jobs:
         env:
           PROGRAM_SPEC_ROOT_RE: *program-spec-root-re
           VALIDATE_ROOTS: ${{ needs.shards.outputs.caller-validation-roots || needs.shards.outputs.roots }}
-          VALIDATE_ROOTS_INPUT: ${{ needs.shards.outputs.caller-roots-mode || inputs.validate-roots }}
+          VALIDATE_ROOTS_INPUT: ${{ needs.shards.outputs.caller-roots-mode }}
         run: |
           set -euo pipefail
           unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
@@ -7741,6 +7740,7 @@ jobs:
           for root in "${atomic_roots[@]}"; do
             if [ -d "$root" ]; then
               while IFS= read -r path; do
+                path="${path#./}"
                 if [[ "$path" =~ $PROGRAM_SPEC_ROOT_RE ]]; then
                   continue
                 fi
