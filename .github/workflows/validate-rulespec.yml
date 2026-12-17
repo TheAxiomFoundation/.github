@@ -5550,6 +5550,64 @@ jobs:
           PYSHADOW
           printf '%s' "$reason"
           SHADOWPREP
+          # The base revision's tree for the shadow's selector (axiom-encode
+          # `--protected-base-tree`): every blob of the comparison base,
+          # byte for byte, read by object id. No checkout runs, so no
+          # attribute, filter or line-ending rule of the tree changes a
+          # byte or hides a path. A symbolic link stays a link and a
+          # submodule becomes an empty directory: the verifier refuses both
+          # where it reads them, which is the full selection.
+          cat > "$RUNNER_TEMP/waiver-shadow-base-tree.py" <<'PYBASETREE'
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          commit, target = sys.argv[1], Path(sys.argv[2])
+          if len(commit) != 40 or any(c not in "0123456789abcdef" for c in commit):
+              raise SystemExit("base commit is not an exact commit id")
+          if target.exists() or target.is_symlink():
+              raise SystemExit("base tree directory exists already")
+          listing = subprocess.run(
+              ["git", "ls-tree", "-r", "-z", "--full-tree", commit],
+              check=True, capture_output=True,
+          ).stdout
+          entries = []
+          for raw in listing.split(b"\0"):
+              if not raw:
+                  continue
+              meta, separator, name = raw.partition(b"\t")
+              mode, kind, oid = meta.split(b" ")
+              parts = os.fsdecode(name).split("/")
+              if not separator or any(part in ("", ".", "..") for part in parts):
+                  raise SystemExit("base tree holds an unusable path")
+              entries.append((mode, kind, oid, parts))
+          target.mkdir(parents=True)
+          reader = subprocess.Popen(
+              ["git", "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+          )
+          for mode, kind, oid, parts in entries:
+              path = target.joinpath(*parts)
+              path.parent.mkdir(parents=True, exist_ok=True)
+              if kind != b"blob":
+                  path.mkdir()
+                  continue
+              reader.stdin.write(oid + b"\n")
+              reader.stdin.flush()
+              header = reader.stdout.readline().split()
+              if len(header) != 3 or header[0] != oid or header[1] != b"blob":
+                  raise SystemExit("git cat-file wrote unexpected output")
+              data = reader.stdout.read(int(header[2]))
+              if len(data) != int(header[2]) or reader.stdout.read(1) != b"\n":
+                  raise SystemExit("git cat-file wrote a short object")
+              if mode == b"120000":
+                  os.symlink(data, os.fsencode(path))
+              else:
+                  path.write_bytes(data)
+          reader.stdin.close()
+          if reader.wait() != 0:
+              raise SystemExit("git cat-file failed")
+          PYBASETREE
 
       - name: Stage the verifier restate check
         shell: bash
@@ -6343,12 +6401,14 @@ jobs:
           fi
           # waiver-shadow-start
           # Report-only shadow of the incremental waiver audit (axiom-encode
-          # #2329), pull requests only; see "Stage the waiver shadow
-          # preparation". The full audit, its output and its exit code do not
-          # change: a failed preparation only leaves a marker for the
-          # "waiver shadow" job and the audit runs as before.
+          # #2329), on pull requests and merge groups; see "Stage the waiver
+          # shadow preparation". The full audit, its output and its exit code
+          # do not change: a failed preparation only leaves a marker for the
+          # "waiver shadow" job and the audit runs as before. A merge group
+          # runs every leg with the complete partition key list, so its
+          # records cover the whole ledger.
           shadow_args=()
-          if [ "${EVENT_NAME:-}" = "pull_request" ]; then
+          if [ "${EVENT_NAME:-}" = "pull_request" ] || [ "${EVENT_NAME:-}" = "merge_group" ]; then
             shadow_reason="$(bash "$RUNNER_TEMP/waiver-shadow-prepare.sh" "$audit_help" \
               "${#partition_args[@]}" "$comparison_base" "$base_ref" "$protected_base" \
               "$audit_changed_paths" "${SHADOW_SHARD:-}")" || shadow_reason="prepare-failed"
@@ -6357,6 +6417,22 @@ jobs:
                 --incremental-shadow-report "$RUNNER_TEMP/waiver-shadow/record.json"
                 --incremental-shadow-summary "$GITHUB_STEP_SUMMARY"
               )
+              # The base revision's tree, when the verifier takes it: with it
+              # the shadow's selector can narrow for a changed path that
+              # existed at the base. Only the selector reads it. Without it,
+              # or when it cannot be written, the shadow still runs and its
+              # selection is wider.
+              if grep -qE -- '(^|[[:space:],])--protected-base-tree([[:space:]=,]|$)' "$audit_help"; then
+                shadow_base_tree="$RUNNER_TEMP/waiver-shadow-base-tree"
+                rm -rf "$shadow_base_tree"
+                if python -I "$RUNNER_TEMP/waiver-shadow-base-tree.py" "$comparison_base" "$shadow_base_tree" \
+                  && cmp -s "$shadow_base_tree/known-validation-gaps.yaml" "$protected_base"; then
+                  shadow_args+=(--protected-base-tree "$shadow_base_tree")
+                else
+                  rm -rf "$shadow_base_tree" 2>/dev/null || true
+                  echo "Incremental waiver shadow runs without the base tree on this leg."
+                fi
+              fi
             else
               if [ "$shadow_reason" = "prepare-failed" ]; then
                 mkdir -p "$RUNNER_TEMP/waiver-shadow" 2>/dev/null || true
@@ -6413,7 +6489,7 @@ jobs:
         # continue-on-error: an artifact-service failure or a name clash on a
         # re-run must never turn the required leg red; the collector reports
         # that leg as missing instead.
-        if: ${{ always() && github.event_name == 'pull_request' }}
+        if: ${{ always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
         continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -8645,7 +8721,7 @@ jobs:
     # scripts/waiver_shadow_tally.py.
     name: waiver shadow
     needs: [shards, validate]
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.shards.result == 'success' }}
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.shards.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

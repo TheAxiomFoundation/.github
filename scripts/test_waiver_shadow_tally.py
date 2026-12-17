@@ -114,6 +114,38 @@ def test_collect_queries_one_day_at_a_time_and_warns_at_the_cap() -> None:
     assert len(warnings) == 3 and "at most 1000" in warnings[0]
 
 
+def test_collect_lists_the_runs_of_the_event_it_is_given() -> None:
+    queries = []
+    fetch_json, fetch_text = fake(
+        [{"id": 1, "head_sha": "a", "created_at": "t1"}], {1: [job(11, "success")]}, {11: line()}
+    )
+
+    def recording(args):
+        queries.append(args[0])
+        return fetch_json(args)
+
+    for event in (None, "pull_request", "merge_group"):
+        queries.clear()
+        options = {} if event is None else {"event": event}
+        rows = tally.collect("o/r", "repository-checks.yml", "2026-12-01", "2026-12-01",
+                             fetch_json=recording, fetch_text=fetch_text, **options)
+        assert [row["state"] for row in rows] == ["complete"]
+        listed = [query for query in queries if "/workflows/" in query]
+        assert listed and all(f"?event={event or 'pull_request'}&" in query for query in listed)
+    # A merge-group run has no pull request numbers; the row still counts.
+    assert rows[0]["pr"] == []
+
+
+def test_main_takes_only_the_two_shadow_events() -> None:
+    assert tally.EVENTS == ("pull_request", "merge_group")
+    try:
+        tally.main(["--repo", "o/r", "--since", "2026-12-01", "--until", "2026-12-01", "--event", "push"])
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("an event without a shadow was accepted")
+
+
 def test_main_refuses_bad_dates() -> None:
     try:
         tally.main(["--repo", "o/r", "--since", "yesterday", "--until", "2026-12-01"])

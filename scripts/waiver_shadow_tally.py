@@ -5,7 +5,8 @@ The "waiver shadow" job of validate-rulespec.yml prints one line
 
     WAIVER_SHADOW_TALLY {"matrix": 52, "records": 52, "verdicts": {...}, ...}
 
-This script lists the caller workflow's pull_request runs in a date range,
+This script lists the caller workflow's pull_request runs (or, with
+`--event merge_group`, its merge-group runs) in a date range,
 reads the conclusion of each run's `validate / waiver shadow` job and that
 line from its log, and prints per-run rows and totals, so that "zero
 incremental_missed records over N complete runs" is a number:
@@ -36,6 +37,8 @@ JOB_NAME = "validate / waiver shadow"
 # so the FIRST line that is exactly a tally line is the collector's own.
 TALLY = re.compile(r"^(?:\S+ )?WAIVER_SHADOW_TALLY (\{.*)$")
 RUNS_API_CAP = 1000
+# The events on which validate-rulespec.yml runs the shadow.
+EVENTS = ("pull_request", "merge_group")
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
@@ -128,11 +131,12 @@ def collect(
     since: str,
     until: str,
     *,
+    event: str = "pull_request",
     fetch_json: Callable[[list[str]], object] = gh_json,
     fetch_text: Callable[[str], str] = gh_text,
     warn: Callable[[str], None] = lambda message: print(message, file=sys.stderr),
 ) -> list[dict]:
-    """Rows for every pull_request run, one UTC day per query.
+    """Rows for every run of one event, one UTC day per query.
 
     The runs API returns at most 1,000 results for a filtered query, so the
     range is queried day by day and a day that reaches the cap is reported.
@@ -144,7 +148,7 @@ def collect(
         while True:
             runs = fetch_json([
                 f"repos/{repo}/actions/workflows/{workflow}/runs"
-                f"?event=pull_request&created={day}&per_page=100&page={page}"
+                f"?event={event}&created={day}&per_page=100&page={page}"
             ])
             batch = runs.get("workflow_runs", []) if isinstance(runs, dict) else []
             total = runs.get("total_count", 0) if isinstance(runs, dict) else 0
@@ -189,12 +193,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workflow", default="repository-checks.yml")
     parser.add_argument("--since", required=True, help="YYYY-MM-DD (UTC, inclusive)")
     parser.add_argument("--until", required=True, help="YYYY-MM-DD (UTC, inclusive)")
+    parser.add_argument(
+        "--event",
+        choices=EVENTS,
+        default="pull_request",
+        help="which runs to tally: pull requests (default) or merge groups",
+    )
     parser.add_argument("--json", action="store_true", help="print rows and totals as JSON")
     args = parser.parse_args(argv)
     if not DATE.fullmatch(args.since) or not DATE.fullmatch(args.until):
         parser.error("--since and --until must be YYYY-MM-DD")
     try:
-        rows = collect(args.repo, args.workflow, args.since, args.until)
+        rows = collect(args.repo, args.workflow, args.since, args.until, event=args.event)
     except ValueError as error:
         parser.error(str(error))
     totals = summarize(rows)
