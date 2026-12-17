@@ -84,6 +84,29 @@ on:
         required: false
         type: string
         default: ""
+      changed-legs-on-pull-request:
+        description: >-
+          Opt in to a lighter pull-request run for a monorepo that validates
+          every merge group in full (validate-roots "auto" only). When true,
+          a pull request whose diff holds only files of jurisdiction
+          directories, their encoding manifests and the derived index runs
+          only the legs of those jurisdictions; each leg does exactly what it
+          does in a full run, its own share of the waiver audit included, and
+          the first selected leg carries the repository-wide gates. Every
+          other pull request (a workflow, toolchain, ledger, oracle list,
+          tools, tests, programs or other shared or unknown path, a changed
+          caller input or dependency pin, more than ten jurisdictions, or
+          any error while the diff is read) runs every leg as before. Merge
+          groups, pushes, schedules and manual runs are never narrowed. The
+          legs that do not run cannot report on the pull request: the rest
+          of the waiver audit, and a failure in another jurisdiction, are
+          then found by the merge group. Do not turn it on for a repository
+          without a merge queue that requires this check. The default keeps
+          today's selection. It is not applied together with
+          import-aware-selection, which then decides the legs.
+        required: false
+        type: boolean
+        default: false
       import-aware-selection:
         description: >-
           Opt in to PR jurisdiction selection using base and head module
@@ -600,6 +623,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       matrix: ${{ steps.compute.outputs.matrix }}
+      audit-partition-keys: ${{ steps.compute.outputs.audit-partition-keys }}
       first: ${{ steps.compute.outputs.first }}
       roots: ${{ steps.compute.outputs.roots }}
       allowed-extra: ${{ steps.compute.outputs.allowed-extra }}
@@ -2299,6 +2323,8 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
           HEAD_SHA: ${{ github.sha }}
           IMPORT_AWARE_SELECTION: ${{ inputs.import-aware-selection }}
+          CHANGED_LEGS_ON_PULL_REQUEST: ${{ inputs.changed-legs-on-pull-request }}
+          DEPENDENCY_PINS_CHANGED: ${{ steps.dependency_inputs.outputs.dependency_pins_changed }}
           LEG_START_ORDER: ${{ inputs.leg-start-order }}
           VERIFIER_SCOPE_DROP: ${{ steps.verifier_scope.outputs.scope_drop }}
           VERIFIER_SCOPE_ADD: ${{ steps.verifier_scope.outputs.scope_add }}
@@ -2416,8 +2442,127 @@ jobs:
             # Default callers retain single-subtree selection. Opted-in callers
             # classify the complete diff and expand dependencies from both Git
             # trees. Global gates always use all roots on the first selected leg.
+            #
+            # Opt-in lighter pull-request run (changed-legs-on-pull-request).
+            # The program below prints the legs of the jurisdictions that the
+            # pull request changes, or nothing. Nothing (any shared or unknown
+            # path, any doubt, any error, a failed program) leaves the
+            # selection to the code after it, exactly as without the input:
+            # it can only fail to the larger run. A harness that runs this
+            # step without the input leaves the variables unset.
+            changed_legs=""
+            if [ "${CHANGED_LEGS_ON_PULL_REQUEST:-false}" = "true" ]; then
+              changed_legs_file="$(mktemp)"
+              ALL_SHARDS="${all_shards[*]}" \
+              EVENT_NAME="$EVENT_NAME" \
+              PR_BASE_SHA="$PR_BASE_SHA" \
+              HEAD_SHA="$HEAD_SHA" \
+              IMPORT_AWARE_SELECTION="${IMPORT_AWARE_SELECTION:-false}" \
+              DEPENDENCY_PINS_CHANGED="${DEPENDENCY_PINS_CHANGED:-}" \
+              python3 -I > "$changed_legs_file" <<'CHANGED_LEGS' || : > "$changed_legs_file"
+          # changed-legs-program-start
+          import os
+          import re
+          import subprocess
+          import sys
+
+          # A wider change runs every leg: the saving is small and a change
+          # over many jurisdictions is more often a shared one.
+          LIMIT = 10
+          SHA = re.compile(r"[0-9a-f]{40}")
+
+
+          def full(reason):
+              # No standard output: the caller keeps its usual selection.
+              print(f"changed-legs: not applied ({reason})", file=sys.stderr)
+              raise SystemExit(0)
+
+
+          def changed_legs():
+              shards = os.environ["ALL_SHARDS"].split()
+              known = set(shards)
+              if len(known) != len(shards) or not shards:
+                  full("the shard list is empty or repeats a name")
+              if os.environ.get("EVENT_NAME") != "pull_request":
+                  full("the event is not pull_request")
+              if os.environ.get("IMPORT_AWARE_SELECTION", "") != "false":
+                  full("import-aware-selection decides the legs")
+              if os.environ.get("DEPENDENCY_PINS_CHANGED", "") != "false":
+                  full("a dependency pin changed, or its state is unknown")
+              base = os.environ.get("PR_BASE_SHA", "")
+              head = os.environ.get("HEAD_SHA", "")
+              if SHA.fullmatch(base) is None or SHA.fullmatch(head) is None:
+                  full("the base and the head are not exact commits")
+              for revision in (base, head):
+                  kind = subprocess.run(
+                      ["git", "cat-file", "-t", revision], capture_output=True,
+                  )
+                  if kind.returncode != 0 or kind.stdout.strip() != b"commit":
+                      full("the base or the head commit is not available")
+              # No rename detection: a renamed file lists its old and its new
+              # path, so both jurisdictions are selected. No filter: every
+              # kind of change counts.
+              diff = subprocess.run(
+                  ["git", "diff", "--name-only", "-z", "--no-renames", base, head],
+                  capture_output=True,
+              )
+              if diff.returncode != 0:
+                  full("the diff cannot be read")
+              paths = [path for path in diff.stdout.split(b"\0") if path]
+              if not paths:
+                  full("the diff is empty")
+              legs = set()
+              for raw in paths:
+                  try:
+                      path = raw.decode("utf-8")
+                  except UnicodeDecodeError:
+                      full("a changed path is not UTF-8")
+                  parts = path.split("/")
+                  if (any(part in ("", ".", "..") for part in parts) or "\\" in path
+                          or any(ord(char) < 32 or ord(char) == 127 for char in path)):
+                      full("a changed path is not a plain repository path")
+                  if len(parts) >= 2 and parts[0] in known:
+                      # A file of one jurisdiction directory of the head.
+                      legs.add(parts[0])
+                  elif (len(parts) >= 4 and parts[:2] == [".axiom", "encoding-manifests"]
+                          and parts[2] in known):
+                      # The encoding manifest of a file of that jurisdiction.
+                      # The first selected leg checks every changed manifest.
+                      legs.add(parts[2])
+                  elif len(parts) >= 3 and parts[:2] == [".axiom", "index"]:
+                      # Derived index, as in the usual selection below.
+                      continue
+                  else:
+                      # A workflow, toolchain, ledger, oracle list, tool, test,
+                      # program, source, root file, a jurisdiction directory
+                      # that the head no longer holds, or anything unknown.
+                      full(f"shared or unknown path {path!r}")
+              if not legs:
+                  full("no jurisdiction file changed")
+              if len(legs) > LIMIT:
+                  full(f"{len(legs)} jurisdictions changed, more than {LIMIT}")
+              if legs == known:
+                  full("every leg is selected")
+              return [shard for shard in shards if shard in legs]
+
+
+          try:
+              selected = changed_legs()
+          except SystemExit:
+              raise
+          except BaseException as error:  # fail to the full run, never to a smaller one
+              print(f"changed-legs: not applied (error: {error!r})", file=sys.stderr)
+              raise SystemExit(0)
+          print("changed-legs: scope=changed-legs (" + " ".join(selected) + ")", file=sys.stderr)
+          print(" ".join(selected))
+          # changed-legs-program-end
+          CHANGED_LEGS
+              changed_legs="$(cat "$changed_legs_file")"
+              rm -f "$changed_legs_file"
+            fi
             mapfile -t selected_shards < <(
               ALL_SHARDS="${all_shards[*]}" \
+              CHANGED_LEGS="$changed_legs" \
               EVENT_NAME="$EVENT_NAME" \
               PR_BASE_SHA="$PR_BASE_SHA" \
               HEAD_SHA="$HEAD_SHA" \
@@ -2455,6 +2600,19 @@ jobs:
           event = os.environ.get("EVENT_NAME", "")
           base = os.environ.get("PR_BASE_SHA", "").strip()
           head = os.environ.get("HEAD_SHA", "").strip()
+
+          # changed-legs-on-pull-request: the program above selected the legs
+          # of a pull request. Anything but a proper, smaller list of known
+          # shards is ignored and the usual selection below decides.
+          changed_legs = os.environ.get("CHANGED_LEGS", "").split()
+          if (event == "pull_request" and not import_aware and changed_legs
+                  and len(set(changed_legs)) == len(changed_legs)
+                  and set(changed_legs) < shard_set):
+              print("scope=changed-legs (" + " ".join(changed_legs) + ")", file=sys.stderr)
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  output.write("changed-legs-selected=true\n")
+              emit(set(changed_legs))
+              raise SystemExit
 
           # A scoped drift run (axiom-encode#2094) validates exactly the listed
           # modules; it never applies to pull requests. Any invalid entry keeps
@@ -3567,6 +3725,17 @@ jobs:
               fi
             fi
             shards=("${selected_shards[@]}")
+            # A leg selected by changed-legs-on-pull-request audits the share
+            # of the waiver ledger that it audits in a full run, not the
+            # whole ledger: the audit deals the records over these keys, so
+            # the keys stay the complete shard list. Written only for that
+            # selection; every other run keeps the matrix as its keys.
+            if grep -qx 'changed-legs-selected=true' "$GITHUB_OUTPUT" \
+              && [ "${#shards[@]}" -lt "${#all_shards[@]}" ]; then
+              audit_keys=$(printf '%s\n' "${all_shards[@]}" | python3 -I -c 'import json, sys; print(json.dumps([line.strip() for line in sys.stdin if line.strip()]))')
+              echo "audit-partition-keys=$audit_keys" >> "$GITHUB_OUTPUT"
+              echo "changed-legs: ${#shards[@]} of ${#all_shards[@]} legs run; each audits its usual share of the waiver ledger (${#all_shards[@]} partition keys). The merge group runs every leg." >&2
+            fi
           else
             shards=("__all__")
           fi
@@ -5658,7 +5827,10 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
           PYTHON_VERSION: ${{ inputs.python-version }}
-          AUDIT_PARTITION_KEYS_JSON: ${{ needs.shards.outputs.matrix }}
+          # The matrix, except for a pull request narrowed by
+          # changed-legs-on-pull-request: its legs keep the complete shard
+          # list as keys, so each audits only its usual share.
+          AUDIT_PARTITION_KEYS_JSON: ${{ needs.shards.outputs.audit-partition-keys || needs.shards.outputs.matrix }}
           SHADOW_SHARD: ${{ matrix.shard }}
           SHADOW_VERIFIER_MODE: ${{ needs.shards.outputs.encoder_verifier }}
           # The verifier commit, for the audit report's run identity only.
