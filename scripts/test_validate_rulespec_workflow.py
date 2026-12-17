@@ -7841,26 +7841,32 @@ def test_merge_group_runs_the_full_gate_and_reports_the_required_check() -> None
     # merge group runs on a `gh-readonly-queue/...` ref with its own event
     # name, so any other such condition could skip a gate in the queue only.
     # One more exception: the report-only upload of the incremental waiver
-    # shadow record (pull requests only). It never gates: `continue-on-error`
-    # keeps a failed upload out of the leg's result, and a merge group skips it.
-    shadow_upload_if = "${{ always() && github.event_name == 'pull_request' }}"
+    # shadow record (pull requests, and merge groups only when the caller
+    # sets waiver-shadow-on-merge-group). It never gates: `continue-on-error`
+    # keeps a failed upload out of the leg's result, and `timeout-minutes`
+    # keeps a stalled upload from holding a merge-group leg.
+    shadow_upload_if = (
+        "${{ always() && (github.event_name == 'pull_request' || "
+        "(github.event_name == 'merge_group' && inputs.waiver-shadow-on-merge-group)) }}"
+    )
     shadow_upload = steps["Upload incremental waiver shadow record"]
     assert shadow_upload["if"] == shadow_upload_if
     assert shadow_upload["continue-on-error"] is True
+    assert shadow_upload["timeout-minutes"] == 2
     assert "run" not in shadow_upload
     # The same exception, with the same properties, for the report-only
-    # upload of the validation waiver audit report.
+    # upload of the validation waiver audit report (pull requests only; a
+    # merge group skips it).
+    report_upload_if = "${{ always() && github.event_name == 'pull_request' }}"
     report_upload = steps["Upload validation waiver audit report"]
-    assert report_upload["if"] == shadow_upload_if
+    assert report_upload["if"] == report_upload_if
     assert report_upload["continue-on-error"] is True
     assert "run" not in report_upload
     event_conditions = {
         strict_if: None,
         changed_if: None,
-        shadow_upload_if: {
-            ("validate", "Upload incremental waiver shadow record"),
-            ("validate", "Upload validation waiver audit report"),
-        },
+        shadow_upload_if: {("validate", "Upload incremental waiver shadow record")},
+        report_upload_if: {("validate", "Upload validation waiver audit report")},
     }
     for job_name, job in jobs.items():
         for step in job.get("steps", []):
@@ -7877,26 +7883,39 @@ def test_merge_group_runs_the_full_gate_and_reports_the_required_check() -> None
     assert complete["if"] == "${{ always() }}"
     assert complete["needs"] in ("validate", ["validate"])
     # The only other job with a condition is the report-only shadow collector.
-    # It runs on pull requests only, and the required check does not wait for
-    # it: no job needs it, so a merge group reports `validate / validate`
-    # with the collector skipped.
+    # It runs on pull requests, and on merge groups only when the caller sets
+    # waiver-shadow-on-merge-group (default off). The required check does not
+    # wait for it: no job needs it, so a merge group reports
+    # `validate / validate` whether the collector runs, fails or is skipped.
     assert [name for name, job in jobs.items() if "if" in job] == ["validate-complete", "waiver-shadow"]
     collector = jobs["waiver-shadow"]
     assert collector["name"] == "waiver shadow"
     assert collector["if"] == (
-        "${{ !cancelled() && github.event_name == 'pull_request' "
+        "${{ !cancelled() && (github.event_name == 'pull_request' || "
+        "(github.event_name == 'merge_group' && inputs.waiver-shadow-on-merge-group)) "
         "&& needs.shards.result == 'success' }}"
     )
+    shadow_input = workflow.get("on", workflow.get(True))["workflow_call"]["inputs"][
+        "waiver-shadow-on-merge-group"
+    ]
+    assert shadow_input["type"] == "boolean" and shadow_input["default"] is False
     for name, job in jobs.items():
         needs = job.get("needs", [])
         assert "waiver-shadow" not in ([needs] if isinstance(needs, str) else needs), name
-    # In the ratchet the shadow options are passed on pull requests only, so
-    # a merge group runs the same supervised audit as a push to main.
+    # In the ratchet the shadow options are passed on pull requests, and on a
+    # merge group only with the caller's opt-in. By default a merge group
+    # runs the same supervised audit as a push to main.
     ratchet = steps["Enforce validation waiver ratchet"]["run"]
     shadow = ratchet[ratchet.index("# waiver-shadow-start"):ratchet.index("# waiver-shadow-end")]
     assert ratchet.count("--incremental-shadow-report") == 1
-    assert shadow.index('if [ "${EVENT_NAME:-}" = "pull_request" ]; then') < shadow.index(
-        "--incremental-shadow-report"
+    condition = (
+        '|| { [ "${EVENT_NAME:-}" = "merge_group" ] '
+        '&& [ "${SHADOW_ON_MERGE_GROUP:-}" = "1" ]; }; then'
+    )
+    assert shadow.index('if [ "${EVENT_NAME:-}" = "pull_request" ] \\\n') < shadow.index(condition)
+    assert shadow.index(condition) < shadow.index("--incremental-shadow-report")
+    assert steps["Enforce validation waiver ratchet"]["env"]["SHADOW_ON_MERGE_GROUP"] == (
+        "${{ inputs.waiver-shadow-on-merge-group && '1' || '' }}"
     )
     # A concurrency group would let a newer run cancel a merge-group run, and
     # a cancelled required check removes the entry from the queue.

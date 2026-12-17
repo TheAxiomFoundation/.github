@@ -338,6 +338,16 @@ behavior: `axiom_encode_ref` verifies every pull request. With `main`
 `--encoder-producer-floor` (axiom-encode#2101) and per-file waiver bindings
 (axiom-encode#2097).
 
+### Incremental waiver shadow on a merge group
+
+The report-only shadow of the incremental waiver audit runs on pull requests.
+The `waiver-shadow-on-merge-group` input defaults to `false`. With `true`, a
+merge group runs the shadow too. The shadow's selection runs inside the audit
+step that gates the merge group, so turn the input on only after the selection
+time on pull requests is known: the collector's `WAIVER_SHADOW_TALLY` line has
+`selection_seconds_max`, and `scripts/waiver_shadow_tally.py` reports the
+largest value over a date range. The shadow never changes the audit's result.
+
 ### Changed-jurisdiction legs on a pull request
 
 The `changed-legs-on-pull-request` input defaults to `false`. It is for a

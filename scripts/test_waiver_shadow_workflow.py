@@ -59,16 +59,30 @@ def bash() -> str:
 
 # Workflow shape -------------------------------------------------------------
 
+# Pull requests always; merge groups only when the caller opts in.
+SHADOW_EVENTS = (
+    "(github.event_name == 'pull_request' || (github.event_name == 'merge_group' "
+    "&& inputs.waiver-shadow-on-merge-group))"
+)
+
 
 def test_the_ratchet_passes_the_shadow_only_through_the_probed_block() -> None:
     step = validate_step(RATCHET)
     run = step["run"]
     block = between(run, "# waiver-shadow-start", "# waiver-shadow-end")
+    assert 'if [ "${EVENT_NAME:-}" = "pull_request" ] \\\n' in block
     assert (
-        'if [ "${EVENT_NAME:-}" = "pull_request" ] || [ "${EVENT_NAME:-}" = "merge_group" ]; then'
+        '|| { [ "${EVENT_NAME:-}" = "merge_group" ] && [ "${SHADOW_ON_MERGE_GROUP:-}" = "1" ]; }; then'
         in block
     )
     assert block.count("EVENT_NAME") == 2
+    assert block.count("SHADOW_ON_MERGE_GROUP") == 1
+    # The merge-group shadow is a caller's choice, off by default.
+    declared = workflow()[True]["workflow_call"]["inputs"]["waiver-shadow-on-merge-group"]
+    assert declared["type"] == "boolean" and declared["default"] is False
+    assert step["env"]["SHADOW_ON_MERGE_GROUP"] == (
+        "${{ inputs.waiver-shadow-on-merge-group && '1' || '' }}"
+    )
     # A failed preparation never stops the audit.
     assert '|| shadow_reason="prepare-failed"' in block
     assert "--incremental-shadow-report" in block and "--incremental-shadow-summary" in block
@@ -105,10 +119,9 @@ def test_each_leg_uploads_one_artifact_on_shadow_events_even_after_a_failure() -
     names = [step.get("name") for step in steps]
     upload = steps[names.index(UPLOAD)]
     assert names.index(UPLOAD) == names.index(RATCHET) + 1
-    assert upload["if"] == (
-        "${{ always() && (github.event_name == 'pull_request' "
-        "|| github.event_name == 'merge_group') }}"
-    )
+    assert upload["if"] == "${{ always() && " + SHADOW_EVENTS + " }}"
+    # A stalled artifact service must not hold a leg until the job limit.
+    assert upload["timeout-minutes"] == 2
     assert upload["uses"].startswith("actions/upload-artifact@")
     assert len(upload["uses"].split("@", 1)[1].split()[0]) == 40
     assert upload["with"]["name"] == "waiver-shadow-${{ matrix.shard }}"
@@ -124,8 +137,7 @@ def test_the_collector_is_separate_from_the_required_aggregate() -> None:
     assert collector["name"] == "waiver shadow"
     assert collector["needs"] == ["shards", "validate"]
     assert collector["if"] == (
-        "${{ !cancelled() && (github.event_name == 'pull_request' "
-        "|| github.event_name == 'merge_group') && needs.shards.result == 'success' }}"
+        "${{ !cancelled() && " + SHADOW_EVENTS + " && needs.shards.result == 'success' }}"
     )
     # A superseded (cancelled) run shows no red collector.
     assert "!cancelled()" in collector["if"] and "always()" not in collector["if"]
@@ -154,6 +166,7 @@ def read_only() -> str:
 def run_shadow_block(
     *,
     event: str = "pull_request",
+    on_merge_group: bool = False,
     help_text: str = HELP_WITH_SHADOW,
     partitioned: bool = True,
     comparison_base: str = "1" * 40,
@@ -184,6 +197,8 @@ def run_shadow_block(
             path = repo / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
+            if relative.endswith(".sh"):
+                path.chmod(0o755)
         for relative, link in (base_links or {}).items():
             (repo / relative).parent.mkdir(parents=True, exist_ok=True)
             os.symlink(link, repo / relative)
@@ -233,6 +248,7 @@ echo AUDIT-RUNS
         "RUNNER_TEMP": str(runner_temp),
         "GITHUB_STEP_SUMMARY": str(summary),
         "EVENT_NAME": event,
+        "SHADOW_ON_MERGE_GROUP": "1" if on_merge_group else "",
         "SHADOW_SHARD": "us-az",
         "SHADOW_VERIFIER_MODE": mode,
         "AXIOM_DEPENDENCY_ROOT": str(dependencies),
@@ -267,21 +283,33 @@ def test_shadow_block_passes_the_flags_and_writes_the_expected_binding() -> None
     }
 
 
-def test_shadow_block_runs_on_a_merge_group_as_on_a_pull_request() -> None:
+def test_shadow_block_does_nothing_on_a_merge_group_by_default() -> None:
     result, directory, args = run_shadow_block(event="merge_group")
+    assert result.returncode == 0, result.stderr
+    assert args == []
+    assert not directory.exists()
+    assert "AUDIT-RUNS" in result.stdout
+
+
+def test_shadow_block_runs_on_a_merge_group_when_the_caller_opts_in() -> None:
+    result, directory, args = run_shadow_block(event="merge_group", on_merge_group=True)
     assert result.returncode == 0, result.stderr
     assert args[0] == "--incremental-shadow-report"
     assert args[1] == str(directory / "record.json")
     assert args[2] == "--incremental-shadow-summary"
     assert sorted(item.name for item in directory.iterdir()) == ["expected.json"]
-    assert_marker("unpartitioned-audit", event="merge_group", partitioned=False)
+    assert_marker(
+        "unpartitioned-audit", event="merge_group", on_merge_group=True, partitioned=False
+    )
 
 
-HELP_WITH_BASE_TREE = HELP_WITH_SHADOW + "  --protected-base-tree PROTECTED_BASE_TREE\n"
+HELP_WITH_TREE_ONLY = HELP_WITH_SHADOW + "  --protected-base-tree PROTECTED_BASE_TREE\n"
+HELP_WITH_BASE_TREE = HELP_WITH_TREE_ONLY + "  --protected-base-tree-id PROTECTED_BASE_TREE_ID\n"
 BASE_FILES = {
     "known-validation-gaps.yaml": b"validate_failures: {}\n",
     "us-az/policies/x.yaml": b"format: rulespec/v1\nrules: []\n",
     "tests/test_inputs.py": b"x = 1\n",
+    "tests/run.sh": b"#!/bin/sh\n",
     "bulk/hidden.yaml": b"a: 1\n",
     # Rules that a checkout or an archive would apply. The tree must hold the
     # committed bytes of every path all the same.
@@ -301,7 +329,25 @@ def test_shadow_block_passes_the_base_tree_byte_for_byte() -> None:
         "--incremental-shadow-report", str(directory / "record.json"),
         "--incremental-shadow-summary", args[3],
     ]
-    assert args[4:] == ["--protected-base-tree", str(tree)]
+    assert args[4:6] == ["--protected-base-tree", str(tree)]
+    assert args[6] == "--protected-base-tree-id" and len(args) == 8
+    # The id is the Git tree id of the comparison base, and the directory
+    # has exactly that tree: Git gives the same id for the written files.
+    repo = directory.parent.parent / "rulespec-us"
+    base_tree_id = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD^^{tree}"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    assert args[7] == base_tree_id
+    git = ["git", "-C", str(tree), "-c", "core.autocrlf=false", "-c", "core.fileMode=true"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "add", "-A", "-f"], check=True)
+    written = subprocess.run(
+        [*git, "write-tree"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    shutil.rmtree(tree / ".git")
+    assert written == base_tree_id
+    assert os.access(tree / "tests/run.sh", os.X_OK)
     found = {
         path.relative_to(tree).as_posix(): path.read_bytes()
         for path in tree.rglob("*")
@@ -317,11 +363,64 @@ def test_shadow_block_passes_the_base_tree_byte_for_byte() -> None:
 
 
 def test_shadow_block_omits_the_base_tree_for_a_verifier_without_the_option() -> None:
-    result, directory, args = run_shadow_block(base_files=BASE_FILES)
-    assert result.returncode == 0, result.stderr
-    assert "--protected-base-tree" not in args
-    assert len(args) == 4
-    assert not (directory.parent / "waiver-shadow-base-tree").exists()
+    # A verifier that takes a tree with no tree id cannot bind the tree to
+    # the base commit, so it gets no tree either.
+    for help_text in (HELP_WITH_SHADOW, HELP_WITH_TREE_ONLY):
+        result, directory, args = run_shadow_block(base_files=BASE_FILES, help_text=help_text)
+        assert result.returncode == 0, result.stderr
+        assert "--protected-base-tree" not in args
+        assert len(args) == 4
+        assert not (directory.parent / "waiver-shadow-base-tree").exists()
+
+
+def test_the_base_tree_writer_never_writes_through_a_link() -> None:
+    # A tree with a link and a directory under one name. Git does not make
+    # one, and a filesystem that folds case gives the same clash for names
+    # that differ in case.
+    stage = validate_step(STAGE)["run"]
+    body = between(stage, "<<'PYBASETREE'\n", "PYBASETREE\n")
+    with tempfile.TemporaryDirectory() as raw:
+        repo, outside = Path(raw) / "repo", Path(raw) / "outside"
+        outside.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        git = ["git", "-C", str(repo), "-c", "user.email=t@example.com", "-c", "user.name=T"]
+
+        def obj(*arguments: str, data: bytes) -> str:
+            return subprocess.run(
+                [*git, *arguments], input=data, check=True, capture_output=True
+            ).stdout.decode().strip()
+
+        link = obj("hash-object", "-w", "--stdin", data=str(outside).encode())
+        blob = obj("hash-object", "-w", "--stdin", data=b"escaped\n")
+        inner = obj("mktree", data=f"100644 blob {blob}\tfile\n".encode())
+        made = subprocess.run(
+            [*git, "mktree"],
+            input=f"120000 blob {link}\ta\n040000 tree {inner}\ta\n".encode(),
+            capture_output=True,
+        )
+        if made.returncode != 0:
+            return  # this Git refuses to build the tree at all
+        commit = obj("commit-tree", made.stdout.decode().strip(), "-m", "x", data=b"")
+        script = Path(raw) / "writer.py"
+        script.write_text(body)
+        result = subprocess.run(
+            [sys.executable, "-I", str(script), commit, str(Path(raw) / "tree")],
+            cwd=repo, capture_output=True, text=True,
+        )
+        assert result.returncode != 0
+        assert list(outside.iterdir()) == []
+
+
+def test_a_base_tree_that_cannot_be_removed_never_stops_the_audit() -> None:
+    block = between(
+        validate_step(RATCHET)["run"], "# waiver-shadow-start", "# waiver-shadow-end"
+    )
+    # No removal is followed by `|| true`, and each one is the condition of
+    # an `if`, so `set -e` cannot stop the step there.
+    assert "|| true\n                  echo" not in block
+    assert 'if rm -rf "$shadow_base_tree" 2>/dev/null \\' in block
+    assert 'if ! rm -rf "$shadow_base_tree" 2>/dev/null; then' in block
+    assert block.count('rm -rf "$shadow_base_tree"') == 2
 
 
 def test_shadow_block_omits_a_base_tree_of_another_ledger() -> None:
@@ -744,10 +843,42 @@ def test_collector_tally_counts_verdicts() -> None:
     result, _ = run_collector(files)
     assert result.returncode == 0
     assert tally(result) == {
-        "incomplete": 0, "matrix": 3, "missing": 0, "off": False, "records": 3, "unavailable": 0,
+        "event": "", "incomplete": 0, "matrix": 3, "missing": 0, "narrowed": False, "off": False,
+        "partition_keys": 3, "records": 3, "selection_seconds_max": None,
+        "selection_seconds_sum": None, "unavailable": 0,
         "unsafe": 0, "untrusted": False, "validate_result": "success",
         "verdicts": {"agree": 2, "incremental_extra": 1},
     }
+    assert validate_step_env("SHADOW_EVENT") == "${{ github.event_name }}"
+
+
+def test_collector_tally_carries_the_selection_time() -> None:
+    files = complete()
+    for shard, seconds in zip(SHARDS, (0.25, 41.5, "7")):
+        files[f"waiver-shadow-{shard}"]["record.json"] = record(shard, selection_seconds=seconds)
+    result, _ = run_collector(files)
+    assert result.returncode == 0
+    found = tally(result)
+    # A value that is not a number is not counted.
+    assert found["selection_seconds_max"] == 41.5
+    assert found["selection_seconds_sum"] == 41.75
+
+
+def test_collector_tally_marks_a_run_narrowed_to_some_legs() -> None:
+    # A pull request narrowed by changed-legs-on-pull-request audits only its
+    # legs: the matrix is a part of the audit's key list.
+    result, _ = run_collector(complete(), partition_keys=json.dumps([*SHARDS, "us-zz", "us-yy"]))
+    line = next(item for item in result.stdout.splitlines() if "WAIVER_SHADOW_TALLY " in item)
+    found = json.loads(line.split("WAIVER_SHADOW_TALLY ", 1)[1])
+    assert found["matrix"] == len(SHARDS)
+    assert found["partition_keys"] == len(SHARDS) + 2
+    assert found["narrowed"] is True
+
+
+def validate_step_env(name: str) -> str:
+    steps = workflow()["jobs"]["waiver-shadow"]["steps"]
+    check = next(step for step in steps if step.get("name") == "Check incremental waiver shadow records")
+    return check["env"][name]
 
 
 def caller_workflows_changed(path: str, text: str) -> str:

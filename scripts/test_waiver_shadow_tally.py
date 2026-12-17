@@ -13,7 +13,8 @@ import waiver_shadow_tally as tally  # noqa: E402
 
 def line(**values) -> str:
     base = {
-        "matrix": 52, "records": 52, "verdicts": {"agree": 52}, "unavailable": 0, "off": False,
+        "matrix": 52, "partition_keys": 52, "narrowed": False, "event": "pull_request",
+        "records": 52, "verdicts": {"agree": 52}, "unavailable": 0, "off": False,
         "unsafe": 0, "missing": 0, "incomplete": 0, "validate_result": "success", "untrusted": False,
     }
     base.update(values)
@@ -44,6 +45,102 @@ def test_classify_orders_unsafe_before_everything() -> None:
     assert tally.classify("failure", json.loads(line().split(" ", 2)[2])) == "incomplete"
     assert tally.classify("success", json.loads(line(untrusted=True).split(" ", 2)[2])) == "untrusted"
     assert tally.classify("success", {k: v for k, v in json.loads(line().split(" ", 2)[2]).items() if k != "untrusted"}) == "untrusted"
+
+
+def parsed(**values) -> dict:
+    return json.loads(line(**values).split(" ", 2)[2])
+
+
+# Known-bad: a pull request narrowed to 3 of 52 legs has a record on each of
+# its 3 legs. It was counted as a complete comparison.
+def test_a_run_of_some_legs_is_narrowed_and_not_complete() -> None:
+    narrowed = parsed(matrix=3, records=3, verdicts={"agree": 3}, narrowed=True)
+    assert tally.classify("success", narrowed) == "narrowed"
+    # The key count alone decides too, and wins over a wrong flag.
+    assert tally.classify("success", parsed(matrix=3, records=3, narrowed=False)) == "narrowed"
+    assert tally.classify("success", parsed(narrowed=True)) == "narrowed"
+    for bad in (True, "52", None, 52.0):
+        assert tally.classify("success", parsed(partition_keys=bad)) == "narrowed"
+    # A tally line of a collector older than the key count proves no
+    # complete matrix for a pull request; a merge group runs every leg.
+    old = {k: v for k, v in parsed().items() if k not in ("partition_keys", "narrowed", "event")}
+    assert tally.classify("success", old) == "narrowed"
+    assert tally.classify("success", old, assume_complete=True) == "complete"
+    assert tally.classify("success", narrowed, assume_complete=True) == "narrowed"
+    # A narrowed run is still unsafe, missing or untrusted first.
+    assert tally.classify("failure", parsed(matrix=3, records=3, narrowed=True, unsafe=1)) == "unsafe"
+    assert tally.classify("success", parsed(matrix=3, records=3, narrowed=True, untrusted=True)) == "untrusted"
+
+    runs = [{"id": 1, "head_sha": "a", "created_at": "t1"}, {"id": 2, "head_sha": "b", "created_at": "t2"}]
+    logs = {11: line(), 12: line(matrix=3, records=3, verdicts={"agree": 2, "incremental_extra": 1}, narrowed=True)}
+    fetch_json, fetch_text = fake(runs, {1: [job(11, "success")], 2: [job(12, "success")]}, logs)
+    rows = tally.collect("o/r", "w.yml", "2026-12-01", "2026-12-01", fetch_json=fetch_json, fetch_text=fetch_text)
+    totals = tally.summarize(rows)
+    assert [row["state"] for row in rows] == ["complete", "narrowed"]
+    assert totals["complete_runs"] == 1 and totals["narrowed_runs"] == 1
+    assert totals["event"] == "pull_request"
+    assert totals["selection_seconds_max"] is None and totals["runs_with_selection_seconds"] == 0
+    timed = tally.summarize([
+        {"state": "complete", "tally": parsed(selection_seconds_max=3.5)},
+        {"state": "narrowed", "tally": parsed(selection_seconds_max=61.0)},
+        {"state": "complete", "tally": parsed(selection_seconds_max=True)},
+        {"state": "not-run", "tally": None},
+    ])
+    assert timed["selection_seconds_max"] == 61.0 and timed["runs_with_selection_seconds"] == 2
+    # The narrowed run's records are still counted by verdict.
+    assert totals["records_by_verdict"] == {"agree": 54, "incremental_extra": 1}
+
+
+HEAD = "c" * 40
+
+
+def merge_group_run(**values) -> dict:
+    run = {"id": 1, "head_sha": HEAD, "created_at": "t1", "event": "merge_group",
+           "head_branch": "gh-readonly-queue/main/pr-7-" + "d" * 40, "pull_requests": []}
+    run.update(values)
+    return run
+
+
+def merge_group_rows(run: dict, files, log: str | None = None) -> list[dict]:
+    fetch_json, fetch_text = fake([run], {1: [job(11, "success")]}, {11: log or line(event="merge_group")})
+
+    def with_commits(args):
+        if "/commits/" in args[0]:
+            if isinstance(files, Exception):
+                raise files
+            return files
+        return fetch_json(args)
+
+    return tally.collect("o/r", "w.yml", "2026-12-01", "2026-12-01", event="merge_group",
+                         fetch_json=with_commits, fetch_text=fetch_text)
+
+
+def test_a_merge_group_run_is_trusted_by_its_own_rule() -> None:
+    clean = {"files": [{"filename": "us-az/policies/x.yaml"}]}
+    row = merge_group_rows(merge_group_run(), clean)[0]
+    assert row["state"] == "complete" and row["untrusted_reasons"] == [] and row["event"] == "merge_group"
+    assert tally.summarize([row], event="merge_group")["event"] == "merge_group"
+    cases = [
+        (merge_group_run(), {"files": [{"filename": ".github/workflows/repository-checks.yml"}]}, "changes .github/"),
+        (merge_group_run(), {"files": [{"filename": "a", "previous_filename": ".github/a"}]}, "changes .github/"),
+        (merge_group_run(event="pull_request"), clean, "not a merge_group run"),
+        (merge_group_run(head_branch="main"), clean, "not on a merge queue branch"),
+        (merge_group_run(head_sha="abc"), clean, "names no head commit"),
+        (merge_group_run(), {"files": [{"filename": "a"}] * 300}, "not complete"),
+        (merge_group_run(), {}, "missing or not complete"),
+        (merge_group_run(), {"files": [{"name": "a"}]}, "cannot be read"),
+        (merge_group_run(), tally.subprocess.CalledProcessError(1, "gh"), "cannot be read"),
+    ]
+    for run, files, reason in cases:
+        row = merge_group_rows(run, files)[0]
+        assert row["state"] == "untrusted", (reason, row)
+        assert any(reason in item for item in row["untrusted_reasons"]), (reason, row)
+    # The collector's own flag still counts.
+    assert merge_group_rows(merge_group_run(), clean, line(untrusted=True))[0]["state"] == "untrusted"
+    # A pull-request run is not judged by this rule.
+    fetch_json, fetch_text = fake([merge_group_run()], {1: [job(11, "success")]}, {11: line()})
+    rows = tally.collect("o/r", "w.yml", "2026-12-01", "2026-12-01", fetch_json=fetch_json, fetch_text=fetch_text)
+    assert rows[0]["state"] == "complete" and rows[0]["untrusted_reasons"] == []
 
 
 def fake(runs: list[dict], jobs: dict[int, list[dict]], logs: dict[int, str], *, total: int | None = None):
@@ -124,7 +221,7 @@ def test_collect_lists_the_runs_of_the_event_it_is_given() -> None:
         queries.append(args[0])
         return fetch_json(args)
 
-    for event in (None, "pull_request", "merge_group"):
+    for event in (None, "pull_request"):
         queries.clear()
         options = {} if event is None else {"event": event}
         rows = tally.collect("o/r", "repository-checks.yml", "2026-12-01", "2026-12-01",
@@ -132,8 +229,25 @@ def test_collect_lists_the_runs_of_the_event_it_is_given() -> None:
         assert [row["state"] for row in rows] == ["complete"]
         listed = [query for query in queries if "/workflows/" in query]
         assert listed and all(f"?event={event or 'pull_request'}&" in query for query in listed)
-    # A merge-group run has no pull request numbers; the row still counts.
     assert rows[0]["pr"] == []
+    queries.clear()
+    rows = merge_group_rows_recording(queries)
+    assert any("?event=merge_group&" in query for query in queries)
+    # A merge-group run has no pull request numbers; the row still counts.
+    assert rows[0]["pr"] == [] and rows[0]["state"] == "complete"
+
+
+def merge_group_rows_recording(queries: list) -> list[dict]:
+    fetch_json, fetch_text = fake([merge_group_run()], {1: [job(11, "success")]}, {11: line(event="merge_group")})
+
+    def recording(args):
+        queries.append(args[0])
+        if "/commits/" in args[0]:
+            return {"files": []}
+        return fetch_json(args)
+
+    return tally.collect("o/r", "w.yml", "2026-12-01", "2026-12-01", event="merge_group",
+                         fetch_json=recording, fetch_text=fetch_text)
 
 
 def test_main_takes_only_the_two_shadow_events() -> None:
