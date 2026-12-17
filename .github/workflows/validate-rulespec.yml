@@ -88,22 +88,27 @@ on:
         description: >-
           Opt in to a lighter pull-request run for a monorepo that validates
           every merge group in full (validate-roots "auto" only). When true,
-          a pull request whose diff holds only files of jurisdiction
-          directories, their encoding manifests and the derived index runs
-          only the legs of those jurisdictions; each leg does exactly what it
-          does in a full run, its own share of the waiver audit included, and
-          the first selected leg carries the repository-wide gates. Every
-          other pull request (a workflow, toolchain, ledger, oracle list,
-          tools, tests, programs or other shared or unknown path, a changed
-          caller input or dependency pin, more than ten jurisdictions, or
-          any error while the diff is read) runs every leg as before. Merge
-          groups, pushes, schedules and manual runs are never narrowed. The
-          legs that do not run cannot report on the pull request: the rest
-          of the waiver audit, and a failure in another jurisdiction, are
-          then found by the merge group. Do not turn it on for a repository
-          without a merge queue that requires this check. The default keeps
-          today's selection. It is not applied together with
-          import-aware-selection, which then decides the legs.
+          a pull request from a branch of the same repository against the
+          default branch, whose diff holds only regular files of jurisdiction
+          directories, encoding manifests whose applied files all lie in the
+          manifest folder's jurisdiction, and the derived index, runs only
+          the legs of those jurisdictions. Each leg does what it does in a
+          full run, and the first selected leg carries the repository-wide
+          gates. Every other pull request (a workflow, toolchain, ledger,
+          oracle list, tools, tests, programs or other shared or unknown
+          path, a symbolic link or submodule, a removed or unreadable
+          manifest, a fork, another base branch, a changed caller input or
+          dependency pin, more than ten jurisdictions, or any error while
+          the diff is read) runs every leg as before. Merge groups, pushes,
+          schedules and manual runs are never narrowed. The waiver audit of
+          a narrowed run is NOT exhaustive: the audit keys stay the complete
+          shard list, so N legs audit an arbitrary N of every K records (K =
+          number of shards; the records are dealt by sorted path or by cost,
+          not by jurisdiction). The complete audit, and a failure in another
+          jurisdiction, are then found by the merge group. Do not turn it on
+          for a repository without a merge queue that requires this check.
+          The default keeps today's selection. It is not applied together
+          with import-aware-selection, which then decides the legs.
         required: false
         type: boolean
         default: false
@@ -2324,6 +2329,10 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
           IMPORT_AWARE_SELECTION: ${{ inputs.import-aware-selection }}
           CHANGED_LEGS_ON_PULL_REQUEST: ${{ inputs.changed-legs-on-pull-request }}
+          REPOSITORY: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name || '' }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref || '' }}
           DEPENDENCY_PINS_CHANGED: ${{ steps.dependency_inputs.outputs.dependency_pins_changed }}
           LEG_START_ORDER: ${{ inputs.leg-start-order }}
           VERIFIER_SCOPE_DROP: ${{ steps.verifier_scope.outputs.scope_drop }}
@@ -2459,8 +2468,13 @@ jobs:
               HEAD_SHA="$HEAD_SHA" \
               IMPORT_AWARE_SELECTION="${IMPORT_AWARE_SELECTION:-false}" \
               DEPENDENCY_PINS_CHANGED="${DEPENDENCY_PINS_CHANGED:-}" \
+              REPOSITORY="${REPOSITORY:-}" \
+              DEFAULT_BRANCH="${DEFAULT_BRANCH:-}" \
+              PR_HEAD_REPOSITORY="${PR_HEAD_REPOSITORY:-}" \
+              PR_BASE_REF="${PR_BASE_REF:-}" \
               python3 -I > "$changed_legs_file" <<'CHANGED_LEGS' || : > "$changed_legs_file"
           # changed-legs-program-start
+          import json
           import os
           import re
           import subprocess
@@ -2489,6 +2503,14 @@ jobs:
                   full("import-aware-selection decides the legs")
               if os.environ.get("DEPENDENCY_PINS_CHANGED", "") != "false":
                   full("a dependency pin changed, or its state is unknown")
+              # Only a branch of this repository against its default branch:
+              # that is the pull request the merge queue validates in full.
+              repository = os.environ.get("REPOSITORY", "")
+              if not repository or os.environ.get("PR_HEAD_REPOSITORY", "") != repository:
+                  full("the pull request comes from a fork, or its repository is unknown")
+              default_branch = os.environ.get("DEFAULT_BRANCH", "")
+              if not default_branch or os.environ.get("PR_BASE_REF", "") != default_branch:
+                  full("the base is not the default branch, or it is unknown")
               base = os.environ.get("PR_BASE_SHA", "")
               head = os.environ.get("HEAD_SHA", "")
               if SHA.fullmatch(base) is None or SHA.fullmatch(head) is None:
@@ -2501,18 +2523,33 @@ jobs:
                       full("the base or the head commit is not available")
               # No rename detection: a renamed file lists its old and its new
               # path, so both jurisdictions are selected. No filter: every
-              # kind of change counts.
+              # kind of change counts. Two dots: everything that differs
+              # between the base and the head, also when the head does not
+              # hold the base. Raw output, for the file modes.
               diff = subprocess.run(
-                  ["git", "diff", "--name-only", "-z", "--no-renames", base, head],
+                  ["git", "diff", "--raw", "--abbrev=40", "-z", "--no-renames", base, head],
                   capture_output=True,
               )
               if diff.returncode != 0:
                   full("the diff cannot be read")
-              paths = [path for path in diff.stdout.split(b"\0") if path]
-              if not paths:
+              fields = diff.stdout.split(b"\0")
+              if fields and fields[-1] == b"":
+                  fields.pop()
+              if not fields:
                   full("the diff is empty")
+              if len(fields) % 2:
+                  full("the diff has an unknown form")
               legs = set()
-              for raw in paths:
+              for meta, raw in zip(fields[0::2], fields[1::2]):
+                  record = meta.split(b" ")
+                  if (len(record) != 5 or not record[0].startswith(b":")
+                          or re.fullmatch(rb"[ACDMT]", record[4]) is None or not raw):
+                      full("the diff has an unknown form")
+                  modes = {record[0][1:], record[1]}
+                  if not modes <= {b"000000", b"100644", b"100755"}:
+                      # A symbolic link can point a jurisdiction directory at
+                      # another one; a submodule is not a file. Either side.
+                      full("a changed path is a symbolic link or not a regular file")
                   try:
                       path = raw.decode("utf-8")
                   except UnicodeDecodeError:
@@ -2526,8 +2563,34 @@ jobs:
                       legs.add(parts[0])
                   elif (len(parts) >= 4 and parts[:2] == [".axiom", "encoding-manifests"]
                           and parts[2] in known):
-                      # The encoding manifest of a file of that jurisdiction.
-                      # The first selected leg checks every changed manifest.
+                      # The encoding manifest of files of that jurisdiction.
+                      # Its folder names the jurisdiction, but its content
+                      # names the files: every applied file must be inside
+                      # that jurisdiction. A manifest that the head does not
+                      # hold, that cannot be parsed or that names a file
+                      # elsewhere runs every leg. The first selected leg
+                      # checks every changed manifest.
+                      if not path.endswith(".json") or record[1] == b"000000":
+                          full(f"manifest removed or not JSON {path!r}")
+                      blob = subprocess.run(
+                          ["git", "cat-file", "blob", record[3].decode("ascii")],
+                          capture_output=True,
+                      )
+                      if blob.returncode != 0:
+                          full(f"manifest cannot be read {path!r}")
+                      try:
+                          applied = json.loads(blob.stdout.decode("utf-8"))["applied_files"]
+                      except (ValueError, KeyError, TypeError):
+                          full(f"manifest cannot be parsed {path!r}")
+                      if not isinstance(applied, list) or not applied:
+                          full(f"manifest names no applied file {path!r}")
+                      for item in applied:
+                          recorded = item.get("path") if isinstance(item, dict) else None
+                          if (not isinstance(recorded, str)
+                                  or recorded.split("/")[0] != parts[2]
+                                  or len(recorded.split("/")) < 2
+                                  or any(part in ("", ".", "..") for part in recorded.split("/"))):
+                              full(f"manifest names a file outside its jurisdiction {path!r}")
                       legs.add(parts[2])
                   elif len(parts) >= 3 and parts[:2] == [".axiom", "index"]:
                       # Derived index, as in the usual selection below.
@@ -8598,6 +8661,9 @@ jobs:
         env:
           SHADOW_ROOT: ${{ runner.temp }}/waiver-shadow
           SHADOW_MATRIX: ${{ needs.shards.outputs.matrix }}
+          # Set only for a pull request narrowed by
+          # changed-legs-on-pull-request: the audit's complete key list.
+          SHADOW_PARTITION_KEYS: ${{ needs.shards.outputs.audit-partition-keys }}
           SHADOW_HEAD: ${{ github.sha }}
           SHADOW_VALIDATE_RESULT: ${{ needs.validate.result }}
           SHADOW_WORKFLOWS_CHANGED: ${{ needs.shards.outputs.caller_workflows_changed }}
@@ -8652,6 +8718,27 @@ jobs:
           ):
               print("::error::Waiver shadow: the shard matrix is not a list of distinct names.")
               sys.exit(1)
+          # A record names the number of keys its audit was dealt over. That
+          # is the matrix, except on a pull request narrowed by
+          # changed-legs-on-pull-request: its legs keep the complete shard
+          # list as audit keys, so the count is that list's and the matrix
+          # is a part of it. One record per leg that ran is still required.
+          key_count = len(matrix)
+          keys_raw = os.environ.get("SHADOW_PARTITION_KEYS", "")
+          if keys_raw:
+              try:
+                  keys = json.loads(keys_raw)
+              except json.JSONDecodeError:
+                  keys = None
+              if (
+                  not isinstance(keys, list)
+                  or not all(isinstance(item, str) and item for item in keys)
+                  or len(set(keys)) != len(keys)
+                  or not set(matrix) <= set(keys)
+              ):
+                  print("::error::Waiver shadow: the audit partition keys are not a list of distinct names that holds the matrix.")
+                  sys.exit(1)
+              key_count = len(keys)
 
           def load(path):
               # Symlinks inside an artifact are refused before load() runs.
@@ -8744,9 +8831,9 @@ jobs:
               if (
                   not isinstance(partition, dict)
                   or partition.get("key") != shard
-                  or partition.get("count") != len(matrix)
+                  or partition.get("count") != key_count
               ):
-                  unsafe.append(f"{shard}: unbound (record partition {partition!r}, expected {shard!r} of {len(matrix)})")
+                  unsafe.append(f"{shard}: unbound (record partition {partition!r}, expected {shard!r} of {key_count})")
                   continue
               if (
                   not isinstance(binding, dict)

@@ -90,8 +90,12 @@ def select(changes=None, *, shards=SHARDS, env=None, mutate=None, index=None, ba
         variables = {
             'ALL_SHARDS': ' '.join(shards if all_shards is None else all_shards),
             'EVENT_NAME': 'pull_request',
-            'PR_BASE_SHA': base_commit if base is None else base,
-            'HEAD_SHA': head_commit if head is None else head,
+            'PR_BASE_SHA': base_commit if base is None else (base(root) if callable(base) else base),
+            'HEAD_SHA': head_commit if head is None else (head(root) if callable(head) else head),
+            'REPOSITORY': 'TheAxiomFoundation/rulespec-us',
+            'PR_HEAD_REPOSITORY': 'TheAxiomFoundation/rulespec-us',
+            'DEFAULT_BRANCH': 'main',
+            'PR_BASE_REF': 'main',
             'IMPORT_AWARE_SELECTION': 'false',
             'DEPENDENCY_PINS_CHANGED': 'false',
         }
@@ -107,12 +111,18 @@ def select(changes=None, *, shards=SHARDS, env=None, mutate=None, index=None, ba
         return result.stdout.split(), result.stderr, result.returncode
 
 
+def manifest(*paths):
+    return json.dumps({'applied_files': [{'path': path, 'sha256': 'a' * 64} for path in paths]}) + '\n'
+
+
 def unit(shard, name='b'):
     """One encoded unit: its module, its companion test and its manifest."""
     return {
         f'{shard}/statutes/{name}.yaml': MODULE,
         f'{shard}/statutes/{name}.test.yaml': 'tests: []\n',
-        f'.axiom/encoding-manifests/{shard}/statutes/{name}.json': '{}\n',
+        f'.axiom/encoding-manifests/{shard}/statutes/{name}.json': manifest(
+            f'{shard}/statutes/{name}.yaml', f'{shard}/statutes/{name}.test.yaml',
+        ),
     }
 
 
@@ -143,7 +153,9 @@ class SelectedLegs(unittest.TestCase):
         self.assertLegs(['us-il', 'us'], select({**unit('us'), **unit('us-il')}))
 
     def test_a_manifest_alone_selects_its_jurisdiction(self):
-        self.assertLegs(['us-ms'], select({'.axiom/encoding-manifests/us-ms/statutes/a.json': '{}\n'}))
+        self.assertLegs(['us-ms'], select({
+            '.axiom/encoding-manifests/us-ms/statutes/a.json': manifest('us-ms/statutes/a.yaml'),
+        }))
 
     def test_deleted_and_changed_files_count(self):
         self.assertLegs(['us-co'], select({'us-co/statutes/a.test.yaml': None}))
@@ -158,6 +170,24 @@ class SelectedLegs(unittest.TestCase):
             (root / 'us-tx/statutes/moved.yaml').write_text((root / 'us-ak/statutes/a.yaml').read_text())
             (root / 'us-ak/statutes/a.yaml').unlink()
         self.assertLegs(['us-ak', 'us-tx'], select(mutate=move))
+
+    def test_a_merge_commit_head_gives_the_pull_request_changes_only(self):
+        # The real shape: the base is the tip of main, which moved (a shared
+        # file) after the branch started, and the head is GitHub's merge of
+        # the branch into that tip.
+        def merge(root):
+            git(root, 'checkout', '-q', '-b', 'candidate')
+            for path, content in unit('us-il').items():
+                write(root, path, content)
+            commit(root)
+            git(root, 'checkout', '-q', 'main')
+            write(root, 'tools/check.py', 'after\n')
+            commit(root)
+            git(root, 'merge', '-q', '--no-ff', '-m', 'merge', 'candidate')
+        # (The helper adds an empty commit after `merge`; the head is the merge.)
+        result = select(mutate=merge, head=lambda root: git(root, 'rev-parse', 'HEAD~1'),
+                        base=lambda root: git(root, 'rev-parse', 'HEAD~1^1'))
+        self.assertLegs(['us-il'], result)
 
     def test_ten_jurisdictions_is_the_most_that_is_narrowed(self):
         shards = [f'us-{a}{b}' for a in 'ab' for b in 'abcdefgh']
@@ -240,6 +270,120 @@ class NotApplied(unittest.TestCase):
         # refused by kind. Both read "not available".
         self.assertNotApplied(select(unit('us-il'), base=tree), 'not available')
 
+    def test_a_manifest_that_names_a_file_of_another_jurisdiction_or_cannot_be_read(self):
+        path = '.axiom/encoding-manifests/us-il/statutes/b.json'
+        reason = {
+            manifest('us-co/statutes/a.yaml'): 'outside its jurisdiction',
+            manifest('us-il/statutes/b.yaml', 'us-co/statutes/a.yaml'): 'outside its jurisdiction',
+            manifest('us-il/../us-co/statutes/a.yaml'): 'outside its jurisdiction',
+            manifest('us-il'): 'outside its jurisdiction',
+            manifest('us-il-old/statutes/a.yaml'): 'outside its jurisdiction',
+            json.dumps({'applied_files': [{'sha256': 'a' * 64}]}): 'outside its jurisdiction',
+            json.dumps({'applied_files': ['us-il/statutes/b.yaml']}): 'outside its jurisdiction',
+            json.dumps({'applied_files': []}): 'names no applied file',
+            json.dumps({'applied_files': {'path': 'us-il/statutes/b.yaml'}}): 'names no applied file',
+            json.dumps({'files': []}): 'cannot be parsed',
+            json.dumps(['us-il/statutes/b.yaml']): 'cannot be parsed',
+            '{not json': 'cannot be parsed',
+            '': 'cannot be parsed',
+        }
+        for content, expected in reason.items():
+            with self.subTest(content=content):
+                changes = {**unit('us-il'), path: content}
+                self.assertNotApplied(select(changes), expected)
+        # A manifest that is not a .json file, and one that the head removes.
+        self.assertNotApplied(select({**unit('us-il'), path[:-5] + '.txt': manifest('us-il/statutes/b.yaml')}),
+                              'manifest removed or not JSON')
+        removed = '.axiom/encoding-manifests/us-il/statutes/old.json'
+        self.assertNotApplied(select({removed: None, **unit('us-il')}, extra=(removed,)),
+                              'manifest removed or not JSON')
+
+    def test_a_symbolic_link_or_a_submodule_in_the_diff(self):
+        def link(path, target):
+            def mutate(root):
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).symlink_to(target)
+            return mutate
+        reason = 'a symbolic link or not a regular file'
+        # A directory of one jurisdiction that points at another one.
+        self.assertNotApplied(select(mutate=link('us-il/regulations', '../us-co/statutes')), reason)
+        self.assertNotApplied(select(unit('us-il'), mutate=link('us-il/statutes/c.yaml', 'a.yaml')), reason)
+        # A link that the head replaces by a regular file: the base side counts.
+        def replace(root):
+            (root / 'us-il/statutes/link.yaml').unlink()
+            (root / 'us-il/statutes/link.yaml').write_text(MODULE)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository(root, SHARDS)
+            (root / 'us-il/statutes/link.yaml').symlink_to('a.yaml')
+            base = commit(root)
+            replace(root)
+            head = commit(root)
+            result = subprocess.run(
+                [sys.executable, '-I', '-c', PROGRAM.group(1)], cwd=root, capture_output=True, text=True,
+                env={**os.environ, 'ALL_SHARDS': ' '.join(SHARDS), 'EVENT_NAME': 'pull_request',
+                     'PR_BASE_SHA': base, 'HEAD_SHA': head, 'IMPORT_AWARE_SELECTION': 'false',
+                     'DEPENDENCY_PINS_CHANGED': 'false', 'REPOSITORY': 'o/r', 'PR_HEAD_REPOSITORY': 'o/r',
+                     'DEFAULT_BRANCH': 'main', 'PR_BASE_REF': 'main'},
+            )
+            self.assertNotApplied((result.stdout.split(), result.stderr, result.returncode), reason)
+        def submodule(root):
+            git(root, 'update-index', '--add', '--cacheinfo', f'160000,{"1" * 40},us-il/vendor')
+        self.assertNotApplied(select(unit('us-il'), index=submodule), reason)
+
+    def test_a_fork_or_a_base_that_is_not_the_default_branch(self):
+        for env, reason in (
+            ({'PR_HEAD_REPOSITORY': 'someone/rulespec-us'}, 'fork'),
+            ({'PR_HEAD_REPOSITORY': ''}, 'fork'),
+            ({'PR_HEAD_REPOSITORY': None}, 'fork'),
+            ({'REPOSITORY': '', 'PR_HEAD_REPOSITORY': ''}, 'fork'),
+            ({'REPOSITORY': None, 'PR_HEAD_REPOSITORY': None}, 'fork'),
+            ({'PR_BASE_REF': 'release'}, 'not the default branch'),
+            ({'PR_BASE_REF': ''}, 'not the default branch'),
+            ({'PR_BASE_REF': None}, 'not the default branch'),
+            ({'DEFAULT_BRANCH': '', 'PR_BASE_REF': ''}, 'not the default branch'),
+            ({'DEFAULT_BRANCH': None, 'PR_BASE_REF': None}, 'not the default branch'),
+        ):
+            with self.subTest(env=env):
+                self.assertNotApplied(select(unit('us-il'), env=env), reason)
+
+    def test_a_top_level_file_with_the_name_of_a_shard(self):
+        # Not a file of a jurisdiction directory: one path segment only.
+        self.assertNotApplied(select({'us-zz': 'x\n', **unit('us-il')}, all_shards=SHARDS + ['us-zz']),
+                              "shared or unknown path 'us-zz'")
+
+    def test_a_base_that_is_a_tree_of_this_repository(self):
+        # `git diff <tree> <commit>` works; only a commit is an exact base.
+        tree = lambda root: git(root, 'rev-parse', 'HEAD~1^{tree}')
+        self.assertNotApplied(select(unit('us-il'), base=tree), 'not available')
+        self.assertNotApplied(select(unit('us-il'), head=lambda root: git(root, 'rev-parse', 'HEAD^{tree}')),
+                              'not available')
+
+    def test_paths_that_only_look_like_the_index_or_a_manifest(self):
+        for path in ('.axiom/index-x/a.json', '.axiom/indexes/a.json', '.axiom/index.json',
+                     'foo/encoding-manifests/us-il/a.json', 'us-zz/encoding-manifests/us-il/a.json',
+                     '.axiom/encoding-manifests-x/us-il/a.json'):
+            with self.subTest(path=path):
+                self.assertNotApplied(select({path: manifest('us-il/statutes/b.yaml'), **unit('us-il')}),
+                                      'shared or unknown path')
+
+    def test_a_base_that_the_head_does_not_hold(self):
+        # The base moved (a shared file) after the head was made. Everything
+        # that differs between the two counts, not only the head's own commits.
+        def diverge(root):
+            git(root, 'checkout', '-q', '-b', 'candidate')
+            for path, content in unit('us-il').items():
+                write(root, path, content)
+            commit(root)
+            git(root, 'checkout', '-q', 'main')
+            write(root, 'tools/check.py', 'after\n')
+            commit(root)
+            git(root, 'checkout', '-q', 'candidate')
+        self.assertNotApplied(
+            select(mutate=diverge, base=lambda root: git(root, 'rev-parse', 'main')),
+            "shared or unknown path 'tools/check.py'",
+        )
+
     def test_git_diff_fails(self):
         def failing_git(root, path):
             real = subprocess.run(['which', 'git'], check=True, capture_output=True, text=True).stdout.strip()
@@ -298,6 +442,7 @@ class NotApplied(unittest.TestCase):
             return mutate
         self.assertNotApplied(select(unit('us-il'), index=add(b'us-il/statutes/a\nb.yaml')), 'not a plain repository path')
         self.assertNotApplied(select(unit('us-il'), index=add(b'us-il/statutes/a\\b.yaml')), 'not a plain repository path')
+        self.assertNotApplied(select(unit('us-il'), index=add(b'us-il/statutes/a\x7fb.yaml')), 'not a plain repository path')
         self.assertNotApplied(select(unit('us-il'), index=add(b'us-il/statutes/\xff.yaml')), 'not UTF-8')
 
     def test_a_shard_list_that_is_empty_or_repeats_a_name(self):
@@ -370,8 +515,14 @@ class StepWiring(unittest.TestCase):
                          '${{ needs.shards.outputs.audit-partition-keys || needs.shards.outputs.matrix }}')
         self.assertIn('--partition-key "$SHADOW_SHARD"', audit['run'])
         self.assertIn('--partition-keys-json "$AUDIT_PARTITION_KEYS_JSON"', audit['run'])
-        # Nothing else reads the keys; the shadow collector reads the legs that ran.
-        self.assertEqual(SOURCE.count('needs.shards.outputs.audit-partition-keys'), 1)
+        # The shadow collector requires one record per leg that ran (the
+        # matrix), and each record names the audit's key count, so it reads
+        # the keys too. Nothing else does.
+        collector = JOBS['waiver-shadow']['steps'][1]
+        self.assertEqual(collector['env']['SHADOW_MATRIX'], '${{ needs.shards.outputs.matrix }}')
+        self.assertEqual(collector['env']['SHADOW_PARTITION_KEYS'],
+                         '${{ needs.shards.outputs.audit-partition-keys }}')
+        self.assertEqual(SOURCE.count('needs.shards.outputs.audit-partition-keys'), 2)
         self.assertEqual(SOURCE.count('audit-partition-keys='), 1)
 
 
@@ -388,12 +539,19 @@ class WholeStep(unittest.TestCase):
         cls.two = {
             'us-ma/statutes/local.yaml': module,
             'us-fl/regulations/independent.yml': module,
-            '.axiom/encoding-manifests/us-ma/statutes/local.json': '{}\n',
+            '.axiom/encoding-manifests/us-ma/statutes/local.json': manifest('us-ma/statutes/local.yaml'),
         }
         cls.one = {'us-ma/statutes/local.yaml': module}
 
     def run_step(self, changes, **arguments):
         arguments.setdefault('enabled', False)
+        # A branch of the repository against its default branch.
+        arguments['compute_env'] = {
+            'REPOSITORY': 'TheAxiomFoundation/rulespec-us',
+            'PR_HEAD_REPOSITORY': 'TheAxiomFoundation/rulespec-us',
+            'DEFAULT_BRANCH': 'main', 'PR_BASE_REF': 'main',
+            **(arguments.get('compute_env') or {}),
+        }
         return self.harness.run_import_aware_selection(changes, **arguments)
 
     def test_without_the_input_nothing_changes(self):
@@ -455,6 +613,12 @@ class WholeStep(unittest.TestCase):
                 'CALLER_VALIDATION_ROOTS': json.dumps({'base': ['auto'], 'candidate': ['auto']}),
             }),
             'explicit roots': dict(changes=self.two, roots_input='us-ma us-fl'),
+            'fork': dict(changes=self.two, compute_env={'PR_HEAD_REPOSITORY': 'someone/rulespec-us'}),
+            'base not main': dict(changes=self.two, compute_env={'PR_BASE_REF': 'release'}),
+            'manifest of another jurisdiction': dict(changes={
+                **self.two,
+                '.axiom/encoding-manifests/us-ma/statutes/local.json': manifest('us-sc/statutes/local.yaml'),
+            }),
         }
         for name, arguments in cases.items():
             with self.subTest(case=name):
@@ -491,6 +655,67 @@ class WholeStep(unittest.TestCase):
         plain = self.run_step(self.two, enabled=True)
         refused = self.stubbed('us-ma', enabled=True)
         self.assertEqual(refused['raw-outputs'], plain['raw-outputs'])
+
+
+class ShadowCollector(unittest.TestCase):
+    """The real "waiver shadow" collector on a narrowed run."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        import test_validate_rulespec_workflow as harness
+        import test_waiver_shadow_workflow as shadow
+        cls.shadow = shadow
+        # The matrix and the audit keys of a real one-leg narrowed run.
+        light = harness.run_import_aware_selection(
+            {'us-ma/statutes/local.yaml': harness.selection_module() + '# changed\n'},
+            enabled=False, changed_legs='true', compute_env={
+                'REPOSITORY': 'o/r', 'PR_HEAD_REPOSITORY': 'o/r',
+                'DEFAULT_BRANCH': 'main', 'PR_BASE_REF': 'main',
+            })
+        cls.matrix = light['matrix']
+        cls.keys = light['audit-partition-keys']
+        cls.count = len(json.loads(cls.keys))
+
+    def files(self, count):
+        shadow = self.shadow
+        return {f'waiver-shadow-{shard}': {
+            'expected.json': shadow.expected(shard),
+            'record.json': shadow.record(shard, partition={'key': shard, 'count': count}),
+        } for shard in self.matrix}
+
+    def test_a_one_leg_narrowed_run_passes_with_the_audit_key_count(self):
+        self.assertEqual(self.matrix, ['us-ma'])
+        self.assertGreater(self.count, 1)
+        # The leg's record names the complete key list's count.
+        result, summary = self.shadow.run_collector(
+            self.files(self.count), matrix=self.matrix, partition_keys=self.keys)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('"agree": 1', result.stdout)
+        # Without the keys the collector expects the matrix length: unbound.
+        result, _ = self.shadow.run_collector(self.files(self.count), matrix=self.matrix)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('unbound', result.stdout)
+
+    def test_a_record_dealt_over_the_matrix_alone_is_refused_on_a_narrowed_run(self):
+        result, _ = self.shadow.run_collector(
+            self.files(len(self.matrix)), matrix=self.matrix, partition_keys=self.keys)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(f"expected 'us-ma' of {self.count}", result.stdout)
+
+    def test_keys_that_are_not_a_list_of_distinct_names_that_holds_the_matrix_are_refused(self):
+        for keys in ('["us-fl", "us-sc"]', '["us-ma", "us-ma"]', '{"us-ma": 1}', 'us-ma', '[1]', '[""]'):
+            with self.subTest(keys=keys):
+                result, _ = self.shadow.run_collector(
+                    self.files(2), matrix=self.matrix, partition_keys=keys)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn('audit partition keys', result.stdout)
+
+    def test_a_full_run_is_unchanged(self):
+        shadow = self.shadow
+        for keys in (None, ''):
+            result, _ = shadow.run_collector(shadow.complete(), partition_keys=keys)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == '__main__':
