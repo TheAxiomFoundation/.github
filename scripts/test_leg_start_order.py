@@ -16,7 +16,7 @@ COMPUTE = next(
 )
 # The ordering program is the single-quoted Python after the marker comment.
 MATCH = re.search(
-    r"matrix=\$\(printf '%s\\n' \"\$\{shards\[@\]\}\" \| LEG_START_ORDER=\"\$LEG_START_ORDER\" python3 -I -c '\n(.*?)\n'\)",
+    r"matrix=\$\(printf '%s\\n' \"\$\{shards\[@\]\}\" \| LEG_START_ORDER=\"\$\{LEG_START_ORDER:-\}\" python3 -I -c '\n(.*?)\n'\)",
     COMPUTE['run'],
     re.S,
 )
@@ -62,6 +62,27 @@ class LegStartOrderTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), ['us-ak'])
 
+    def test_an_ignored_name_is_named_in_the_log_and_not_in_the_matrix(self):
+        result = order(SHARDS, 'us-c0 us us-zz')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)[0], 'us')
+        self.assertEqual(sorted(json.loads(result.stdout)), sorted(SHARDS))
+        self.assertIn('not a selected shard, ignored: us-c0 us-zz', result.stderr)
+        # Nothing is reported when every name is a selected shard.
+        self.assertEqual(order(SHARDS, 'us us-co').stderr, '')
+
+    def test_the_step_runs_with_the_variable_unset(self):
+        # A harness runs the step under `set -u` without the input.
+        self.assertNotIn('"$LEG_START_ORDER"', COMPUTE['run'])
+        env = {k: v for k, v in os.environ.items() if k != 'LEG_START_ORDER'}
+        result = subprocess.run(
+            ['python3', '-I', '-c', MATCH.group(1)],
+            input=''.join(f'{shard}\n' for shard in SHARDS),
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), SHARDS)
+
     def test_the_legacy_single_leg_is_unchanged(self):
         result = order(['__all__'], 'us')
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -81,7 +102,7 @@ class LegStartOrderTests(unittest.TestCase):
         run = COMPUTE['run']
         # `first` is written from the unordered shell array, after the matrix.
         self.assertIn('echo "first=${shards[0]}"', run)
-        self.assertNotIn('shards=(', run[run.index('LEG_START_ORDER="$LEG_START_ORDER"'):])
+        self.assertNotIn('shards=(', run[run.index('LEG_START_ORDER="${LEG_START_ORDER:-}"'):])
 
 
 if __name__ == '__main__':

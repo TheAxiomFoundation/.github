@@ -1722,6 +1722,7 @@ def run_import_aware_selection(
     symlink_changes: dict[str, str] | None = None,
     git_only_changes: dict[str, str] | None = None,
     check_layout: bool = False,
+    leg_start_order: str | None = None,
 ) -> dict:
     """Run real compute, root-resolution and target shell against protected Git trees."""
     workflow = selection_workflow(WORKFLOW.read_text())
@@ -1838,6 +1839,10 @@ def run_import_aware_selection(
         env.pop("IMPORT_AWARE_SELECTION", None)
         if enabled is not None:
             env["IMPORT_AWARE_SELECTION"] = str(enabled).lower()
+        # Absence models a caller that does not supply `leg-start-order`.
+        env.pop("LEG_START_ORDER", None)
+        if leg_start_order is not None:
+            env["LEG_START_ORDER"] = leg_start_order
         if fail_git:
             bin_path = runner_temp / "bin"
             bin_path.mkdir()
@@ -1874,7 +1879,11 @@ def run_import_aware_selection(
         outputs = run(compute["run"], "compute")
         matrix = json.loads(outputs["matrix"])
         assert matrix, "required validation cannot pass with an empty matrix"
-        assert outputs["first"] == matrix[0]
+        if leg_start_order:
+            # The order input moves legs in the matrix; `first` does not follow it.
+            assert outputs["first"] in matrix
+        else:
+            assert outputs["first"] == matrix[0]
         revalidate = json.loads(outputs.get("revalidate-shards", "[]"))
         selected_targets = {}
         source = (
@@ -1975,6 +1984,31 @@ def test_import_selection_local_modules_and_companions() -> None:
     assert result["targets"]["us-fl"] == (
         "changed", ["us-fl/regulations/independent.yml"], ["us-fl/regulations/independent.test.yml"],
     )
+    # `leg-start-order` moves a named leg to the front of the matrix and nothing else:
+    # `first`, the roots and each leg's targets are those of the run without it.
+    two_legs = {
+        "us-ma/statutes/local.yaml": selection_module() + "# changed\n",
+        "us-fl/regulations/independent.yml": selection_module() + "# changed\n",
+    }
+    plain = run_import_aware_selection(two_legs)
+    assert plain["scope-diagnostics"].count("leg-start-order") == 0, plain["scope-diagnostics"]
+    for value in ("", "us-zz"):
+        same = run_import_aware_selection(two_legs, leg_start_order=value)
+        assert same["matrix"] == ["us-fl", "us-ma"], same
+        assert same["raw-outputs"]["compute"] == plain["raw-outputs"]["compute"], value
+    ordered = run_import_aware_selection(two_legs, leg_start_order="us-ma us-zz")
+    assert ordered["matrix"] == ["us-ma", "us-fl"], ordered
+    assert ordered["first"] == plain["first"] == "us-fl", ordered
+    assert ordered["roots"] == plain["roots"] and ordered["revalidate"] == plain["revalidate"]
+    assert ordered["targets"] == plain["targets"], ordered
+    assert "not a selected shard, ignored: us-zz" in ordered["scope-diagnostics"], ordered
+    for refused in ("us-ma us-ma", "us-ma;id"):
+        try:
+            run_import_aware_selection(two_legs, leg_start_order=refused)
+        except AssertionError as error:
+            assert "leg-start-order" in str(error), error
+        else:
+            raise AssertionError(f"leg-start-order {refused!r} was accepted")
     # Deleting a companion preserves its extant module; deleting both skips absent files.
     result = run_import_aware_selection({"us-fl/statutes/local.test.yaml": None})
     assert result["targets"]["us-fl"] == ("changed", ["us-fl/statutes/local.yaml"], [])

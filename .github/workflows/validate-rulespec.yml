@@ -69,13 +69,18 @@ on:
         default: 1
       leg-start-order:
         description: >-
-          Optional space-separated shard names to start first, in this order.
-          It changes only the order of the validation matrix, so that the
-          longest legs do not wait behind max-parallel shorter ones. It never
-          adds or removes a leg: a name that is not a selected shard is
-          ignored, and every other selected shard follows in its usual order.
-          The first-shard steps and the waiver audit partition do not depend
-          on this order.
+          Optional space-separated shard names to put first in the validation
+          matrix, in this order. It changes only the order of the matrix list.
+          GitHub Actions has been observed to start matrix legs in list order
+          under max-parallel, so the longest legs then do not wait behind
+          shorter ones; that start order is observed behaviour, not a
+          documented guarantee. If it does not hold, legs start in an
+          arbitrary order as they may today: the same legs run the same
+          checks at the same cost. It never adds or removes a leg: a name
+          that is not a selected shard is ignored (and named in the log), and
+          every other selected shard follows in its usual order. The
+          first-shard steps and the waiver audit partition do not depend on
+          this order.
         required: false
         type: string
         default: ""
@@ -3578,10 +3583,13 @@ jobs:
               echo "caller-roots-mode=$roots_mode"
             } >> "$GITHUB_OUTPUT"
           fi
-          # Order only: the named legs start first. The set of legs is
-          # unchanged (checked below), `first` stays ${shards[0]}, and the
-          # waiver audit sorts its partition keys itself.
-          matrix=$(printf '%s\n' "${shards[@]}" | LEG_START_ORDER="$LEG_START_ORDER" python3 -I -c '
+          # Order only: the named legs come first in the matrix list. Legs
+          # have been observed to start in list order under max-parallel;
+          # that is not documented, and nothing below depends on it. The set
+          # of legs is unchanged (checked below), `first` stays ${shards[0]},
+          # and the waiver audit sorts its partition keys itself. A harness
+          # that runs this step without the input leaves the variable unset.
+          matrix=$(printf '%s\n' "${shards[@]}" | LEG_START_ORDER="${LEG_START_ORDER:-}" python3 -I -c '
           import json, os, re, sys
           shards = [l.strip() for l in sys.stdin if l.strip()]
           raw = os.environ.get("LEG_START_ORDER", "")
@@ -3592,7 +3600,11 @@ jobs:
               raise SystemExit("leg-start-order must not repeat a shard name")
           present = set(shards)
           head = [name for name in names if name in present]
-          ordered = head + [shard for shard in shards if shard not in set(head)]
+          first = set(head)
+          ordered = head + [shard for shard in shards if shard not in first]
+          ignored = [name for name in names if name not in present]
+          if ignored:
+              print("leg-start-order: not a selected shard, ignored: " + " ".join(ignored), file=sys.stderr)
           if sorted(ordered) != sorted(shards) or len(ordered) != len(shards):
               raise SystemExit("leg-start-order changed the set of legs")
           print(json.dumps(ordered))
