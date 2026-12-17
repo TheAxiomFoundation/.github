@@ -1723,6 +1723,9 @@ def run_import_aware_selection(
     git_only_changes: dict[str, str] | None = None,
     check_layout: bool = False,
     leg_start_order: str | None = None,
+    changed_legs: str | None = None,
+    compute_env: dict[str, str] | None = None,
+    stub_changed_legs: bool = False,
 ) -> dict:
     """Run real compute, root-resolution and target shell against protected Git trees."""
     workflow = selection_workflow(WORKFLOW.read_text())
@@ -1843,6 +1846,11 @@ def run_import_aware_selection(
         env.pop("LEG_START_ORDER", None)
         if leg_start_order is not None:
             env["LEG_START_ORDER"] = leg_start_order
+        # Absence models a caller that does not supply `changed-legs-on-pull-request`.
+        env.pop("CHANGED_LEGS_ON_PULL_REQUEST", None)
+        if changed_legs is not None:
+            env["CHANGED_LEGS_ON_PULL_REQUEST"] = changed_legs
+        env.update(compute_env or {})
         if fail_git:
             bin_path = runner_temp / "bin"
             bin_path.mkdir()
@@ -1876,7 +1884,17 @@ def run_import_aware_selection(
             diagnostics[name] = result.stderr
             return dict(line.split("=", 1) for line in output.read_text().splitlines())
 
-        outputs = run(compute["run"], "compute")
+        compute_run = compute["run"]
+        if stub_changed_legs:
+            # Replace only the changed-legs program with one that prints a
+            # given answer, to test what the rest of the step accepts from it.
+            compute_run, replaced = re.subn(
+                r"^# changed-legs-program-start\n.*?^# changed-legs-program-end$",
+                'import os\nprint(os.environ["CHANGED_LEGS_TEST_ANSWER"])',
+                compute_run, flags=re.MULTILINE | re.DOTALL,
+            )
+            assert replaced == 1, replaced
+        outputs = run(compute_run, "compute")
         matrix = json.loads(outputs["matrix"])
         assert matrix, "required validation cannot pass with an empty matrix"
         if leg_start_order:
@@ -5181,7 +5199,12 @@ def test_import_selection_preserves_enforcement_wiring() -> None:
     assert audit["timeout-minutes"] == 210
     assert jobs["validate"]["timeout-minutes"] == 240
     assert audit["env"]["SHADOW_SHARD"] == "${{ matrix.shard }}"
-    assert audit["env"]["AUDIT_PARTITION_KEYS_JSON"] == "${{ needs.shards.outputs.matrix }}"
+    # The matrix, unless changed-legs-on-pull-request narrowed a pull request:
+    # then the complete shard list (scripts/test_changed_legs.py).
+    assert audit["env"]["AUDIT_PARTITION_KEYS_JSON"] == (
+        "${{ needs.shards.outputs.audit-partition-keys || needs.shards.outputs.matrix }}"
+    )
+    assert jobs["shards"]["outputs"]["audit-partition-keys"] == "${{ steps.compute.outputs.audit-partition-keys }}"
     # The run block reads these from the step environment, so bind each
     # name to the expression it must carry.
     assert audit["env"]["PYTHON_VERSION"] == "${{ inputs.python-version }}"
@@ -8996,7 +9019,7 @@ def test_validation_waiver_audit_is_exhaustively_partitioned_across_matrix() -> 
     assert "matrix.shard == needs.shards.outputs.first" not in audit_step
     assert "needs.shards.outputs.first" not in audit_step
     assert 'SHADOW_SHARD: ${{ matrix.shard }}' in audit_step
-    assert 'AUDIT_PARTITION_KEYS_JSON: ${{ needs.shards.outputs.matrix }}' in audit_step
+    assert 'AUDIT_PARTITION_KEYS_JSON: ${{ needs.shards.outputs.audit-partition-keys || needs.shards.outputs.matrix }}' in audit_step
     assert '--partition-key "$SHADOW_SHARD"' in audit_step
     assert '--partition-keys-json "$AUDIT_PARTITION_KEYS_JSON"' in audit_step
     assert "${{" not in audit_step.split("\n        run: |", 1)[1]
