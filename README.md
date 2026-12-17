@@ -70,6 +70,30 @@ accept the flag. A bootstrap repository with no content yet leaves it off. A
 pull request that only adds or changes this input runs this step in
 `full-caller-inputs` mode.
 
+In other `pull_request` modes, the changed-file step checks the selected
+atomic modules for unmapped outputs and comparable outputs without tests.
+It also fails if a selected module defines executable outputs but has no
+report item. A changed companion test selects its module. Revalidating
+importers can select unchanged modules too. An empty selection passes, and
+Belgium skips this filter.
+
+Set `validate-roots` to `auto` to discover jurisdictions. Surrounding ASCII
+whitespace, including a YAML block's final newline, does not affect `auto`.
+You can also list repository-relative directories separated by whitespace.
+The workflow treats `./il`, `il/` and `il//` as one root.
+
+The layout check rejects empty input, the repository root (`.` or `./`),
+and any root whose first path segment starts with `-`, including `./-il`.
+Absolute paths and roots containing `..` fail before selection.
+Atomic validation and the money check skip
+`programs/` and `<jurisdiction>/programs/`. A deeper directory such as
+`il/statutes/programs/` stays in scope under `il`.
+
+Changing only the corpus release or its content hash does not trigger
+whole-repository oracle coverage. The same applies to changing only the
+encoder floor (`axiom_encode_ref`) when `encoder-verifier` is `main` and the
+generated guard is enabled.
+
 Pin the reusable workflow itself by commit SHA. The workflow accepts no mutable
 dependency refs: each dependency input must be a full commit SHA, and the
 checked-out commit must be an ancestor of that repository's remotely advertised

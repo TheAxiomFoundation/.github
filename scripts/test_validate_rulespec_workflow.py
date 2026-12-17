@@ -1396,7 +1396,8 @@ def selector_shell_source(source: str) -> str:
 
 
 def run_validation_targets(
-    changes: dict[str, str], *, event: str = "pull_request"
+    changes: dict[str, str], *, event: str = "pull_request", roots: str = "us",
+    roots_input: str = "auto",
 ) -> tuple[str, list[str], list[str]]:
     """Execute the workflow's real selector against a synthetic Git diff."""
     import yaml
@@ -1454,8 +1455,10 @@ def run_validation_targets(
                 "RUNNER_TEMP": str(runner_temp),
                 "GITHUB_ENV": str(runner_temp / "env"),
                 "GITHUB_OUTPUT": str(output),
-                "VALIDATE_ROOTS": "us",
-                "VALIDATE_ROOTS_INPUT": "auto",
+                "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
+                "PROGRAM_SPEC_ROOT_RE": step["env"]["PROGRAM_SPEC_ROOT_RE"],
+                "VALIDATE_ROOTS": roots,
+                "VALIDATE_ROOTS_INPUT": roots_input,
                 "DEPENDENCY_PINS_CHANGED": bound.get("dependency_pins_changed", "false"),
             },
             capture_output=True,
@@ -1913,11 +1916,12 @@ def run_import_aware_selection(
         for shard in matrix:
             roots = run(resolve["run"], f"resolve-{shard}", {
                 "SHARD": shard,
-                "VALIDATE_ROOTS_INPUT": outputs.get("caller-validation-roots") or roots_input,
+                "VALIDATE_ROOTS_INPUT": outputs["caller-validation-roots"],
             })["roots"]
             target_outputs = run(source, f"targets-{shard}", {
+                "PROGRAM_SPEC_ROOT_RE": targets["env"]["PROGRAM_SPEC_ROOT_RE"],
                 "VALIDATE_ROOTS": roots,
-                "VALIDATE_ROOTS_INPUT": outputs.get("caller-roots-mode") or roots_input,
+                "VALIDATE_ROOTS_INPUT": outputs["caller-roots-mode"],
                 "VALIDATION_SHARD": shard,
                 "REVALIDATE_SHARDS": json.dumps(revalidate),
                 "FULL_TARGETS": outputs.get("full-targets", "false"),
@@ -5501,11 +5505,7 @@ def test_block_scalar_indentation_change_triggers_full_validation() -> None:
     assert [selection_workflow(caller)["jobs"]["validate"]["with"]["validate-roots"]
             for caller in (before, after)] == ["auto", "  auto"]
     result, files = run_caller_input_selection(after, base_caller=before)
-    assert result["matrix"] == ["__all__"], result["matrix"]
-    assert_full_caller_statutes_selection(result)
-    mode, modules, companions = result["targets"]["__all__"]
-    assert mode == "full-caller-inputs"
-    assert set(modules + companions) == {path for path in files if "/statutes/" in path or "/regulations/" in path}
+    assert_full_caller_input_selection(result, files)
 
 
 def test_equivalent_caller_root_scalar_styles_keep_changed_selection() -> None:
@@ -5855,11 +5855,13 @@ def test_narrowed_caller_roots_preserve_protected_targets() -> None:
         assert jobs["shards"]["outputs"][key] == "${{ steps.compute.outputs." + key + " }}"
     steps = {step.get("id"): step for step in jobs["validate"]["steps"]}
     assert steps["resolve_roots"]["env"]["VALIDATE_ROOTS_INPUT"] == (
-        "${{ needs.shards.outputs.caller-validation-roots || inputs.validate-roots }}"
+        "${{ needs.shards.outputs.caller-validation-roots }}"
     )
     assert steps["validation_targets"]["env"]["VALIDATE_ROOTS_INPUT"] == (
-        "${{ needs.shards.outputs.caller-roots-mode || inputs.validate-roots }}"
+        "${{ needs.shards.outputs.caller-roots-mode }}"
     )
+    money = next(step for step in jobs["validate"]["steps"] if step.get("name") == "Require money proof atoms")
+    assert money["env"]["VALIDATE_ROOTS_INPUT"] == "${{ needs.shards.outputs.caller-roots-mode }}"
 
 
 def test_narrowed_caller_roots_use_candidate_layout() -> None:
@@ -6142,6 +6144,7 @@ def pin_only_binding_and_selection(*, literal: bool) -> None:
         selected = subprocess.run(["bash", "-c", source], cwd=fixture.root, env={
             **os.environ, "GITHUB_SHA": head, "RUNNER_TEMP": directory,
             "GITHUB_ENV": str(runner_temp / "env"), "GITHUB_OUTPUT": str(selected_output),
+            "PROGRAM_SPEC_ROOT_RE": select["env"]["PROGRAM_SPEC_ROOT_RE"],
             "VALIDATE_ROOTS": "us", "VALIDATE_ROOTS_INPUT": "auto",
             "DEPENDENCY_PINS_CHANGED": bound["dependency_pins_changed"],
         }, capture_output=True, text=True, timeout=30)
