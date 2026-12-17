@@ -77,11 +77,15 @@ report item. A changed companion test selects its module. Revalidating
 importers can select unchanged modules too. An empty selection passes, and
 Belgium skips this filter.
 
-Set `validate-roots` to `auto` to discover jurisdictions, or supply
-space-separated repository-relative directories. The workflow treats
-`./il`, `il/` and `il//` as one root. An explicit empty string or `.`
-selects the repository root. Absolute paths and roots containing `..`
-fail before selection. Atomic validation and the money check skip
+Set `validate-roots` to `auto` to discover jurisdictions. Surrounding ASCII
+whitespace, including a YAML block's final newline, does not affect `auto`.
+You can also list repository-relative directories separated by whitespace.
+The workflow treats `./il`, `il/` and `il//` as one root.
+
+The layout check rejects empty input, the repository root (`.` or `./`),
+and any root whose first path segment starts with `-`, including `./-il`.
+Absolute paths and roots containing `..` fail before selection.
+Atomic validation and the money check skip
 `programs/` and `<jurisdiction>/programs/`. A deeper directory such as
 `il/statutes/programs/` stays in scope under `il`.
 

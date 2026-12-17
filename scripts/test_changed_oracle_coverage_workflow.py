@@ -247,6 +247,20 @@ def money_scan(temp: str, roots: str, mode: str) -> list[str]:
     ).stdout.splitlines())
 
 
+def target_scan(temp: str, roots: str, *paths: str) -> None:
+    steps = selection_workflow(WORKFLOW_TEXT)["jobs"]["validate"]["steps"]
+    selector = next(s for s in steps if s.get("id") == "validation_targets")
+    source = selector["run"]
+    functions = source[source.index("rulespec_file_list="):source.index("classify_toolchain_change()")]
+    command = 'for path do add_rulespec_target "$path"; done' if paths else "add_all_rulespec_targets"
+    subprocess.run(
+        ["bash", "-euc", functions + command, "bash", *paths], cwd=temp,
+        text=True, check=True, capture_output=True,
+        env={**os.environ, **selector["env"], "RUNNER_TEMP": temp,
+             "VALIDATE_ROOTS": roots, "VALIDATE_ROOTS_INPUT": "explicit"},
+    )
+
+
 @settings(max_examples=12, deadline=None, database=None)
 @example("0", 1)
 @given(st.text(alphabet="ab09_-", min_size=1, max_size=8), st.integers(1, 4))
@@ -263,10 +277,6 @@ def test_programs_exclusions_match_guard(suffix: str, depth: int) -> None:
     program_spec_path = guard_program_spec_path()
     expected = sorted(path for path in modules if not program_spec_path(path))
     expected_tests = sorted(path for path in companions if not program_spec_path(path))
-    steps = selection_workflow(WORKFLOW_TEXT)["jobs"]["validate"]["steps"]
-    selector = next(s for s in steps if s.get("id") == "validation_targets")
-    source = selector["run"]
-    functions = source[source.index("rulespec_file_list="):source.index("classify_toolchain_change()")]
     roots = " ".join(sorted({path.split("/")[0] for path in modules}))
     with tempfile.TemporaryDirectory() as temp:
         for path in modules + companions:
@@ -274,17 +284,9 @@ def test_programs_exclusions_match_guard(suffix: str, depth: int) -> None:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.touch()
 
-        def run(step: dict, script: str, *paths: str) -> list[str]:
-            return subprocess.run(
-                ["bash", "-euc", script, "bash", *paths], cwd=temp,
-                text=True, check=True, capture_output=True,
-                env={**os.environ, **step["env"], "RUNNER_TEMP": temp,
-                     "VALIDATE_ROOTS": roots, "VALIDATE_ROOTS_INPUT": roots},
-            ).stdout.splitlines()
-
-        run(selector, functions + 'for path do add_rulespec_target "$path"; done', *modules)
+        target_scan(temp, roots, *modules)
         direct = sorted((Path(temp) / "rulespec-files.txt").read_text().splitlines())
-        run(selector, functions + "add_all_rulespec_targets")
+        target_scan(temp, roots)
         full = sorted((Path(temp) / "rulespec-files.txt").read_text().splitlines())
         tests = sorted((Path(temp) / "rulespec-test-files.txt").read_text().splitlines())
         atoms = money_scan(temp, roots, "explicit")
@@ -297,7 +299,6 @@ def test_programs_exclusions_match_guard(suffix: str, depth: int) -> None:
 ROOT_SPELLINGS = {
     "il": "il", "./il": "il", "il/": "il", "./il/": "il", "il//": "il",
     "il ./il il//": "il", "./programs": "programs", "./il ./programs": "il programs",
-    ".": ".", "": ".", "./": ".",
 }
 ATOMIC = "il/statutes/programs/benefit.yaml"
 COMPANION = "il/statutes/programs/benefit.test.yaml"
@@ -340,6 +341,58 @@ def test_changed_module_and_companion_use_git_paths() -> None:
         assert result["roots"] == canonical, (spelling, result["roots"])
 
 
+def assert_layout_refuses_roots(spelling: str, directory: str = "il") -> None:
+    files = {VALIDATION_CALLER: CALLER_INPUTS_BASELINE, "known-validation-gaps.yaml": "",
+             f"{directory}/statutes/benefit.yaml": "", f"{directory}/statutes/benefit.test.yaml": ""}
+    result = run_import_aware_selection(
+        {}, files=files, roots_input=spelling, event="push", check_layout=True, guard_programs=True,
+    )
+    with tempfile.TemporaryDirectory() as temp:
+        for name in files:
+            path = Path(temp) / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        roots = result["caller-validation-roots"] or result["roots"]
+        atoms = money_scan(temp, roots, result["caller-roots-mode"])
+    layout = result["layout"]
+    assert layout.returncode != 0 and "validate-roots" in layout.stderr, (
+        spelling, layout.returncode, layout.stderr, result["targets"], atoms,
+    )
+    assert result["targets"] == {"__all__": ("full-push", [], [])}, result["targets"]
+    assert not roots and not atoms, (spelling, roots, atoms)
+
+
+def test_layout_refuses_repository_root() -> None:
+    for spelling in ("", ".", "./"):
+        assert_layout_refuses_roots(spelling)
+
+
+def test_layout_refuses_leading_dash() -> None:
+    for spelling in ("./-il", "-il"):
+        assert_layout_refuses_roots(spelling, "-il")
+
+
+@settings(max_examples=8, deadline=None, database=None)
+@example(23)
+@given(st.integers(1, 125))
+def test_property_find_errors_stop_both_scans(status: int) -> None:
+    with tempfile.TemporaryDirectory() as temp:
+        (Path(temp) / "il").mkdir()
+        find = Path(temp) / "find"
+        find.write_text(f"#!/bin/sh\necho il/partial.yaml\nexit {status}\n")
+        find.chmod(0o755)
+        codes = []
+        with patch.dict(os.environ, PATH=temp + os.pathsep + os.environ["PATH"]):
+            for scan, args in ((target_scan, ()), (money_scan, ("explicit",))):
+                try:
+                    scan(temp, "il", *args)
+                except subprocess.CalledProcessError as error:
+                    codes.append(error.returncode)
+                else:
+                    codes.append(0)
+        assert codes == [status, status], codes
+
+
 def test_root_spelling_change_preserves_caller_scope() -> None:
     def caller(roots: str) -> str:
         return CALLER_INPUTS_BASELINE.replace("validate-roots: auto", f"validate-roots: {roots}")
@@ -355,6 +408,24 @@ def test_root_spelling_change_preserves_caller_scope() -> None:
     assert result["targets"] == {"__all__": ("full-caller-inputs", [ATOMIC], [COMPANION])}
 
 
+def test_auto_scalar_styles_select_changed_and_money_files() -> None:
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp) / ATOMIC
+        path.parent.mkdir(parents=True)
+        path.touch()
+        for scalar in ("|\n  auto", "|-\n  auto", ">\n  auto", '" \\t auto\\r\\n "', "auto"):
+            value = selection_workflow(f"validate-roots: {scalar}\n")["validate-roots"]
+            result = run_import_aware_selection(
+                {ATOMIC: ""}, files={COMPANION: ""}, roots_input=value, enabled=False,
+            )
+            atoms = money_scan(temp, result["roots"], result["caller-roots-mode"])
+            assert result["targets"] == {"il": ("changed", [ATOMIC], [COMPANION])}, (value, result["targets"])
+            assert atoms == [ATOMIC], (value, atoms)
+            gate = run_gate(Path(temp), root=Path(temp), changed=result["targets"]["il"][1],
+                            items=[item(ATOMIC, "il:benefit", "unmapped")])
+            assert gate.status == 1 and "il:benefit: unmapped" in gate.stderr, (value, gate)
+
+
 def caller_root_lists(effective: str, base: str, candidate: str) -> list[str]:
     """Exercise the shard step's input handling without setting up a Git tree per example."""
     steps = selection_workflow(WORKFLOW_TEXT)["jobs"]["shards"]["steps"]
@@ -366,11 +437,44 @@ def caller_root_lists(effective: str, base: str, candidate: str) -> list[str]:
         "EFFECTIVE_AUTO_ROOTS": "",
         "CALLER_INPUTS_CHANGED": "true",
         "CALLER_VALIDATION_ROOTS": json.dumps({"base": [base], "candidate": [candidate]}),
+        "PR_BASE_SHA": "base", "HEAD_SHA": "candidate",
     }
     output = io.StringIO()
     with patch.dict(os.environ, env), contextlib.redirect_stdout(output):
         exec(source, {})
     return output.getvalue().splitlines()
+
+
+@settings(max_examples=24, deadline=None, database=None)
+@example("\v", "\r\n")
+@given(st.text(" \t\r\n\v\f"), st.text(" \t\r\n\v\f"))
+def test_property_auto_whitespace_preserves_caller_scope(before: str, after: str) -> None:
+    auto = before + "auto" + after
+    with patch("subprocess.check_output", return_value=b"il/statutes\0"):
+        assert caller_root_lists(auto, "us", "us") == ["", "us"]
+        for revisions in ((auto, "us"), ("us", auto)):
+            assert caller_root_lists("us", *revisions) == ["us", "us il/statutes"]
+
+
+@settings(max_examples=16, deadline=None, database=None)
+@example("", 0)
+@example("il ./", 1)
+@given(st.text(" \t\r\n\v\f") | st.integers(1, 5).map(lambda n: "il " + "./" * n), st.integers(0, 2))
+def test_property_repository_root_clears_all_scopes(spelling: str, index: int) -> None:
+    values = ["il"] * 3
+    values[index] = spelling
+    assert caller_root_lists(*values) == []
+
+
+@settings(max_examples=16, deadline=None, database=None)
+@example(1, "il", 0)
+@given(st.integers(0, 4), st.text("il-09", max_size=6), st.integers(0, 2))
+def test_property_only_first_segment_rejects_dash(dots: int, suffix: str, index: int) -> None:
+    values = ["il"] * 3
+    values[index] = "il " + "./" * dots + f"-{suffix}/statutes"
+    assert caller_root_lists(*values) == []
+    nested = f"il/-{suffix}"
+    assert caller_root_lists(nested, nested, nested) == [nested, nested]
 
 
 def test_invalid_validation_roots_fail_at_compute() -> None:

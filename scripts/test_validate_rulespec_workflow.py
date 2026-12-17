@@ -5482,11 +5482,7 @@ def test_block_scalar_indentation_change_triggers_full_validation() -> None:
     assert [selection_workflow(caller)["jobs"]["validate"]["with"]["validate-roots"]
             for caller in (before, after)] == ["auto", "  auto"]
     result, files = run_caller_input_selection(after, base_caller=before)
-    assert result["matrix"] == ["__all__"], result["matrix"]
-    assert_full_caller_statutes_selection(result)
-    mode, modules, companions = result["targets"]["__all__"]
-    assert mode == "full-caller-inputs"
-    assert set(modules + companions) == {path for path in files if "/statutes/" in path or "/regulations/" in path}
+    assert_full_caller_input_selection(result, files)
 
 
 def test_equivalent_caller_root_scalar_styles_keep_changed_selection() -> None:

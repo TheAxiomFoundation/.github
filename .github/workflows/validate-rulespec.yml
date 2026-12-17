@@ -2316,7 +2316,10 @@ jobs:
           roots_mode="explicit"
           allowed_extra="sources"
           auto_roots=()
-          if [ "$VALIDATE_ROOTS_INPUT" = "auto" ]; then
+          # YAML block scalars can retain a final newline. Match only a
+          # standalone auto, with the same ASCII whitespace as is_auto below.
+          auto_pattern=$'^[ \t\r\n\v\f]*auto[ \t\r\n\v\f]*$'
+          if [[ "$VALIDATE_ROOTS_INPUT" =~ $auto_pattern ]]; then
             roots_mode="auto"
             all_shards=()
             for dir in */; do
@@ -2354,19 +2357,26 @@ jobs:
           import subprocess
           from pathlib import PurePosixPath
 
+          ASCII_WHITESPACE = " \t\r\n\v\f"
+
+          def is_auto(value):
+              return value is not None and value.strip(ASCII_WHITESPACE) == "auto"
+
           def explicit_roots(value):
               if value is None:
                   raise SystemExit("Cannot establish full validation scope from nonliteral caller validate-roots")
-              if value == "auto":
+              if is_auto(value):
                   return
-              for raw in re.findall(r"[^ \t\r\n]+", value) or ["."]:
+              if not value.strip(ASCII_WHITESPACE):
+                  yield ""
+                  return
+              for raw in re.findall(r"[^ \t\r\n]+", value):
                   path = PurePosixPath(raw)
                   if path.is_absolute() or ".." in raw:
                       raise SystemExit(f"Invalid validate-roots entry {raw!r}: use a repository-relative path without '..'")
-                  yield str(path)
+                  yield str(path) if path.parts and not path.parts[0].startswith("-") else ""
 
           effective = dict.fromkeys(explicit_roots(os.environ["VALIDATE_ROOTS_INPUT"]))
-          print(os.environ["AUTO_LAYOUT"] or " ".join(effective))
           roots = dict.fromkeys(os.environ["EFFECTIVE_AUTO_ROOTS"].split())
           roots.update(effective)
           scopes = {"base": [], "candidate": []}
@@ -2389,21 +2399,32 @@ jobs:
                   raise SystemExit(f"validate-roots=auto found no jurisdiction directories in the {revision} tree")
               return markers
 
-          if "auto" in scopes["base"] or "auto" in scopes["candidate"]:
+          base_auto = any(map(is_auto, scopes["base"]))
+          candidate_auto = any(map(is_auto, scopes["candidate"]))
+          if base_auto or candidate_auto:
               candidate_dirs = set(tree_directories(os.environ["HEAD_SHA"]))
-              if "auto" in scopes["base"]:
+              if base_auto:
                   base_dirs = tree_directories(os.environ["PR_BASE_SHA"])
                   roots.update(dict.fromkeys(path.decode("ascii") for path in auto_roots(base_dirs, "protected base")
                                              if path in candidate_dirs))
-              if "auto" in scopes["candidate"]:
+              if candidate_auto:
                   roots.update(dict.fromkeys(path.decode("ascii") for path in auto_roots(sorted(candidate_dirs), "candidate")))
-          print(" ".join(roots))
+          # One invalid entry in either tree invalidates the entire selection.
+          if "" not in roots:
+              print(os.environ["AUTO_LAYOUT"] or " ".join(effective))
+              print(" ".join(roots))
           CALLER_ROOTS
             )"
-            {
-              read -r roots
-              read -r target_roots
-            } <<< "$root_lists"
+            if [ -z "$root_lists" ]; then
+              # Run the layout check on one leg without exposing any files.
+              roots_mode="explicit"
+              roots=""
+            else
+              {
+                read -r roots
+                read -r target_roots
+              } <<< "$root_lists"
+            fi
             # Keep the candidate's auto shards when they cover the union.
             # A surviving root outside those shards needs one explicit leg.
             if [ "$roots_mode" = "auto" ]; then
@@ -3580,7 +3601,7 @@ jobs:
           else
             shards=("__all__")
           fi
-          if [ "$GUARD_PROGRAMS_ROOT" = "true" ]; then
+          if [ -n "$roots" ] && [ "$GUARD_PROGRAMS_ROOT" = "true" ]; then
             # Guard the composed-pilot programs/ root (encode#1053).
             case " $roots " in
               *" programs "*) : ;;
@@ -5086,6 +5107,11 @@ jobs:
         run: |
           set -euo pipefail
 
+          if [ -z "$VALIDATE_ROOTS" ]; then
+            echo "Invalid validate-roots: use auto or subdirectories. Empty values, '.', and first segments starting with '-' are not allowed." >&2
+            exit 1
+          fi
+
           if [ -f .axiom/repository-structure.yaml ]; then
           python -I - <<'PY'
           import fnmatch
@@ -5231,11 +5257,7 @@ jobs:
 
           prune=( -path ./.git -o -path ./_axiom -o -path ./.venv -o -path ./.pytest_cache -o -path ./.github )
           for allowed in $VALIDATE_ROOTS $ALLOWED_EXTRA_ROOTS; do
-            if [ "$allowed" = "." ]; then
-              prune+=( -o -path . )
-            else
-              prune+=( -o -path "./$allowed" )
-            fi
+            prune+=( -o -path "./$allowed" )
           done
           while IFS= read -r path; do
             disallowed+=("$path")
@@ -6900,7 +6922,7 @@ jobs:
           add_scoped_rulespec_target() {
             local path="$1" root
             for root in $VALIDATE_ROOTS; do
-              if [[ "$root" = . || "$path" = "$root"/* ]]; then
+              if [[ "$path" = "$root"/* ]]; then
                 add_rulespec_target "$path"
                 return
               fi
@@ -6908,16 +6930,16 @@ jobs:
           }
 
           add_all_rulespec_targets() {
-            while IFS= read -r path; do
-              # find . prefixes paths with ./ whereas Git omits it.
-              add_rulespec_target "${path#./}"
-            done < <(
-              for root in $VALIDATE_ROOTS; do
-                if [ -d "$root" ]; then
-                  find "$root" -type f \( -name "*.yaml" -o -name "*.yml" \)
-                fi
-              done
-            )
+            local root path paths="$RUNNER_TEMP/rulespec-scan.txt"
+            for root in $VALIDATE_ROOTS; do
+              if [ -d "$root" ]; then
+                # Finish each scan successfully before consuming any paths.
+                find "./$root" -type f \( -name "*.yaml" -o -name "*.yml" \) > "$paths"
+                while IFS= read -r path; do
+                  add_rulespec_target "${path#./}"
+                done < "$paths"
+              fi
+            done
           }
 
           classify_toolchain_change() {
@@ -8131,18 +8153,18 @@ jobs:
           fi
 
           money_atom_files=()
-          for root in "${atomic_roots[@]}"; do
+          money_paths="$RUNNER_TEMP/money-atom-scan.txt"
+          for root in ${atomic_roots[@]+"${atomic_roots[@]}"}; do
             if [ -d "$root" ]; then
+              find "./$root" -type f \( -name "*.yaml" -o -name "*.yml" \) \
+                ! -name "*.test.yaml" ! -name "*.test.yml" > "$money_paths"
               while IFS= read -r path; do
                 path="${path#./}"
                 if [[ "$path" =~ $PROGRAM_SPEC_ROOT_RE ]]; then
                   continue
                 fi
                 money_atom_files+=("$path")
-              done < <(
-                find "$root" -type f \( -name "*.yaml" -o -name "*.yml" \) \
-                  ! -name "*.test.yaml" ! -name "*.test.yml"
-              )
+              done < "$money_paths"
             fi
           done
 
