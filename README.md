@@ -362,6 +362,44 @@ behavior: `axiom_encode_ref` verifies every pull request. With `main`
 `--encoder-producer-floor` (axiom-encode#2101) and per-file waiver bindings
 (axiom-encode#2097).
 
+### Changed-jurisdiction legs on a pull request
+
+The `changed-legs-on-pull-request` input defaults to `false`. It is for a
+monorepo with automatic roots whose merge queue requires `validate / validate`
+on a full `merge_group` run. With `true`, a pull request runs only the legs of
+the jurisdictions that it changes when all of these hold:
+
+- the event is `pull_request`, from a branch of the same repository, against
+  the default branch;
+- every changed path is a regular file under a jurisdiction directory, an
+  encoding manifest `.axiom/encoding-manifests/<jurisdiction>/**.json` whose
+  `applied_files` all lie in that jurisdiction, or a file under
+  `.axiom/index/`;
+- no caller input and no dependency pin changed, and at most ten jurisdictions
+  changed.
+
+Every other pull request runs every leg: a workflow, toolchain, waiver ledger,
+oracle list, `tools/`, `tests/`, `programs/`, `sources/` or root file, an
+unknown prefix, a symbolic link or submodule, a removed or unreadable
+manifest, a fork, another base branch, or any error while the diff is read.
+`merge_group`, `push`, `schedule` and `workflow_dispatch` are never narrowed.
+The input is not applied together with `import-aware-selection`.
+
+A leg that runs does what it does in a full run. The first selected leg carries
+the repository-wide gates.
+
+**The waiver audit on a narrowed run is not exhaustive.** The audit deals the
+ledger records over all shard names by sorted path or by cost, not by
+jurisdiction. A narrowed run keeps all shard names as audit keys, so N legs
+audit an arbitrary N of every 52 records (for `rulespec-us`: about 37 of 1,930
+records for each leg). A record of a module in the changed jurisdiction is
+audited on the pull request only when it falls in a share that runs. The rule
+of the import-aware selection, that the audit stays exhaustive independent of
+the selected matrix, is deliberately not kept on these pull-request runs
+(owner decision of 2026-12-17). The complete audit runs in the merge group,
+on push and on schedule. Do not use the input without such a full run before
+`main`.
+
 ### Import-aware PR selection
 
 The `import-aware-selection` input defaults to `false`. With automatic roots,

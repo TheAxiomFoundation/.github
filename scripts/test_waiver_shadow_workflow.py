@@ -129,6 +129,7 @@ def test_the_collector_is_separate_from_the_required_aggregate() -> None:
     assert download["continue-on-error"] is True
     check = collector["steps"][1]
     assert check["env"]["SHADOW_MATRIX"] == "${{ needs.shards.outputs.matrix }}"
+    assert check["env"]["SHADOW_PARTITION_KEYS"] == "${{ needs.shards.outputs.audit-partition-keys }}"
     assert check["env"]["SHADOW_HEAD"] == "${{ github.sha }}"
     assert "${{" not in check["run"]
 
@@ -355,6 +356,7 @@ def run_collector(
     validate_result: str = "success",
     extra_paths: dict[str, str] | None = None,
     workflows_changed: str | None = "false",
+    partition_keys: str | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], str]:
     temporary = Path(tempfile.mkdtemp(prefix="waiver-shadow-collector-"))
     root = temporary / "waiver-shadow"
@@ -383,6 +385,8 @@ def run_collector(
         "SHADOW_VALIDATE_RESULT": validate_result,
         **({"SHADOW_WORKFLOWS_CHANGED": workflows_changed} if workflows_changed is not None else {}),
         "GITHUB_STEP_SUMMARY": str(summary),
+        # Set only for a pull request narrowed by changed-legs-on-pull-request.
+        **({"SHADOW_PARTITION_KEYS": partition_keys} if partition_keys is not None else {}),
     }
     result = subprocess.run(
         [bash(), "-c", collector_script()], env=env, capture_output=True, text=True
