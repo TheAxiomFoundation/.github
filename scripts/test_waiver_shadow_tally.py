@@ -92,6 +92,7 @@ def test_a_run_of_some_legs_is_narrowed_and_not_complete() -> None:
 
 
 HEAD = "c" * 40
+TWO = [{"sha": "a" * 40}, {"sha": "b" * 40}]
 
 
 def merge_group_run(**values) -> dict:
@@ -116,19 +117,25 @@ def merge_group_rows(run: dict, files, log: str | None = None) -> list[dict]:
 
 
 def test_a_merge_group_run_is_trusted_by_its_own_rule() -> None:
-    clean = {"files": [{"filename": "us-az/policies/x.yaml"}]}
+    clean = {"parents": TWO, "files": [{"filename": "us-az/policies/x.yaml"}]}
     row = merge_group_rows(merge_group_run(), clean)[0]
     assert row["state"] == "complete" and row["untrusted_reasons"] == [] and row["event"] == "merge_group"
     assert tally.summarize([row], event="merge_group")["event"] == "merge_group"
     cases = [
-        (merge_group_run(), {"files": [{"filename": ".github/workflows/repository-checks.yml"}]}, "changes .github/"),
-        (merge_group_run(), {"files": [{"filename": "a", "previous_filename": ".github/a"}]}, "changes .github/"),
+        (merge_group_run(), {"parents": TWO, "files": [{"filename": ".github/workflows/repository-checks.yml"}]}, "changes .github/"),
+        (merge_group_run(), {"parents": TWO, "files": [{"filename": "a", "previous_filename": ".github/a"}]}, "changes .github/"),
         (merge_group_run(event="pull_request"), clean, "not a merge_group run"),
         (merge_group_run(head_branch="main"), clean, "not on a merge queue branch"),
         (merge_group_run(head_sha="abc"), clean, "names no head commit"),
-        (merge_group_run(), {"files": [{"filename": "a"}] * 300}, "not complete"),
-        (merge_group_run(), {}, "missing or not complete"),
-        (merge_group_run(), {"files": [{"name": "a"}]}, "cannot be read"),
+        (merge_group_run(), {"parents": TWO, "files": [{"filename": "a"}] * 300}, "not complete"),
+        (merge_group_run(), {"parents": TWO}, "missing or not complete"),
+        # Known-bad: a squash or rebase queue. The commit's file list is not
+        # the whole entry, so a clean list proves nothing.
+        (merge_group_run(), {"parents": TWO[:1], "files": [{"filename": "a"}]}, "not a merge commit"),
+        (merge_group_run(), {"parents": [*TWO, TWO[0]], "files": [{"filename": "a"}]}, "not a merge commit"),
+        (merge_group_run(), {"files": [{"filename": "a"}]}, "not a merge commit"),
+        (merge_group_run(), {"parents": "2", "files": []}, "not a merge commit"),
+        (merge_group_run(), {"parents": TWO, "files": [{"name": "a"}]}, "cannot be read"),
         (merge_group_run(), tally.subprocess.CalledProcessError(1, "gh"), "cannot be read"),
     ]
     for run, files, reason in cases:
@@ -243,7 +250,7 @@ def merge_group_rows_recording(queries: list) -> list[dict]:
     def recording(args):
         queries.append(args[0])
         if "/commits/" in args[0]:
-            return {"files": []}
+            return {"parents": TWO, "files": []}
         return fetch_json(args)
 
     return tally.collect("o/r", "w.yml", "2026-12-01", "2026-12-01", event="merge_group",

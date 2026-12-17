@@ -26,8 +26,10 @@ A merge-group run has no pull request. It is trusted only when, in addition
 to the collector's own flag, the run is a `merge_group` run of a
 `gh-readonly-queue/` branch and its head commit changes nothing under
 .github/ (the commit's own file list, which is its difference from its first
-parent). A group of several entries is covered entry by entry: each entry has
-its own run on its own head commit. The range is queried one UTC day
+parent). The head commit must be a merge commit of two parents: only then is
+that list the whole queue entry. A queue with the squash or rebase method
+gives no trusted merge-group run. A group of several entries is covered entry
+by entry: each entry has its own run on its own head commit. The range is queried one UTC day
 at a time because the runs API caps a filtered query at 1,000 results.
 """
 
@@ -214,6 +216,14 @@ def merge_group_distrust(repo, run, fetch_json) -> list[str]:
         commit = fetch_json([f"repos/{repo}/commits/{head}"])
     except subprocess.CalledProcessError:
         return [*reasons, "head commit cannot be read"]
+    # The file list of a commit is its difference from its first parent.
+    # That is the whole queue entry only for a merge commit (a queue with
+    # the merge method): the first parent is the entry's base. A squash or
+    # rebase queue gives a commit of one parent, and for a pull request of
+    # several commits its list is the last commit only.
+    parents = commit.get("parents") if isinstance(commit, dict) else None
+    if not isinstance(parents, list) or len(parents) != 2:
+        return [*reasons, "head commit is not a merge commit of two parents"]
     files = commit.get("files") if isinstance(commit, dict) else None
     if not isinstance(files, list) or len(files) >= 300:
         # The commits API lists at most 300 files.
