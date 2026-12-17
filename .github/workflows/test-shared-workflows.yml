@@ -25,10 +25,14 @@ jobs:
         run: python -m pip install --disable-pip-version-check pyyaml==6.0.3 hypothesis==6.168.3
       - name: Test validation-waiver bootstrap authorization
         run: python scripts/test_validate_rulespec_workflow.py
+      - name: Test the validation leg start order
+        run: python scripts/test_leg_start_order.py
       - name: Test the encoder-main verifier mode
         run: python scripts/test_encoder_main_verifier_workflow.py
       - name: Test the incremental waiver audit shadow
         run: python scripts/test_waiver_shadow_workflow.py
+      - name: Test the validation waiver audit report artifact
+        run: python scripts/test_waiver_audit_report_workflow.py
       - name: Test the waiver shadow tally
         run: python scripts/test_waiver_shadow_tally.py
       - name: Test legacy oracle coverage overlay
