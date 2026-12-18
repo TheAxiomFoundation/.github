@@ -9087,6 +9087,13 @@ jobs:
                   lines += [f"- {problem}" for problem in incomplete]
               if not unsafe and not missing:
                   lines.append(f"All {len(matrix)} partitions agree.")
+              if rows:
+                  lines.append(
+                      f"The full audit flagged {full_flagged} records."
+                      if full_flagged
+                      else "The full audit flagged no record: every selection agrees by "
+                      "construction, and this run cannot show a miss."
+                  )
           text = "\n".join(lines) + "\n"
           print(text)
           if summary_path:

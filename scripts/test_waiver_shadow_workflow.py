@@ -862,10 +862,13 @@ def test_collector_tally_counts_the_records_the_full_audit_flagged() -> None:
     files[f"waiver-shadow-{SHARDS[0]}"]["record.json"] = flagged
     odd = dict(record(SHARDS[1]), full={"checked": 37, "flagged": True, "success": True})
     files[f"waiver-shadow-{SHARDS[1]}"]["record.json"] = odd
-    result, _ = run_collector(files)
+    result, summary = run_collector(files)
     assert tally(result)["full_flagged"] == 2
-    result, _ = run_collector(complete())
+    assert "The full audit flagged 2 records." in summary
+    result, summary = run_collector(complete())
     assert tally(result)["full_flagged"] == 0
+    assert "The full audit flagged no record" in summary
+    assert "cannot show a miss" in summary
 
 
 def test_collector_tally_carries_the_selection_time() -> None:

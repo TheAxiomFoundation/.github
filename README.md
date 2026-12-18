@@ -352,13 +352,22 @@ A complete shadow run in which the full audit flagged no record agrees with
 every selection by construction, so it shows nothing about misses. The tally
 line has `full_flagged` (records that the full audit flagged, over all legs),
 and `scripts/waiver_shadow_tally.py` reports
-`complete_runs_with_a_flagged_record`. Proposed exit criterion for an
-incremental audit, **not decided, needs the owner's confirmation**: 14 days;
-at least 10 complete merge-group runs and 100 complete pull-request runs; of
-these, at least 3 complete runs with a flagged record; zero
-`incremental_missed`. Runs without a flagged record count toward the 10 and
-the 100 (they show that the shadow works and what it costs) and do not count
-toward "zero missed".
+`complete_runs_with_a_flagged_record`. The step summary states the number too.
+
+Exit criterion for an incremental audit, **needs owner confirmation (not
+decided)**: "14 days, at least 10 merge-group and 100 pull-request runs, of
+which at least 3 had a flagged record, zero missed". Runs are complete runs;
+"zero missed" is zero `incremental_missed`. Runs without a flagged record count
+toward the 10 and the 100 (they show that the shadow works and what it costs);
+only the runs with a flagged record can show a miss. The minimum of 3 comes
+from two measured rates. Of the last 60 landings on `rulespec-us` main, 8
+(13%) changed the audit result of at least one waiver record (the ledger entry
+differs between base and head), so a run of those pull requests without the
+ledger change flags a record. That is an upper bound for a run: the last run
+of such a pull request carries the ledger change and flags nothing. Of the
+last 60 push runs on main, 1 (1.7%) failed in the waiver ratchet step. At 13%,
+110 runs give about 14 runs with a flagged record; at 1.7%, about 2, and the
+window then stays open until the third one.
 
 ### Changed-jurisdiction legs on a pull request
 
