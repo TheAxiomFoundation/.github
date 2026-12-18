@@ -1145,13 +1145,20 @@ def staged_restate_check(root: Path) -> Path:
     return root / "waiver-verifier-restate-check.py"
 
 
+def fake_restate_check(root: Path, output: dict) -> Path:
+    """A byte check that prints ``output``: the ratchet must not trust it alone."""
+    path = root / "fake-restate-check.py"
+    path.write_text(f"import json, sys\njson.dump({output!r}, sys.stdout)\n")
+    return path
+
+
 def run_restate_ratchet(
     head_ledger: bytes, *, base_ledger: bytes | None = None,
     base_mode: str | None = None, head_mode: str | None = "main",
     base_ref: str = "8" * 40, head_ref: str = "8" * 40,
     changed: tuple[str, ...] = RESTATE_CHANGED, eligible: str = "true",
     head_toolchain: bytes | None = None, base_table: bool = True,
-    base_extra: str = "", head_extra: str = "",
+    base_extra: str = "", head_extra: str = "", check_output: dict | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], bool, str]:
     import hashlib
 
@@ -1196,7 +1203,10 @@ def run_restate_ratchet(
             ],
             env={
                 **os.environ,
-                "VERIFIER_RESTATE_CHECK": str(staged_restate_check(root)),
+                "VERIFIER_RESTATE_CHECK": str(
+                    staged_restate_check(root) if check_output is None
+                    else fake_restate_check(root, check_output)
+                ),
                 "BASE_WORKFLOW_TOOLCHAIN": str(root / "base-workflow.toml"),
                 "VERIFIER_RESTATE_MARKER": str(marker),
                 "VERIFIER_RESTATE_ELIGIBLE": eligible,
@@ -1270,13 +1280,16 @@ def test_ratchet_refuses_a_restate_that_adds_or_loosens_a_waiver() -> None:
         {"us/statutes/one.yaml": ("a", "9")},
         {"us/statutes/three.yaml": ("b",)},
         {"us/statutes/three.yaml": ("4",)},
-        {"us/statutes/four.yaml": ("5",)},
-        {"us/statutes/four.yaml": ("", "9")},
     ):
         refused_restate(
             restate_ledger({**one_restated, **change}),
             "only the fingerprint of an active record may change",
         )
+    # A pending-only entry whose pending record changes.
+    refused_restate(
+        restate_ledger({**one_restated, "us/statutes/four.yaml": ("", "9")}),
+        "may change only by becoming an active entry with the same record bytes",
+    )
     # An entry with a pending record cannot be removed.
     for path in ("us/statutes/three.yaml", "us/statutes/four.yaml"):
         refused_restate(
@@ -1308,6 +1321,139 @@ def test_ratchet_refuses_a_restate_that_adds_or_loosens_a_waiver() -> None:
     )
     assert b"2099" in duplicate
     refused_restate(duplicate, "ValidationWaiverRatchetSchema:")
+
+
+def test_ratchet_accepts_the_exact_activation_of_a_pending_only_entry() -> None:
+    # The pending-only entry becomes active with the same record bytes,
+    # beside a restated fingerprint.
+    head = restate_ledger({
+        **RESTATE_BASE,
+        "us/statutes/one.yaml": ("a",),
+        "us/statutes/four.yaml": ("5",),
+    })
+    result, marked, _ = run_restate_ratchet(head)
+    assert result.returncode == 0, result.stderr
+    assert marked
+    assert (
+        "1 fingerprint(s) restated, 0 active-only entr(ies) removed, "
+        "1 pending-only entr(ies) activated." in result.stdout
+    ), result.stdout
+    # An activation alone is a restate too.
+    result, marked, _ = run_restate_ratchet(
+        restate_ledger({**RESTATE_BASE, "us/statutes/four.yaml": ("5",)})
+    )
+    assert result.returncode == 0 and marked, result.stderr
+
+
+def test_ratchet_refuses_any_other_change_of_a_pending_only_entry() -> None:
+    activated = {**RESTATE_BASE, "us/statutes/four.yaml": ("5",)}
+    activated_text = restate_ledger(activated)
+    four = activated_text.index(b"  us/statutes/four.yaml:")
+    head, tail = activated_text[:four], activated_text[four:]
+    message = "may change only by becoming an active entry with the same record bytes"
+    # Different record bytes: fingerprint, owner, issue, expiry.
+    for old, new in (
+        (b"5" * 64, b"6" * 64),
+        (b'"@owner"', b'"@other"'),
+        (b"issues/1", b"issues/2"),
+        (b'"2026-12-21"', b'"2027-12-21"'),
+    ):
+        refused_restate(head + tail.replace(old, new), message)
+    # The pending record kept beside the active one.
+    refused_restate(
+        restate_ledger({**RESTATE_BASE, "us/statutes/four.yaml": ("5", "5")}), message
+    )
+    # A record that is not on the protected base: a new entry, and a base
+    # without the pending-only entry.
+    refused_restate(
+        restate_ledger({**activated, "us/statutes/five.yaml": ("5",)}),
+        "cannot add a waiver entry",
+    )
+    refused_restate(
+        activated_text,
+        "cannot add a waiver entry",
+        base_ledger=restate_ledger(
+            {key: value for key, value in RESTATE_BASE.items() if key != "us/statutes/four.yaml"}
+        ),
+    )
+    # The approval of another path: the record moves to another entry.
+    refused_restate(
+        restate_ledger({
+            **{key: value for key, value in RESTATE_BASE.items() if key != "us/statutes/four.yaml"},
+            "us/statutes/five.yaml": ("5",),
+        }),
+        "cannot add a waiver entry",
+    )
+    # A second entry changed in the same restate: another owner on two.yaml.
+    refused_restate(
+        activated_text.replace(
+            b'  us/statutes/two.yaml:\n    active:\n      fingerprint: "sha256:' + b"2" * 64
+            + b'"\n      owner: "@owner"',
+            b'  us/statutes/two.yaml:\n    active:\n      fingerprint: "sha256:' + b"2" * 64
+            + b'"\n      owner: "@other"',
+        ),
+        "only the fingerprint of an active record may change",
+    )
+    # A comment or a reordered key inside the activated entry.
+    refused_restate(head + tail.replace(b"    active:\n", b"    active:  # ok\n"), message)
+    refused_restate(
+        head + tail.replace(
+            b'      owner: "@owner"\n      issue: "https://github.com/example/rules/issues/1"\n',
+            b'      issue: "https://github.com/example/rules/issues/1"\n      owner: "@owner"\n',
+        ),
+        message,
+    )
+    # An activation of an entry that also has an active record stays refused.
+    refused_restate(
+        restate_ledger({**RESTATE_BASE, "us/statutes/three.yaml": ("4",)}),
+        "only the fingerprint of an active record may change",
+    )
+
+
+def test_the_ratchet_checks_the_activations_that_the_byte_check_reports() -> None:
+    head = restate_ledger({**RESTATE_BASE, "us/statutes/four.yaml": ("5",)})
+    summary = "Verifier restate (pinned -> main): faked."
+    for output in (
+        # The activated entry reported as a fingerprint restate as well.
+        {"restated": ["us/statutes/four.yaml"], "activated": ["us/statutes/four.yaml"]},
+        # An entry that had an active record reported as activated.
+        {"restated": [], "activated": ["us/statutes/four.yaml", "us/statutes/three.yaml"]},
+    ):
+        result, marked, _ = run_restate_ratchet(
+            head, check_output={"switch": True, "removed": [], "summary": summary, **output},
+        )
+        assert result.returncode != 0 and not marked, result.stdout
+        assert "the restate check and the parsed ledgers disagree" in result.stderr
+    # A consumption beside an active record, reported as an activation.
+    staged = restate_ledger({**RESTATE_BASE, "us/statutes/three.yaml": ("4",)})
+    result, marked, _ = run_restate_ratchet(
+        staged,
+        check_output={
+            "switch": True, "removed": [], "restated": [], "summary": summary,
+            "activated": ["us/statutes/three.yaml"],
+        },
+    )
+    assert result.returncode != 0 and not marked, result.stdout
+    assert "the restate check and the parsed ledgers disagree" in result.stderr
+    # The honest report of the same activation passes.
+    result, marked, _ = run_restate_ratchet(
+        head,
+        check_output={
+            "switch": True, "removed": [], "restated": [], "summary": summary,
+            "activated": ["us/statutes/four.yaml"],
+        },
+    )
+    assert result.returncode == 0 and marked, result.stderr
+
+
+def test_an_activation_outside_a_mode_switch_is_no_restate() -> None:
+    head = restate_ledger({**RESTATE_BASE, "us/statutes/four.yaml": ("5",)})
+    # No switch: no restate marker, so the audit runs without
+    # --verifier-restate and its ordinary consumption rule applies.
+    for mode in (None, "main"):
+        result, marked, _ = run_restate_ratchet(head, base_mode=mode, head_mode=mode)
+        assert not marked, result.stdout
+        assert "Verifier restate" not in result.stdout
 
 
 def test_ratchet_refuses_a_restate_outside_a_clean_mode_switch() -> None:

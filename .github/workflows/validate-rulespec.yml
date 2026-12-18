@@ -5734,7 +5734,12 @@ jobs:
         #     sha256:<64 hex>; owner, issue, expiry and any pending record
         #     stay byte-identical;
         #   - an entry with an active record and no pending record is
-        #     removed (the module passes under the new verifier).
+        #     removed (the module passes under the new verifier);
+        #   - an entry with only a pending record is activated: its
+        #     "    pending:" line becomes "    active:" and every other byte
+        #     of the entry stays (the owner approved exactly this record in a
+        #     waiver-only change; the audit then requires the new verifier to
+        #     observe exactly its fingerprint).
         # No entry is added, moved or duplicated, and comments stay.
         run: |
           set -euo pipefail
@@ -5759,7 +5764,8 @@ jobs:
           )
           UNEQUAL = (
               "the head ledger must equal the protected-base ledger with only restated "
-              "active fingerprints and removed active-only entries"
+              "active fingerprints, removed active-only entries and activated "
+              "pending-only entries"
           )
           HEADER = re.compile(rb"validate_failures:[ \t]*(#[^\n]*)?\n")
           FINGERPRINT = re.compile(rb" {6}fingerprint: (?P<value>[^\n]*)(?P<end>\n?)")
@@ -5825,7 +5831,10 @@ jobs:
           if base_mode == head_mode:
               # Content decides, so a push of the merged change gets the same rule as
               # its pull request. No switch: the strict ratchet applies.
-              json.dump({"switch": False, "restated": [], "removed": []}, sys.stdout)
+              json.dump(
+                  {"switch": False, "restated": [], "removed": [], "activated": []},
+                  sys.stdout,
+              )
               raise SystemExit(0)
           if os.environ.get("VERIFIER_RESTATE_ELIGIBLE") != "true":
               refuse("a bootstrap or rewound comparison base cannot carry a verifier restate")
@@ -5920,7 +5929,7 @@ jobs:
           if not all(key in remaining for key in head_keys):
               refuse(UNEQUAL + "; entries keep their order and appear once")
 
-          restated, removed = [], []
+          restated, removed, activated = [], [], []
           position = 0
           for kind, lines in base_items:
               head_item = head_items[position] if position < len(head_items) else None
@@ -5943,6 +5952,31 @@ jobs:
               position += 1
               head_lines = head_item[1]
               if head_lines == lines:
+                  continue
+              if set(states) == {"pending"}:
+                  # An entry with only a pending record changes only by becoming
+                  # an active entry with the same record bytes.
+                  if not (
+                      len(lines) > 2 and lines[1] == b"    pending:\n"
+                      and head_lines == [lines[0], b"    active:\n", *lines[2:]]
+                      and all(line.startswith(b"      ") for line in lines[2:])
+                  ):
+                      refuse(
+                          f"{module}: an entry with only a pending record may change only "
+                          "by becoming an active entry with the same record bytes"
+                      )
+                  try:
+                      parsed = yaml.safe_load(
+                          b"validate_failures:\n" + b"".join(head_lines)
+                      )["validate_failures"]
+                  except (yaml.YAMLError, TypeError, KeyError):
+                      refuse(UNEQUAL)
+                  if parsed != {module: {"active": states["pending"]}}:
+                      refuse(
+                          f"{module}: the activated entry must read as the protected-base "
+                          "pending record in the active state"
+                      )
+                  activated.append(module)
                   continue
               changed = (
                   [index for index, pair in enumerate(zip(lines, head_lines)) if pair[0] != pair[1]]
@@ -6008,19 +6042,26 @@ jobs:
               restated.append(module)
           if position != len(head_items):
               refuse(UNEQUAL)
-          if not (restated or removed):
-              refuse("the ledger changed without a restated or removed record")
-          if not all(isinstance(module, str) for module in (*restated, *removed)):
+          if not (restated or removed or activated):
+              refuse("the ledger changed without a restated, removed or activated record")
+          if not all(
+              isinstance(module, str) for module in (*restated, *removed, *activated)
+          ):
               refuse(LAYOUT)
           json.dump(
               {
                   "switch": True,
                   "restated": restated,
                   "removed": removed,
+                  "activated": activated,
                   "summary": (
                       f"Verifier restate ({base_mode} -> {head_mode}): "
                       f"{len(restated)} fingerprint(s) restated, "
-                      f"{len(removed)} active-only entr(ies) removed."
+                      f"{len(removed)} active-only entr(ies) removed"
+                      + (
+                          f", {len(activated)} pending-only entr(ies) activated."
+                          if activated else "."
+                      )
                   ),
               },
               sys.stdout,
@@ -6358,7 +6399,7 @@ jobs:
           # rule. The audit below then runs with --verifier-restate under
           # the resolved verifier. Without the protected-base file name the
           # rule is off and the strict ratchet applies.
-          restated, restate_removed = [], []
+          restated, restate_removed, restate_activated = [], [], []
           if (
               os.environ.get("BASE_WORKFLOW_TOOLCHAIN")
               and "known-validation-gaps.yaml" in changed_paths
@@ -6380,14 +6421,23 @@ jobs:
                   )
               restate = json.loads(check.stdout)
               restated, restate_removed = restate["restated"], restate["removed"]
+              restate_activated = restate["activated"]
               if restate["switch"]:
-                  # The byte check and this step's own parse must agree.
+                  # The byte check and this step's own parse must agree. An
+                  # activated entry is the base pending record, now active.
                   if set(restate_removed) != set(base_entries) - set(
                       head_entries
-                  ) or set(restated) != {
+                  ) or set(restated) | set(restate_activated) != {
                       module for module in head_entries
                       if not exactly_equal(head_entries[module], base_entries.get(module))
-                  }:
+                  } or set(restated) & set(restate_activated) or any(
+                      not exactly_equal(
+                          head_entries[module],
+                          {"active": base_entries.get(module, {}).get("pending")},
+                      )
+                      or set(base_entries.get(module, {})) != {"pending"}
+                      for module in restate_activated
+                  ):
                       raise SystemExit(
                           "ValidationWaiverVerifierRestate: the restate check and "
                           "the parsed ledgers disagree"
