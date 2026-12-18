@@ -1,12 +1,14 @@
 """Exercise pin-bump guard arguments with a strict trusted CLI stand-in."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import contextlib
 import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -986,6 +988,232 @@ class Pre1883ManifestBridgeTests(unittest.TestCase):
                         self.assertIn(f"Inherited manifest audit issues: {len(head & base)}", stdout.getvalue())
                         if head - base:
                             self.assertIn(f"New manifest audit issues: {len(head - base)}", stderr.getvalue())
+
+
+class RetiredApplyTests(unittest.TestCase):
+    """Exercise the planned key change with synthetic roots and frozen bytes."""
+
+    minimum = "c7fe642eee36ba4e1a766d3eae8a9f3bb31b9ed3"
+    commit = "c" * 40
+    cutoff = "d" * 40
+    repository = "TheAxiomFoundation/rulespec-fixture"
+    active, first, second = (base64.b64encode(bytes([n]) * 32).decode() for n in range(3))
+    inventory = json.dumps({
+        "schema": "axiom-encode/retired-apply-inventory/v1",
+        "repositories": [{"repository": repository, "cutoff_commit": cutoff, "artifacts": [{
+            "path": ".axiom/encoding-manifests/fixture.json", "sha256": "1" * 64,
+            "covered_files": [{"path": "fixture.yaml", "sha256": "2" * 64}],
+        }]}],
+    }).encode() + b"\n"
+    pins = {
+        "retired_apply_commit": commit,
+        "retired_apply_sha256": hashlib.sha256(inventory).hexdigest(),
+        "retired_apply_roots": f"{first} {second}",
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        steps = {step.get("name"): step for step in workflow_steps()}
+        provision = steps["Provision protected verification supervisor"]
+        assert provision["working-directory"] == "${{ env.AXIOM_DEPENDENCY_ROOT }}/axiom-encode"
+        head = provision["run"]
+        base = steps[BASE_PREPARATION_STEP]["run"]
+        guard = steps["Reject manual RuleSpec changes"]["run"]
+        cls.head = head[head.index("retired_root_args=()"):head.index("\nsudo chown")]
+        # Exercise both states even after the owner fills in the literal pins.
+        for name in cls.pins:
+            cls.head, count = re.subn(rf"^readonly {name}='[^'\n]*'$", f"readonly {name}=''",
+                                      cls.head, flags=re.MULTILINE)
+            assert count == 1, name
+        assert base.index("# retired-apply-base-gate-end") < base.index("add base-rules")
+        cls.base = (marked_source(base, "retired-apply-base-gate")
+                    + base[base.index("# retired-root-base-gate-start"):base.index("sudo rm -rf /opt/axiom-base-verification")]
+                    + marked_source(base, "base-runtime-provision"))
+        branch = guard[guard.index('if [ "$DEPENDENCY_PINS_CHANGED" != "true" ]'):guard.index("# encoder-floor-ratchet-start")]
+        cls.audit = marked_source(guard, "retired-apply-audit") + branch
+        assert guard.count("--retrospective") == 1
+        assert guard.count('${retrospective_args[@]+') == 1
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="retired-apply-")
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name)
+        self.path = self.directory / "retired-apply.json"
+        self.env = {
+            "PATH": os.defpath, "PYTHON": sys.executable, "RUNNER_TEMP": "/runner temp",
+            "BASE_DEPENDENCY_ROOT": "/base deps", "base_dependencies": "/base deps",
+            "base_rules": "/base rules", "audit_root": "/audit", "BASE_ENCODER_REF": BASE,
+            "TRUST_APPLY_ROOT": self.active, "TRUST_EVAL_ROOT": "eval", "TRUST_CORPUS_RELEASE_ROOT": "corpus",
+            "TRUST_RETIRED_CORPUS_RELEASE_ROOT": "earlier", "GITHUB_REPOSITORY": self.repository,
+            "GITHUB_SHA": HEAD, "GITHUB_WORKSPACE": "/workspace", "AXIOM_DEPENDENCY_ROOT": "/deps",
+            "DEPENDENCY_PINS_CHANGED": "false", "MINIMUM": self.minimum, "CUTOFF": self.cutoff,
+        }
+
+    def probe(self, source, *, payload=None, **env):
+        # Run the actual digest check and exclusive creation in a fresh temp
+        # directory. Capture the external operations as arguments only.
+        source = (source.replace('sudo "$(command -v python)" -I -c', '"$PYTHON" -I -c')
+                  .replace('sudo "$(command -v python)"', 'record provision')
+                  .replace('python -I /opt/axiom-dependency-integrity/check.py verify', ':')
+                  .replace("/opt/axiom-dependency-integrity", str(self.directory))
+                  .replace('python -I -c', '"$PYTHON" -I -c'))
+        shell = r'''
+            set -euo pipefail
+            umask 077
+            record() { local label="$1"; shift; printf "$label=%s\n" "$@"; }
+            curl() { printf 'fetch=%s\n' "${!#}" >&2; cat; }
+            git() {
+              case "$*" in
+                "--no-replace-objects merge-base --is-ancestor $MINIMUM HEAD") return "$STATUS" ;;
+                "-C /base deps/axiom-encode merge-base --is-ancestor $MINIMUM $BASE_ENCODER_REF") return "$STATUS" ;;
+                "-C /base deps/axiom-encode merge-base --is-ancestor b9d376684cfb5e86202daa3451b8fc716703ed19 $BASE_ENCODER_REF") return 0 ;;
+                "-C /base rules remote set-url origin "*) record origin "${!#}" ;;
+                "rev-parse --verify HEAD") echo "${CHECKOUT:-$GITHUB_SHA}" ;;
+                "--no-replace-objects merge-base --is-ancestor $GITHUB_SHA $CUTOFF") return "$STATUS" ;;
+                *) echo "unexpected git $*" >&2; return 99 ;;
+              esac
+            }
+            run_generated_guard() { record guard "$@"; }
+        '''
+        return subprocess.run(["bash", "-c", shell + source], cwd=self.directory,
+                              env={**self.env, "STATUS": "0", **env}, timeout=15, capture_output=True,
+                              input=(self.inventory if payload is None else payload).decode(), text=True)
+
+    def configured(self, **overrides):
+        source = self.head
+        for name, value in {**self.pins, **overrides}.items():
+            literal = f"readonly {name}=''"
+            self.assertEqual(source.count(literal), 1)
+            source = source.replace(literal, f"readonly {name}='{value}'")
+        return source
+
+    def check_command(self, result, *, base=False, enabled=False, corpus=True):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        expected = (["-I", "-B", "/base deps/axiom-encode/scripts/provision_verification_supervisor.py",
+                     "--destination", "/opt/axiom-base-verification", "--supervisor", "/audit/supervisor",
+                     "--site-packages", "/audit/site-packages"] if base else
+                    ["-I", "scripts/provision_verification_supervisor.py", "--destination", "/opt/axiom-verification",
+                     "--supervisor", "/runner temp/axiom-encode-signing-supervisor",
+                     "--site-packages", "/runner temp/axiom-verification-site-packages"])
+        expected += ["--apply-root", self.active, "--eval-root", "eval", "--corpus-release-root", "corpus"]
+        if corpus:
+            expected += ["--retired-corpus-release-root", "earlier"]
+        if enabled:
+            expected += ["--retired-apply-root", self.first, "--retired-apply-root", self.second,
+                         "--retired-apply-inventory", str(self.path)]
+        expected += ["--git", "git"]
+        self.assertEqual([line.split("=", 1)[1] for line in result.stdout.splitlines()
+                          if line.startswith("provision=")], expected)
+
+    def test_empty_preserves_both_commands(self):
+        for earlier in ("", "earlier"):
+            env = {"TRUST_RETIRED_CORPUS_RELEASE_ROOT": earlier, "STATUS": "99"}
+            head = self.probe(self.head, **env)
+            self.check_command(head, corpus=bool(earlier))
+            self.assertEqual(head.stderr, "")
+            self.assertFalse(self.path.exists())
+            self.check_command(self.probe(self.base, **env), base=True, corpus=bool(earlier))
+
+    def test_pinned_bytes_and_roots_reach_both_provisioners(self):
+        head = self.probe(self.configured())
+        self.check_command(head, enabled=True)
+        self.assertEqual(head.stderr, f"fetch=https://raw.githubusercontent.com/TheAxiomFoundation/.github/"
+                                      f"{self.commit}/.github/retired-apply-inventory.json\n")
+        self.assertEqual(self.path.read_bytes(), self.inventory)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o444)
+        self.assertEqual(self.path.with_suffix(".json.roots").stat().st_mode & 0o777, 0o444)
+        self.assertIn('sudo "$(command -v python)" -I -c', self.head)
+        base = self.probe(self.base)
+        self.check_command(base, base=True, enabled=True)
+        self.assertIn("origin=https://github.com/" + self.repository, base.stdout)
+
+    def test_caller_cannot_set_or_override_pins(self):
+        inputs = yaml.safe_load(WORKFLOW.read_text())[True]["workflow_call"]["inputs"]
+        hostile = {name: "untrusted" for name in self.pins}
+        for name in hostile:
+            self.assertNotIn(name, inputs)
+            self.assertNotIn(name.replace("_", "-"), inputs)
+        self.check_command(self.probe(self.head, **hostile))
+        self.check_command(self.probe(self.configured(), **hostile), enabled=True)
+        self.check_command(self.probe(self.base, **hostile), base=True, enabled=True)
+
+    def test_incomplete_or_malformed_pins_fail_before_fetch(self):
+        for name, value in self.pins.items():
+            for overrides in ({name: ""}, {key: "" for key in self.pins if key != name}, {name: value + "!"}):
+                with self.subTest(overrides=overrides):
+                    result = self.probe(self.configured(**overrides))
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("public roots together", result.stderr)
+                    self.assertNotIn("fetch=", result.stderr)
+                    self.assertNotIn("provision=", result.stdout)
+
+    def test_wrong_digest_precedes_parsing_and_installation(self):
+        result = self.probe(self.configured(), payload=b"malformed JSON")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SHA-256 mismatch", result.stderr)
+        self.assertNotIn("provision=", result.stdout)
+        self.assertFalse(self.path.exists())
+
+    def test_existing_symlink_is_never_followed(self):
+        target = self.directory / "untrusted"
+        self.path.symlink_to(target)
+        result = self.probe(self.configured())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(target.exists())
+        self.assertNotIn("provision=", result.stdout)
+
+    def test_old_head_or_ancestry_error_stops_before_fetch(self):
+        for status in ("1", "128"):
+            result = self.probe(self.configured(), STATUS=status)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(f"axiom-encode #1903 ({self.minimum})", result.stderr)
+            self.assertNotIn("fetch=", result.stderr)
+            self.assertNotIn("provision=", result.stdout)
+
+    def test_old_base_skips_only_retired_apply_and_ancestry_errors_fail(self):
+        self.check_command(self.probe(self.configured()), enabled=True)
+        older = self.probe(self.base, STATUS="1")
+        self.check_command(older, base=True)
+        self.assertIn(f"::notice::Base encoder {BASE} predates axiom-encode #1903", older.stdout)
+        error = self.probe(self.base, STATUS="128")
+        self.assertNotEqual(error.returncode, 0)
+        self.assertIn("#1903 ancestry check failed", error.stderr)
+        self.assertNotIn("provision=", error.stdout)
+
+    def test_active_root_cannot_be_retired(self):
+        der = bytes.fromhex("302a300506032b6570032100") + base64.b64decode(self.second)
+        pem = "-----BEGIN PUBLIC KEY-----\n" + base64.b64encode(der).decode() + "\n-----END PUBLIC KEY-----"
+        for active in (self.second, pem, pem.replace("\n", "\\n")):
+            result = self.probe(self.configured(), TRUST_APPLY_ROOT=active)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("matches the active key", result.stderr)
+            self.assertNotIn("provision=", result.stdout)
+            self.assertFalse(self.path.exists())
+
+    def test_only_frozen_manual_and_scheduled_head_diffs_are_retrospective(self):
+        def audit(event, **env):
+            return self.probe(self.audit.replace("${{ github.event_name }}", event), **env)
+
+        disabled = audit("schedule")
+        self.assertEqual(disabled.returncode, 0, disabled.stderr)
+        self.assertNotIn("--retrospective", disabled.stdout)
+        self.check_command(self.probe(self.configured()), enabled=True)
+        for event in ("pull_request", "pull_request_target", "merge_group", "push", "schedule", "workflow_dispatch"):
+            for head, status in ((HEAD, "0"), (self.cutoff, "0"), (HEAD, "1")):
+                with self.subTest(event=event, head=head, status=status):
+                    result = audit(event, STATUS=status, GITHUB_SHA=head)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    args = ["/opt/axiom-verification", "/workspace", "/deps", head]
+                    if event in ("schedule", "workflow_dispatch") and status == "0":
+                        args.append("--retrospective")
+                    self.assertEqual(result.stdout.splitlines(), ["guard=" + arg for arg in args])
+        other = audit("schedule", GITHUB_REPOSITORY="org/other")
+        self.assertEqual(other.returncode, 0, other.stderr)
+        self.assertNotIn("--retrospective", other.stdout)
+        for env in ({"CHECKOUT": BASE}, {"STATUS": "128"}):
+            result = audit("workflow_dispatch", **env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("guard=", result.stdout)
 
 
 class Pre1883AttestationProvisioningTests(unittest.TestCase):
