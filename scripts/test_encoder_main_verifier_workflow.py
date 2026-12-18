@@ -469,11 +469,14 @@ def test_guard_passes_the_floor_only_to_the_head_runtime() -> None:
     assert 'if [ "$runtime" = /opt/axiom-verification ]; then' in workflow
     # Every head encoder checkout follows the verifier, never the bare pin.
     assert "needs.shards.outputs.axiom_encode_ref }}\n          path:" not in workflow
-    # Five uses select or check the verifier. The sixth only labels the waiver
+    # Six uses select or check the verifier; one of them names the commit that
+    # the main-mode runtime is attested to. The seventh only labels the waiver
     # audit report's run identity (report only; it selects nothing).
     label = "AUDIT_VERIFIER_REF: ${{ needs.shards.outputs.verifier_encode_ref }}"
     assert workflow.count(label) == 1
-    assert workflow.count("needs.shards.outputs.verifier_encode_ref") == 5 + 1
+    attested = "VERIFIER_ENCODE_REF: ${{ needs.shards.outputs.verifier_encode_ref }}"
+    assert workflow.count(attested) == 1
+    assert workflow.count("needs.shards.outputs.verifier_encode_ref") == 6 + 1
 
 def run_verifier_authentication(commits: int, verifier: str, floor_index: int,
                                 mode: str = "main") -> int:
