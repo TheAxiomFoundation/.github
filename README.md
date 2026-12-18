@@ -354,9 +354,9 @@ line has `full_flagged` (records that the full audit flagged, over all legs),
 and `scripts/waiver_shadow_tally.py` reports
 `complete_runs_with_a_flagged_record`. The step summary states the number too.
 
-Exit criterion for an incremental audit, **needs owner confirmation (not
-decided)**: "14 days, at least 10 merge-group and 100 pull-request runs, of
-which at least 3 had a flagged record, zero missed". Runs are complete runs;
+Exit criterion for an incremental audit, **decided 2026-12-18**: "14 days,
+at least 10 merge-group and 100 pull-request runs, of which at least 3 had a
+flagged record, zero missed". Runs are complete runs;
 "zero missed" is zero `incremental_missed`. Runs without a flagged record count
 toward the 10 and the 100 (they show that the shadow works and what it costs);
 only the runs with a flagged record can show a miss. The minimum of 3 comes
