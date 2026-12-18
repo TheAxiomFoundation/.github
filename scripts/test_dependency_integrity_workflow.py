@@ -415,7 +415,7 @@ from pathlib import Path
 assert sys.argv[1] == "verifier-identity" and os.environ.get("AXIOM_ENCODE_TRUSTED_RUNTIME") == "1"
 target = Path(__file__).with_name("python") / "runtime-attestation.json"
 try:
-    commit = json.loads(target.read_text())["commit"]
+    commit = json.loads(target.read_text())["axiom_encode"]["commit"]
 except OSError as error:
     print("verifier-identity: running axiom-encode checkout identity is unavailable: "
           "Cannot apply generated RuleSpec: the trusted-runtime marker is set but the "
@@ -442,8 +442,9 @@ if any(name in options for name in attested):
     if not all(name in options for name in attested):
         raise SystemExit("refusing to provision: incomplete encoder attestation arguments")
     (runtime / "runtime-attestation.json").write_text(json.dumps({
-        "commit": options["--encoder-commit"],
-        "repository": options["--encoder-origin-repository"]}) + "\\n")
+        "schema": "axiom-encode/trusted-runtime-attestation/v1",
+        "axiom_encode": {"commit": options["--encoder-commit"],
+                         "origin_repository": options["--encoder-origin-repository"]}}) + "\\n")
 supervisor = destination / "axiom-encode-signing-supervisor"
 supervisor.write_text('#!/bin/bash\\nwhile [ "$1" != -- ]; do shift; done\\nshift\\n'
                       'AXIOM_ENCODE_TRUSTED_RUNTIME=1 exec "$@"\\n')
@@ -507,7 +508,7 @@ class MainVerifierAttestationTests(unittest.TestCase):
                                 ("--encoder-origin-repository", "github.com/TheAxiomFoundation/axiom-encode")):
                 self.assertEqual(arguments[arguments.index(name) + 1], value)
             attestation = verification / "python/runtime-attestation.json"
-            self.assertEqual(json.loads(attestation.read_text())["commit"], head)
+            self.assertEqual(json.loads(attestation.read_text())["axiom_encode"]["commit"], head)
             recorded = self.record(root, verification, env)
             self.assertEqual(recorded.returncode, 0, recorded.stderr)
             record = json.loads((Path(env["RUNNER_TEMP"]) / "verifier-identity.json").read_text())
@@ -529,7 +530,9 @@ class MainVerifierAttestationTests(unittest.TestCase):
             self.assertNotEqual(recorded.returncode, 0)
             self.assertIn("the runtime attestation is unreadable", recorded.stderr)
 
-    def test_an_attestation_that_is_not_a_readable_regular_file_stops_the_step(self):
+    def test_an_attestation_that_cannot_name_the_verifier_commit_stops_the_step(self):
+        # Each of these would pass provisioning and fail later, in the record
+        # step of the first leg only.
         check = "# main-verifier-attestation-check-start"
         run = step(self.PROVISION)["run"]
         self.assertEqual(run.count(check), 1)
@@ -538,6 +541,9 @@ class MainVerifierAttestationTests(unittest.TestCase):
             ("directory", 'rm -f "$damaged"; mkdir "$damaged"'),
             ("empty", ': > "$damaged"'),
             ("unreadable", 'chmod 000 "$damaged"'),
+            ("not JSON", 'printf "not json\\n" > "$damaged"'),
+            ("no commit", 'printf "{}\\n" > "$damaged"'),
+            ("another commit", "printf '{\"axiom_encode\": {\"commit\": \"%040d\"}}\\n' 1 > \"$damaged\""),
         ):
             if name == "unreadable" and os.geteuid() == 0:
                 continue
@@ -653,13 +659,20 @@ class BasePlacementCheckpointTests(unittest.TestCase):
                         for name, command in (after_fetch or {}).items())
         fetch.write_text(
             "#!/bin/bash\n"
-            'corpus="" release="" help=false\n'
+            'corpus="" release="" help=false verify=false\n'
             'while [ $# -gt 0 ]; do case "$1" in --corpus-path) corpus="$2"; shift;; --release) release="$2"; shift;;'
-            " --help) help=true;; esac; shift; done\n"
+            " --help) help=true;; --verify) verify=true;; esac; shift; done\n"
             'if [ "$help" = true ]; then exit 0; fi\n'
             'printf "%s\\n" "$release" >> "$FETCH_CALLS"\n'
             'mkdir -p "$corpus/data/corpus/provisions"\n'
-            'printf "provisions of %s\\n" "$release" > "$corpus/data/corpus/provisions/$release.jsonl"\n'
+            'target="$corpus/data/corpus/provisions/$release.jsonl"\n'
+            # As corpus-fetch: a file that is present is hashed only with
+            # --verify; one with other bytes is reported and left untouched.
+            'if [ -e "$target" ] && [ "$verify" = true ] && [ "$(cat "$target")" != "provisions of $release" ]; then\n'
+            '  printf \'{"release": "%s", "selected": 1, "present": 0, "materialized": 0, "bytes_materialized": 0,'
+            ' "failed": {}, "modified": {"provisions": "sha256 differs"}, "skipped": {}}\\n\' "$release"; exit 1\n'
+            "fi\n"
+            'if [ ! -e "$target" ]; then printf "provisions of %s\\n" "$release" > "$target"; fi\n'
             + hooks +
             'printf \'{"release": "%s", "selected": 1, "present": 0, "materialized": 1, "bytes_materialized": 1,'
             ' "failed": {}, "modified": {}, "skipped": {}}\\n\' "$release"\n'
@@ -708,9 +721,12 @@ class BasePlacementCheckpointTests(unittest.TestCase):
             for name in ("release-r", "release-q"):
                 self.assertIn(f"::warning::Carry earlier releases: provisions of {name} not placed", result.stdout)
 
-    def test_a_file_changed_after_a_checkpoint_is_still_refused(self):
+    def test_a_file_changed_after_a_checkpoint_stops_the_next_fetch_of_this_step(self):
         # The checkpoint records the tree once. A change that comes after it,
-        # to a placed file or beside it, is drift to the next corpus-fetch.
+        # to a placed file or beside it, is drift to the next corpus-fetch OF
+        # THIS STEP. It is not refused for the job: the step's final
+        # refresh-base-corpus records every change under releases/ and
+        # data/corpus/, as it did before the checkpoints existed.
         block = self.block()
         marker = self.CHECKPOINT[1]
         for name, change in (
@@ -748,14 +764,98 @@ class BasePlacementCheckpointTests(unittest.TestCase):
                     self.assertIn("authenticated source changed during artifact creation: base-corpus", result.stderr)
                     self.assertNotEqual(verified.returncode, 0)
 
-    def test_a_release_that_was_not_placed_is_not_recorded(self):
-        # release-r fails after it wrote a file: no checkpoint follows, so the
-        # file stays unrecorded and release-q is refused too.
+    VERIFY = re.compile(r" \\\n +--verify(?=;| <)")
+
+    def test_both_fetches_hash_the_files_that_are_present(self):
+        run = step(self.PREPARATION)["run"]
+        self.assertEqual(len(self.VERIFY.findall(run)), 2)
+        self.assertEqual(len(self.VERIFY.findall(self.block())), 2)
+        for release in ('--release "$base_release_name"', '--release "$earlier_name"'):
+            call = run.split(release, 1)[1].split("; then", 1)[0]
+            self.assertIn("--verify", call)
+
+    def test_a_present_file_with_other_bytes_is_not_recorded_as_a_placed_release(self):
+        # A file of release-r is in the corpus before its fetch, with bytes
+        # that are not the release's. With --verify the fetch refuses; the
+        # release is not carried and gets no checkpoint. Known-bad: without
+        # the option the same fetch exits 0 and the release reads as placed.
+        wrong = {"release-a": 'printf "other bytes\\n" > "$corpus/data/corpus/provisions/release-r.jsonl"'}
         with tempfile.TemporaryDirectory(prefix="base-placement-checkpoint-", dir=TEMP_PARENT) as directory:
-            result, verified, calls, _ = self.place(Path(directory), self.block(), after_fetch={"release-r": "exit 2"})
+            result, verified, calls, corpus = self.place(Path(directory), self.block(), after_fetch=wrong)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(calls, ["release-a", "release-r", "release-q"])
+            self.assertIn("::warning::Carry earlier releases: provisions of release-r not placed", result.stdout)
+            self.assertNotIn("provisions of release-r are in the protected-base corpus", result.stdout)
+            self.assertIn("provisions of release-q are in the protected-base corpus", result.stdout)
+            self.assertEqual((corpus / "data/corpus/provisions/release-r.jsonl").read_text(), "other bytes\n")
+            self.assertEqual(verified.returncode, 0, verified.stderr)
+        block = self.block()
+        self.assertEqual(len(self.VERIFY.findall(block)), 2)
+        with tempfile.TemporaryDirectory(prefix="base-placement-checkpoint-", dir=TEMP_PARENT) as directory:
+            result, _, _, _ = self.place(Path(directory), self.VERIFY.sub("", block), after_fetch=wrong)
+            self.assertIn("provisions of release-r are in the protected-base corpus", result.stdout)
+
+    def test_a_failed_release_is_not_recorded_and_its_new_files_are_removed(self):
+        # release-r fails after it wrote files: no checkpoint follows. The
+        # entries it added are removed (a link is removed, never followed), the
+        # corpus is at its last checkpoint again and release-q is placed.
+        outside = 'mkdir -p "$corpus/../outside" && printf keep > "$corpus/../outside/kept"'
+        for name, change in (
+            ("file", "exit 2"),
+            ("nested directory", 'mkdir -p "$corpus/data/corpus/provisions/new/deeper" && '
+                                 'printf partial > "$corpus/data/corpus/provisions/new/deeper/part.jsonl"; exit 2'),
+            ("release object", 'printf partial > "$corpus/releases/release-r.json"; exit 2'),
+            ("link to a directory", outside + ' && ln -s "$corpus/../outside" "$corpus/data/corpus/provisions/link"; exit 2'),
+        ):
+            with self.subTest(left=name), tempfile.TemporaryDirectory(
+                prefix="base-placement-checkpoint-", dir=TEMP_PARENT
+            ) as directory:
+                result, verified, calls, corpus = self.place(Path(directory), self.block(), after_fetch={"release-r": change})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls, ["release-a", "release-r", "release-q"])
+                self.assertIn("::warning::Carry earlier releases: provisions of release-r not placed", result.stdout)
+                self.assertIn("the files that the failed placement of release-r left are removed", result.stdout)
+                self.assertIn("provisions of release-q are in the protected-base corpus", result.stdout)
+                self.assertEqual(sorted(path.name for path in (corpus / "data/corpus/provisions").iterdir()),
+                                 ["release-a.jsonl", "release-q.jsonl"])
+                self.assertFalse((corpus / "releases/release-r.json").exists())
+                if name == "link to a directory":
+                    self.assertEqual((corpus.parent / "outside/kept").read_text(), "keep")
+                self.assertEqual(verified.returncode, 0, verified.stderr)
+
+    def test_a_failed_release_that_changed_what_was_there_stops_the_later_releases(self):
+        # Removal restores only the set of entries. When the failed run also
+        # changed a recorded entry, or a change outside the artifact
+        # directories, the corpus is not at its last checkpoint: nothing is
+        # recorded and release-q is refused, as before this change.
+        for name, change in (
+            ("recorded file", 'printf changed > "$corpus/data/corpus/provisions/release-a.jsonl"; exit 2'),
+            ("recorded file removed", 'rm "$corpus/data/corpus/provisions/release-a.jsonl"; exit 2'),
+            ("source", 'printf changed > "$corpus/toolchain.py"; exit 2'),
+        ):
+            with self.subTest(changed=name), tempfile.TemporaryDirectory(
+                prefix="base-placement-checkpoint-", dir=TEMP_PARENT
+            ) as directory:
+                result, verified, calls, _ = self.place(Path(directory), self.block(), after_fetch={"release-r": change})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls, ["release-a", "release-r"])
+                self.assertIn("not at its last checkpoint after release-r; later earlier releases are refused",
+                              result.stdout)
+                self.assertNotIn("are removed", result.stdout)
+                self.assertIn("provisions of release-q not placed", result.stdout)
+                self.assertNotEqual(verified.returncode, 0)
+
+    def test_without_the_removal_a_failed_release_stops_the_later_releases(self):
+        # Known-bad: the loop without the removal (the first form of this
+        # change) leaves the failed release's file as drift to release-q.
+        block = self.block()
+        removal = block.split('if [ "$earlier_recorded" = true ] && ', 1)[1].split("; then", 1)[0]
+        self.assertIn("earlier_entries restore", removal)
+        with tempfile.TemporaryDirectory(prefix="base-placement-checkpoint-", dir=TEMP_PARENT) as directory:
+            result, verified, calls, _ = self.place(Path(directory), block.replace(removal, "false", 1),
+                                                    after_fetch={"release-r": "exit 2"})
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(calls, ["release-a", "release-r"])
-            self.assertIn("provisions of release-r not placed", result.stdout)
             self.assertIn("provisions of release-q not placed", result.stdout)
             self.assertNotEqual(verified.returncode, 0)
 

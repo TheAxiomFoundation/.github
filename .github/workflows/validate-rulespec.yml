@@ -5266,6 +5266,13 @@ jobs:
               echo "::error::MainVerifierAttestation: the encoder-main verifier runtime has no readable runtime attestation at $attestation; verifier-identity cannot name the running commit." >&2
               exit 1
             fi
+            if ! python -I -c 'import json, sys
+          with open(sys.argv[1], encoding="utf-8") as handle:
+              document = json.load(handle)
+          raise SystemExit(0 if document["axiom_encode"]["commit"] == sys.argv[2] else 1)' "$attestation" "$VERIFIER_ENCODE_REF" 2>/dev/null; then
+              echo "::error::MainVerifierAttestation: the runtime attestation at $attestation is not a JSON document that names the verifier commit $VERIFIER_ENCODE_REF." >&2
+              exit 1
+            fi
           fi
           # main-verifier-attestation-check-end
 
@@ -7080,7 +7087,8 @@ jobs:
             if place_with_retries checkpoint_base_corpus base_corpus_fetch_with_credentials corpus-fetch \
               --corpus-path "$base_dependencies/axiom-corpus" \
               --release "$base_release_name" \
-              --content-sha256 "$base_release_sha256"; then
+              --content-sha256 "$base_release_sha256" \
+              --verify; then
               # base-placement-checkpoint-start
               # A successful placement wrote provisions files into the
               # protected-base corpus. Record them now: the next corpus-fetch
@@ -7088,6 +7096,10 @@ jobs:
               # and files that no checkpoint recorded are drift to it. The
               # checkpoint admits changes only under releases/ and
               # data/corpus/; any other change in the checkout still refuses.
+              # With --verify, exit 0 says that every artifact the command
+              # selected, placed now or present before, has the release's
+              # bytes (every corpus-fetch has the option: it came with the
+              # command, axiom-encode#1742).
               checkpoint_base_corpus
               # base-placement-checkpoint-end
             else
@@ -7117,21 +7129,63 @@ jobs:
                       print(name, sha)
           except Exception:
               pass' "$earlier_inventory" 2>/dev/null || true)"
+            # A release that fails is never recorded. The files its failed
+            # run left would be drift to the next release's integrity check,
+            # so one bad release would stop every later one. "record" lists
+            # the entries of the two artifact directories before a fetch;
+            # "restore" removes the entries that are new since then (never
+            # following a link, never outside those directories) and changes
+            # nothing else. The integrity check then decides: when the corpus
+            # is at its last checkpoint again, the next release is fetched;
+            # when it is not (a rerun checkpointed part of the failed release,
+            # or an entry that was there before changed), nothing is recorded
+            # and the later releases are refused as before.
+            earlier_entries() {
+              python -I -c 'import json, os, sys
+          root, mode = sys.argv[1], sys.argv[2]
+          def entries():
+              found = set()
+              for top in ("releases", "data/corpus"):
+                  for directory, directories, files in os.walk(os.path.join(root, top), followlinks=False):
+                      found.update(os.path.relpath(os.path.join(directory, name), root) for name in directories + files)
+              return found
+          if mode == "record":
+              json.dump(sorted(entries()), sys.stdout)
+          else:
+              before = set(json.load(open(sys.argv[3])))
+              for relative in sorted(entries() - before, key=len, reverse=True):
+                  path = os.path.join(root, relative)
+                  if os.path.isdir(path) and not os.path.islink(path):
+                      os.rmdir(path)
+                  else:
+                      os.unlink(path)
+              raise SystemExit(0 if entries() == before else 1)' "$base_dependencies/axiom-corpus" "$@"
+            }
             # The list is read on descriptor 3 and the command gets no input, so
             # nothing the command runs can consume the rest of the list.
             while read -r earlier_name earlier_sha <&3; do
               [ -n "$earlier_name" ] && [ -n "$earlier_sha" ] || continue
+              earlier_before="$(mktemp)"
+              if earlier_entries record > "$earlier_before" < /dev/null; then earlier_recorded=true; else earlier_recorded=false; fi
               if place_with_retries checkpoint_base_corpus base_corpus_fetch_with_credentials corpus-fetch \
                 --corpus-path "$base_dependencies/axiom-corpus" \
                 --release "$earlier_name" \
-                --content-sha256 "$earlier_sha" < /dev/null; then
+                --content-sha256 "$earlier_sha" \
+                --verify < /dev/null; then
                 # Record this release's files before the next release's
                 # integrity check (same reason as after the base placement).
                 checkpoint_base_corpus
                 echo "Carry earlier releases: provisions of $earlier_name are in the protected-base corpus."
               else
                 echo "::warning::Carry earlier releases: provisions of $earlier_name not placed; manifests attested to it are not carried"
+                if [ "$earlier_recorded" = true ] && earlier_entries restore "$earlier_before" < /dev/null \
+                  && python -I /opt/axiom-dependency-integrity/check.py verify < /dev/null; then
+                  echo "Carry earlier releases: the files that the failed placement of $earlier_name left are removed; the protected-base corpus is at its last checkpoint."
+                else
+                  echo "::warning::Carry earlier releases: the protected-base corpus is not at its last checkpoint after $earlier_name; later earlier releases are refused"
+                fi
               fi
+              rm -f "$earlier_before"
             done 3<<< "$earlier_list"
           fi
           # carry-earlier-release-provisions-end

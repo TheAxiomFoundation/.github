@@ -887,8 +887,8 @@ class EarlierReleaseProvisionsFetch(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(calls), 2)
         self.assertTrue(calls[0].startswith("checkpoint_base_corpus base_corpus_fetch_with_credentials corpus-fetch --corpus-path "))
-        self.assertTrue(calls[0].endswith("/deps/axiom-corpus --release release-r --content-sha256 " + "a" * 64))
-        self.assertTrue(calls[1].endswith("--release release-q --content-sha256 " + "b" * 64))
+        self.assertTrue(calls[0].endswith("/deps/axiom-corpus --release release-r --content-sha256 " + "a" * 64 + " --verify"))
+        self.assertTrue(calls[1].endswith("--release release-q --content-sha256 " + "b" * 64 + " --verify"))
         self.assertEqual(self.checkpoints, 2)
         self.assertIn("reached-the-end", result.stdout)
 

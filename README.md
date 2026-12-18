@@ -160,10 +160,27 @@ base pin and after each earlier release it places for the attestation carry:
 the next `corpus-fetch` starts with the integrity check, and files that no
 checkpoint recorded are drift to it. A checkpoint records the corpus as it is
 at that moment and admits changes only under `releases/` and `data/corpus/`;
-a change to a source file, a lock or the Git configuration ends the step. It
-does not prove which bytes a placement wrote: `corpus-fetch` checks every file
-it places against the lock-pinned digest, and the encoder checks each release
-object's signature and each artifact digest when it reads them.
+a change to a source file, a lock or the Git configuration ends the step.
+Both fetches run with `--verify`, so exit 0 says that every artifact the
+command selected, placed now or present before, hashed to the release.
+
+The checkpoints change when a file is recorded, not which files can be
+recorded. A change under `releases/` or `data/corpus/` that comes after a
+checkpoint stops the next `corpus-fetch` of the step; the step's last
+`refresh-base-corpus` then records it, as it recorded every such change before
+the checkpoints existed. The set of changes the whole step admits is the same
+with and without them. A checkpoint does not prove which bytes a placement
+wrote: that is `corpus-fetch`'s digest check, and the encoder's check of each
+release object's signature and each artifact digest when it reads them.
+
+An earlier release that fails gets no checkpoint and is not carried. The step
+removes the entries its failed run added under `releases/` and `data/corpus/`
+(it follows no link and removes nothing that was there before) and fetches the
+next release only when the integrity check then finds the corpus at its last
+checkpoint. Otherwise the later earlier releases are refused too. That is the
+case when the failed run changed an entry that was already recorded, and when
+the release failed after a retry: a retry records the files of the run before
+it.
 
 For provisions available only in R2, configure read-only organization or
 repository secrets `R2_CORPUS_READ_ACCESS_KEY_ID` and
@@ -339,8 +356,14 @@ behavior: `axiom_encode_ref` verifies every pull request. With `main`
   `--encoder-git-root`, `--encoder-origin-repository`), so the runtime holds
   the package exported from that commit and its `runtime-attestation.json`;
   the step fails on every leg when the attestation is not a readable regular
-  file. The provisioner refuses a hold that is not the newest version bump
-  of its own history (an encoder file changed after the bump). A change of the hold (alone, with the floor or with
+  file that names that commit. The provisioner refuses a hold with an
+  encoder file changed after the newest version bump in the hold's own
+  history, so not every `main` commit can be a hold. Pick the merge commit
+  of an encoder version-bump PR that no other encoder change precedes
+  unversioned (the tip of `main` between a merge and its bump does not
+  qualify); a hold that does not qualify fails this step on every leg with
+  the provisioner's "encoder files changed after the latest version bump".
+  A change of the hold (alone, with the floor or with
   another pin) is a full dependency bump: every file and every waiver is
   checked under the new verifier before the change can merge. Only a
   floor-only change runs the first shard and the guard ratchet with `--all`,
