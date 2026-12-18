@@ -155,6 +155,16 @@ Before each rerun the step checkpoints what the failed run placed
 the source-integrity fingerprint covers `data/corpus`; a failed checkpoint or
 integrity check ends placement.
 
+The protected-base audit also checkpoints after a successful placement of the
+base pin and after each earlier release it places for the attestation carry:
+the next `corpus-fetch` starts with the integrity check, and files that no
+checkpoint recorded are drift to it. A checkpoint records the corpus as it is
+at that moment and admits changes only under `releases/` and `data/corpus/`;
+a change to a source file, a lock or the Git configuration ends the step. It
+does not prove which bytes a placement wrote: `corpus-fetch` checks every file
+it places against the lock-pinned digest, and the encoder checks each release
+object's signature and each artifact digest when it reads them.
+
 For provisions available only in R2, configure read-only organization or
 repository secrets `R2_CORPUS_READ_ACCESS_KEY_ID` and
 `R2_CORPUS_READ_SECRET_ACCESS_KEY`, and pass them with `secrets: inherit` as in
