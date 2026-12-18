@@ -5193,7 +5193,9 @@ jobs:
           set -euo pipefail
           unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
           python -I /opt/axiom-dependency-integrity/check.py verify
-          test -n "$TRUST_APPLY_ROOT" && test -n "$TRUST_EVAL_ROOT" && test -n "$TRUST_CORPUS_RELEASE_ROOT"
+          test -n "$TRUST_APPLY_ROOT"
+          test -n "$TRUST_EVAL_ROOT"
+          test -n "$TRUST_CORPUS_RELEASE_ROOT"
           CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-buildid=' \
             -o "$RUNNER_TEMP/axiom-encode-signing-supervisor" \
             ./cmd/axiom-encode-signing-supervisor
@@ -5210,6 +5212,68 @@ jobs:
           if [ -n "${TRUST_RETIRED_CORPUS_RELEASE_ROOT:-}" ]; then
             retired_root_args=(--retired-corpus-release-root "$TRUST_RETIRED_CORPUS_RELEASE_ROOT")
           fi
+          # retired-apply-head-start
+          # Planned signing key change. Pin all three here, with space-separated
+          # raw base64 public keys. Never take these from the calling workflow.
+          readonly retired_apply_commit=''
+          readonly retired_apply_sha256=''
+          readonly retired_apply_roots=''
+          if [[ -n "$retired_apply_commit$retired_apply_sha256$retired_apply_roots" ]]; then
+            if [[ ! "$retired_apply_commit" =~ ^[0-9a-f]{40}$ ||
+                  ! "$retired_apply_sha256" =~ ^[0-9a-f]{64}$ ||
+                  ! "$retired_apply_roots" =~ ^[A-Za-z0-9+/=]+(\ [A-Za-z0-9+/=]+)*$ ]]; then
+              echo "::error::Pin the retired apply inventory commit, SHA-256 and public roots together." >&2
+              exit 1
+            fi
+            minimum=c7fe642eee36ba4e1a766d3eae8a9f3bb31b9ed3
+            # This step runs in the authenticated verifier checkout (including a hold).
+            if ! git --no-replace-objects merge-base --is-ancestor "$minimum" HEAD; then
+              echo "::error::Retired apply verification requires axiom-encode #1903 ($minimum) or later." >&2
+              exit 1
+            fi
+            inventory=/opt/axiom-dependency-integrity/retired-apply.json
+            IFS=' ' read -r -a roots <<< "$retired_apply_roots"
+            # Let curl finish all retries before the protected writer checks the exact bytes.
+            (
+              download="$(mktemp "$RUNNER_TEMP/retired-apply.XXXXXXXX")"
+              trap 'rm -- "$download"' EXIT
+              curl --disable --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+                --max-time 60 --retry 5 --retry-all-errors --retry-delay 5 --output "$download" \
+                "https://raw.githubusercontent.com/TheAxiomFoundation/.github/$retired_apply_commit/.github/retired-apply-inventory.json"
+              sudo "$(command -v python)" -I -c '
+          import base64, hashlib, os, sys
+
+          path, digest, active, *roots = sys.argv[1:]
+          data = sys.stdin.buffer.read(16 * 1024 * 1024 + 1)
+          if len(data) > 16 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != digest:
+              raise SystemExit("Retired apply inventory size or SHA-256 mismatch")
+          active = active.strip().replace("\\n", "\n")
+          if active.startswith("-----BEGIN PUBLIC KEY-----"):
+              # Skip the 12-byte Ed25519 PKIX header.
+              current = base64.b64decode("".join(active.splitlines()[1:-1]))[12:]
+          else:
+              current = base64.b64decode(active)
+          if len(current) != 32:
+              raise SystemExit("Active apply public key must be exactly 32 bytes")
+          for root in roots:
+              raw = base64.b64decode(root, validate=True)
+              if len(raw) != 32 or base64.b64encode(raw).decode() != root:
+                  raise SystemExit("Invalid retired apply public root")
+              if raw == current:
+                  raise SystemExit("Retired apply public root matches the active key")
+          for target, payload in ((path, data), (path + ".roots", (" ".join(roots) + "\n").encode())):
+              fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400)
+              with os.fdopen(fd, "wb") as output:
+                  output.write(payload)
+                  os.fchmod(fd, 0o444)  # Also readable by later steps under a restrictive umask.
+          ' "$inventory" "$retired_apply_sha256" "$TRUST_APPLY_ROOT" "${roots[@]}" < "$download"
+            )
+            for root in "${roots[@]}"; do
+              retired_root_args+=(--retired-apply-root "$root")
+            done
+            retired_root_args+=(--retired-apply-inventory "$inventory")
+          fi
+          # retired-apply-head-end
           python -I /opt/axiom-dependency-integrity/check.py verify
           sudo "$(command -v python)" -I scripts/provision_verification_supervisor.py \
             --destination /opt/axiom-verification \
@@ -6573,6 +6637,24 @@ jobs:
           PYMAINRECORD
           # base-encoder-main-record-end
           BASE_DEPENDENCY_ROOT="$base_dependencies"
+          # retired-apply-base-gate-start
+          base_takes_retired_apply=false
+          inventory=/opt/axiom-dependency-integrity/retired-apply.json
+          if [ -f "$inventory" ]; then
+            base_contains_1903=0
+            git -C "$BASE_DEPENDENCY_ROOT/axiom-encode" merge-base --is-ancestor \
+              c7fe642eee36ba4e1a766d3eae8a9f3bb31b9ed3 "$BASE_ENCODER_REF" || base_contains_1903=$?
+            case "$base_contains_1903" in
+              0)
+                base_takes_retired_apply=true
+                # The local clone needs its canonical identity for frozen evidence.
+                git -C "$base_rules" remote set-url origin "https://github.com/$GITHUB_REPOSITORY"
+                ;;
+              1) echo "::notice::Base encoder $BASE_ENCODER_REF predates axiom-encode #1903. Skipping retired apply trust for its runtime." ;;
+              *) echo "ManifestAuditError: base encoder #1903 ancestry check failed (status $base_contains_1903)" >&2; exit 1 ;;
+            esac
+          fi
+          # retired-apply-base-gate-end
           # pre1883-bridge-gate-start
           pre1883_base_bridge=false
           if [ "$DEPENDENCY_PINS_CHANGED" = "true" ]; then
@@ -6917,6 +6999,13 @@ jobs:
           retired_root_args=()
           if [ -n "${TRUST_RETIRED_CORPUS_RELEASE_ROOT:-}" ] && [ "$base_takes_retired_root" = true ]; then
             retired_root_args=(--retired-corpus-release-root "$TRUST_RETIRED_CORPUS_RELEASE_ROOT")
+          fi
+          if [ "$base_takes_retired_apply" = true ]; then
+            IFS=' ' read -r -a roots < "$inventory.roots"
+            for root in "${roots[@]}"; do
+              retired_root_args+=(--retired-apply-root "$root")
+            done
+            retired_root_args+=(--retired-apply-inventory "$inventory")
           fi
           python -I /opt/axiom-dependency-integrity/check.py verify
           sudo rm -rf /opt/axiom-base-verification
@@ -7834,6 +7923,7 @@ jobs:
           fi
           # encoder-main-verifier-guard-end
 
+          # No entry point checks out a pre-cutoff commit for retrospective audits while pinning the workflow at current main.
           run_generated_guard() {
             local runtime="$1" repo="$2" dependencies="$3" head="$4"
             shift 4
