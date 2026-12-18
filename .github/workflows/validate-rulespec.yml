@@ -7240,17 +7240,21 @@ jobs:
             # run left would be drift to the next release's integrity check,
             # so one bad release would stop every later one. "record" writes
             # the corpus directory's identity and the entries of the two
-            # artifact directories before a fetch; "restore" removes the
-            # entries that are new since then and changes nothing else.
-            # Both work through directory descriptors: every directory, the
-            # corpus included, is opened one name at a time with O_NOFOLLOW
-            # and O_DIRECTORY, so no link is followed anywhere, also not one
-            # swapped in while the step runs; a new entry that is itself a link
-            # is unlinked. "restore" checks everything first (the corpus is the
-            # same directory, the list is readable and not empty, every
-            # directory opens) and removes nothing when a check fails. A
-            # change during the removal itself stops it part way; what is left
-            # is drift. The integrity check then decides: when the corpus is
+            # artifact directories before a fetch; "restore" removes every
+            # entry whose path is new since then. Paths are compared, not
+            # contents: a file the failed run moved or renamed to a new path
+            # is removed too, and what that leaves is drift. Both work through
+            # directory descriptors: the corpus is opened without following a
+            # link at its last name and must have the device and inode
+            # recorded before the fetch; every directory below it is opened
+            # one name at a time with O_NOFOLLOW and O_DIRECTORY, so no link
+            # inside the corpus is followed, also not one swapped in while
+            # the step runs; a new entry that is itself a link is unlinked.
+            # "restore" checks everything first (the corpus, the list is
+            # readable and not empty, every directory opens) and removes
+            # nothing when a check fails. An error during the removal itself
+            # (a change, a permission) stops it part way; what is left is
+            # drift. The integrity check then decides: when the corpus is
             # at its last checkpoint again, the next release is fetched; when
             # it is not, nothing is recorded and the later releases are
             # refused as before. This is not a privilege boundary: both run
@@ -7338,6 +7342,8 @@ jobs:
                       os.rmdir(name, dir_fd=parent)
                   else:
                       os.unlink(name, dir_fd=parent)
+              except OSError as error:
+                  refuse("the removal stopped part way at " + relative + " (" + error.strerror + ")")
               finally:
                   for descriptor in descriptors:
                       os.close(descriptor)

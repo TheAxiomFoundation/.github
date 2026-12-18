@@ -854,31 +854,34 @@ class BasePlacementCheckpointTests(unittest.TestCase):
         # the corpus; "kept" is a file that a followed link would remove.
         ("data/corpus to an outside directory",
          'mv "$corpus/data/corpus" "$corpus/../outside" && ln -s ../../outside "$corpus/data/corpus"'
-         ' && printf keep > "$corpus/../outside/kept"; exit 2', "../outside/kept", "not a plain directory"),
+         ' && printf keep > "$corpus/../outside/kept"; exit 2', "../outside/kept", "not a plain directory",
+         "data/corpus/provisions/release-r.jsonl"),
         ("releases to a source directory",
          'mv "$corpus/releases" "$corpus/../old-releases" && mkdir "$corpus/src"'
          ' && printf keep > "$corpus/src/kept" && ln -s src "$corpus/releases"; exit 2', "src/kept",
-         "not a plain directory"),
+         "not a plain directory", "data/corpus/provisions/release-r.jsonl"),
         ("data to an outside directory",
          'mv "$corpus/data" "$corpus/../outside" && ln -s ../outside "$corpus/data"'
          ' && printf keep > "$corpus/../outside/corpus/kept"; exit 2', "../outside/corpus/kept",
-         "not a plain directory"),
+         "not a plain directory", "data/corpus/provisions/release-r.jsonl"),
         ("the corpus to an outside directory",
          'mv "$corpus" "$corpus.moved" && ' + OUTSIDE.replace("$corpus/..", "$corpus.moved/..") +
          ' && printf keep > "$corpus.moved/../outside/releases/kept"'
          ' && printf keep > "$corpus.moved/../outside/data/corpus/kept" && ln -s outside "$corpus"; exit 2',
-         "../outside/data/corpus/kept", "not a plain directory"),
+         "../outside/data/corpus/kept", "not a plain directory",
+         "../axiom-corpus.moved/data/corpus/provisions/release-r.jsonl"),
         ("the corpus to another directory",
          'mv "$corpus" "$corpus.moved" && cp -R "$corpus.moved" "$corpus"'
          ' && printf keep > "$corpus/data/corpus/kept"; exit 2',
-         "data/corpus/kept", "the corpus is not the directory recorded before the placement"),
+         "data/corpus/kept", "the corpus is not the directory recorded before the placement",
+         "data/corpus/provisions/release-r.jsonl"),
     )
 
     def removal_source(self, block: str) -> str:
         return block.split("earlier_entries() {\n", 1)[1].split("python -I -c '", 1)[1].split("' \"$base_dependencies", 1)[0]
 
     def test_the_removal_never_follows_a_link_or_a_replaced_corpus(self):
-        for name, change, kept, refusal in self.LINKED:
+        for name, change, kept, refusal, own in self.LINKED:
             with self.subTest(change=name), tempfile.TemporaryDirectory(
                 prefix="base-placement-checkpoint-", dir=TEMP_PARENT
             ) as directory:
@@ -887,6 +890,7 @@ class BasePlacementCheckpointTests(unittest.TestCase):
                 self.assertEqual(calls, ["release-a", "release-r"])
                 self.assertIn("Carry earlier releases: " + refusal, result.stderr)
                 self.assertEqual((corpus / kept).read_text(), "keep", "the removal removed a file it must keep")
+                self.assertEqual((corpus / own).read_text(), "provisions of release-r\n", "nothing is removed")
                 self.assertIn("not at its last checkpoint after release-r; later earlier releases are refused",
                               result.stdout)
                 self.assertNotIn("are removed", result.stdout)
@@ -899,7 +903,7 @@ class BasePlacementCheckpointTests(unittest.TestCase):
         # either one alone the outside file stays.
         block = self.block()
         self.assertEqual([block.count(each) for each in (self.NOFOLLOW, self.CORPUS_CHECK)], [1, 1])
-        name, change, kept, _ = self.LINKED[3]
+        name, change, kept, _, _ = self.LINKED[3]
         for removed, expect_kept in (
             (((self.NOFOLLOW, "NOFOLLOW = 0"), (self.CORPUS_CHECK, "if False:")), False),
             (((self.NOFOLLOW, "NOFOLLOW = 0"),), True),
@@ -1010,7 +1014,7 @@ class BasePlacementCheckpointTests(unittest.TestCase):
         for name, content, refusal in (
             ("empty file", "", "not readable"), ("not JSON", "x", "not readable"),
             ("old list form", '["releases"]', "not readable"), ("no entries", "{}", "not readable"),
-            ("empty entries", '{"corpus": [0, 0], "entries": []}', "not readable"),
+            ("empty entries, real corpus", '{"corpus": IDENTITY, "entries": []}', "not readable"),
             ("not names", '{"corpus": [0, 0], "entries": [1]}', "not readable"),
             ("missing", None, "not readable"),
             ("another corpus", '{"corpus": [0, 0], "entries": ["releases/inventory.json"]}',
@@ -1023,7 +1027,8 @@ class BasePlacementCheckpointTests(unittest.TestCase):
                 (corpus / "data/corpus/provisions/new.jsonl").write_text("new")
                 listed = Path(directory) / "before.json"
                 if content is not None:
-                    listed.write_text(content)
+                    status = os.stat(corpus)
+                    listed.write_text(content.replace("IDENTITY", json.dumps([status.st_dev, status.st_ino])))
                 result = run(directory, f"earlier_entries restore {shlex.quote(str(listed))}")
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn("Carry earlier releases: ", result.stderr)
@@ -1039,6 +1044,22 @@ class BasePlacementCheckpointTests(unittest.TestCase):
             result = run(directory, "earlier_entries record")
             self.assertEqual(result.returncode, 1)
             self.assertIn("Carry earlier releases: no entry to record", result.stderr)
+        # An error during the removal (here a directory without write
+        # permission) stops it part way with the step's message.
+        with tempfile.TemporaryDirectory(prefix="base-placement-checkpoint-", dir=TEMP_PARENT) as directory:
+            corpus = corpus_in(directory)
+            listed = Path(directory) / "before.json"
+            locked = corpus / "data/corpus/locked"
+            try:
+                result = run(directory, f"earlier_entries record > {shlex.quote(str(listed))} || exit 9",
+                             f"mkdir {shlex.quote(str(locked))} && printf new > {shlex.quote(str(locked / 'f'))}",
+                             f"chmod 500 {shlex.quote(str(locked))}",
+                             f"earlier_entries restore {shlex.quote(str(listed))}")
+            finally:
+                locked.chmod(0o700)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("Carry earlier releases: the removal stopped part way at data/corpus/locked/f", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
         # The good round trip removes only what is new.
         with tempfile.TemporaryDirectory(prefix="base-placement-checkpoint-", dir=TEMP_PARENT) as directory:
             corpus = corpus_in(directory)
