@@ -4,13 +4,13 @@
 
 | Lane | Last main commit | Open PRs | Corpus release | Encoder ref | Repository Checks |
 | --- | --- | ---: | --- | --- | --- |
-| [us](https://github.com/TheAxiomFoundation/rulespec-us) | 2026-12-17 — Merge pull request #3836 from TheAxiomFoundation/train/2026-12-17-reviewed | 157 | us-rulespec-2026-10-29-ecfr-section-text | ${{ | queued |
+| [ca](https://github.com/TheAxiomFoundation/rulespec-ca) | 2026-12-18 — Merge pull request #36 from TheAxiomFoundation/hub/ca-release-bucket | 7 | ca-rulespec-2026-07-21-oracle-complete-v2 | b9d376684cfb5e86202daa3451b8fc716703ed19 | success |
+| [us](https://github.com/TheAxiomFoundation/rulespec-us) | 2026-12-17 — Merge pull request #3836 from TheAxiomFoundation/train/2026-12-17-reviewed | 157 | us-rulespec-2026-10-29-ecfr-section-text | ${{ | success |
 | [nz](https://github.com/TheAxiomFoundation/rulespec-nz) | 2026-12-09 — Merge pull request #217 from TheAxiomFoundation/nzhub/fg-reg55-candidate | 23 | nz-rulespec-2026-10-23-amendment-markers | fa0da5e834214052cc8d9d381e25ff409dd1062f | success |
 | [uk](https://github.com/TheAxiomFoundation/rulespec-uk) | 2026-12-08 — Merge pull request #543 from TheAxiomFoundation/axiom/signed-backfill-uk-43062073363-1 | 38 | uk-rulespec-2026-11-02-uc-retirement-pension-income | fa0da5e834214052cc8d9d381e25ff409dd1062f | success |
 | [be](https://github.com/TheAxiomFoundation/rulespec-be) | 2026-12-02 — Merge pull request #152 from TheAxiomFoundation/openfisca-parameter-export | 3 | be-rulespec-2026-07-10 | b9d376684cfb5e86202daa3451b8fc716703ed19 | success |
 | [de](https://github.com/TheAxiomFoundation/rulespec-de) | 2026-11-30 — Merge pull request #111 from TheAxiomFoundation/hub/oracle-claims-match-comparisons | 2 | de-rulespec-2026-09-15-kindergeld-priority-followup | 549458579b0b1868fc84ce3494bb150d89061b7c | success |
 | [dk](https://github.com/TheAxiomFoundation/rulespec-dk) | 2026-11-30 — Merge pull request #230 from TheAxiomFoundation/hub/euromod-dk-comparisons-readme | 180 | dk-rulespec-2026-08-07 | a4599841fa86d608236923c759558d1f21be9d09 | success |
-| [ca](https://github.com/TheAxiomFoundation/rulespec-ca) | 2026-11-25 — Merge pull request #33 from TheAxiomFoundation/relicense-cc0 | 7 | ca-rulespec-2026-07-21-oracle-complete-v2 | b9d376684cfb5e86202daa3451b8fc716703ed19 | success |
 | [tz](https://github.com/TheAxiomFoundation/rulespec-tz) | 2026-11-25 — Relicense encodings under CC0 1.0 (#34) | 2 | tz-rulespec-2026-07-21 | ffa8f3f1d7fef9e26a3d4d2ab0ebe78a40b546cb | success |
 | [rw](https://github.com/TheAxiomFoundation/rulespec-rw) | 2026-11-25 — Relicense encodings under CC0 1.0 (#28) | 1 | rw-rulespec-2026-07-16 | ffa8f3f1d7fef9e26a3d4d2ab0ebe78a40b546cb | success |
 | [ng](https://github.com/TheAxiomFoundation/rulespec-ng) | 2026-11-25 — Relicense encodings under CC0 1.0 (#21) | 1 | ng-rulespec-2026-07-22 | ffa8f3f1d7fef9e26a3d4d2ab0ebe78a40b546cb | success |
