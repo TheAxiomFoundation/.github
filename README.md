@@ -175,7 +175,9 @@ release object's signature and each artifact digest when it reads them.
 
 An earlier release that fails gets no checkpoint and is not carried. The step
 removes the entries its failed run added under `releases/` and `data/corpus/`
-(it follows no link and removes nothing that was there before) and fetches the
+(it removes nothing that was there before, unlinks a new link without
+following it, and removes nothing at all when `releases`, `data` or
+`data/corpus` is a link or the list of earlier entries is empty or unreadable) and fetches the
 next release only when the integrity check then finds the corpus at its last
 checkpoint. Otherwise the later earlier releases are refused too. That is the
 case when the failed run changed an entry that was already recorded, and when

@@ -845,6 +845,107 @@ class BasePlacementCheckpointTests(unittest.TestCase):
                 self.assertIn("provisions of release-q not placed", result.stdout)
                 self.assertNotEqual(verified.returncode, 0)
 
+    TOP_GUARD = 'refuse("not a plain directory: " + (relative or "the corpus"))'
+    PARENT_GUARD = 'refuse("an entry resolves outside the artifact directories: " + relative)'
+    LINKED_TOPS = (
+        # The failed run replaced an artifact directory with a link that
+        # leads out of it; "kept" is the file a followed link would remove.
+        ("data/corpus to an outside directory",
+         'mv "$corpus/data/corpus" "$corpus/../outside" && ln -s ../../outside "$corpus/data/corpus"'
+         ' && printf keep > "$corpus/../outside/kept"; exit 2', "../outside/kept"),
+        ("releases to a source directory",
+         'mv "$corpus/releases" "$corpus/../old-releases" && mkdir "$corpus/src"'
+         ' && printf keep > "$corpus/src/kept" && ln -s src "$corpus/releases"; exit 2', "src/kept"),
+        ("data to an outside directory",
+         'mv "$corpus/data" "$corpus/../outside" && ln -s ../outside "$corpus/data"'
+         ' && printf keep > "$corpus/../outside/corpus/kept"; exit 2', "../outside/corpus/kept"),
+    )
+
+    def test_the_removal_never_follows_a_linked_artifact_directory(self):
+        for name, change, kept in self.LINKED_TOPS:
+            with self.subTest(link=name), tempfile.TemporaryDirectory(
+                prefix="base-placement-checkpoint-", dir=TEMP_PARENT
+            ) as directory:
+                result, verified, calls, corpus = self.place(Path(directory), self.block(), after_fetch={"release-r": change})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls, ["release-a", "release-r"])
+                self.assertIn("Carry earlier releases: not a plain directory", result.stderr)
+                self.assertEqual((corpus / kept).read_text(), "keep", "the removal followed a link")
+                self.assertIn("not at its last checkpoint after release-r; later earlier releases are refused",
+                              result.stdout)
+                self.assertNotIn("are removed", result.stdout)
+                self.assertIn("provisions of release-q not placed", result.stdout)
+                self.assertNotEqual(verified.returncode, 0)
+
+    def test_without_its_guards_the_removal_follows_a_linked_artifact_directory(self):
+        # Known-bad: the removal of the second head of this change. os.walk
+        # does not follow links below its start, but it follows the start.
+        block = self.block()
+        self.assertEqual([block.count(guard) for guard in (self.TOP_GUARD, self.PARENT_GUARD)], [1, 1])
+        unguarded = block.replace(self.TOP_GUARD, "pass").replace(self.PARENT_GUARD, "pass")
+        for name, change, kept in self.LINKED_TOPS[:2]:
+            with self.subTest(link=name), tempfile.TemporaryDirectory(
+                prefix="base-placement-checkpoint-", dir=TEMP_PARENT
+            ) as directory:
+                _, _, _, corpus = self.place(Path(directory), unguarded, after_fetch={"release-r": change})
+                self.assertFalse((corpus / kept).exists(), "the known-bad form no longer removes the outside file")
+        # Each guard alone keeps the outside file.
+        for guard in (self.TOP_GUARD, self.PARENT_GUARD):
+            name, change, kept = self.LINKED_TOPS[0]
+            with self.subTest(removed_guard=guard), tempfile.TemporaryDirectory(
+                prefix="base-placement-checkpoint-", dir=TEMP_PARENT
+            ) as directory:
+                _, _, _, corpus = self.place(Path(directory), block.replace(guard, "pass"),
+                                             after_fetch={"release-r": change})
+                self.assertEqual((corpus / kept).read_text(), "keep")
+
+    def test_the_removal_refuses_a_list_that_is_empty_or_not_readable(self):
+        # An emptied list must not read as "every entry is new".
+        function = "earlier_entries() {\n" + self.block().split("earlier_entries() {\n", 1)[1].split("\n  }\n", 1)[0] + "\n  }\n"
+        self.assertIn("earlier_entries restore", self.block())
+        for name, content in (("empty file", ""), ("empty list", "[]"), ("not JSON", "x"), ("object", "{}"),
+                              ("not names", "[1]"), ("missing", None)):
+            with self.subTest(list=name), tempfile.TemporaryDirectory(
+                prefix="base-placement-checkpoint-", dir=TEMP_PARENT
+            ) as directory:
+                corpus = Path(directory) / "axiom-corpus"
+                (corpus / "releases").mkdir(parents=True)
+                (corpus / "data/corpus/provisions").mkdir(parents=True)
+                (corpus / "releases/inventory.json").write_text("{}")
+                (corpus / "data/corpus/provisions/release-a.jsonl").write_text("a")
+                listed = Path(directory) / "before.json"
+                if content is not None:
+                    listed.write_text(content)
+                script = f"base_dependencies={shlex.quote(directory)}\n{function}earlier_entries restore {shlex.quote(str(listed))}\n"
+                shim = Path(directory) / "bin"
+                shim.mkdir()
+                (shim / "python").symlink_to(sys.executable)
+                result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                        env={**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("the list of entries before the placement is not readable", result.stderr)
+                self.assertTrue((corpus / "releases/inventory.json").exists())
+                self.assertTrue((corpus / "data/corpus/provisions/release-a.jsonl").exists())
+            # The same function removes only what is not listed when the list is good.
+        with tempfile.TemporaryDirectory(prefix="base-placement-checkpoint-", dir=TEMP_PARENT) as directory:
+            corpus = Path(directory) / "axiom-corpus"
+            (corpus / "releases").mkdir(parents=True)
+            (corpus / "data/corpus").mkdir(parents=True)
+            (corpus / "releases/inventory.json").write_text("{}")
+            listed = Path(directory) / "before.json"
+            shim = Path(directory) / "bin"
+            shim.mkdir()
+            (shim / "python").symlink_to(sys.executable)
+            script = (f"base_dependencies={shlex.quote(directory)}\n{function}"
+                      f"earlier_entries record > {shlex.quote(str(listed))} || exit 9\n"
+                      f"printf new > {shlex.quote(str(corpus / 'data/corpus/new.jsonl'))}\n"
+                      f"earlier_entries restore {shlex.quote(str(listed))}\n")
+            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                    env={**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((corpus / "data/corpus/new.jsonl").exists())
+            self.assertTrue((corpus / "releases/inventory.json").exists())
+
     def test_without_the_removal_a_failed_release_stops_the_later_releases(self):
         # Known-bad: the loop without the removal (the first form of this
         # change) leaves the failed release's file as drift to release-q.
