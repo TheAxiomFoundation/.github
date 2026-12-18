@@ -322,7 +322,15 @@ behavior: `axiom_encode_ref` verifies every pull request. With `main`
   request. "Authenticate dependency commits" checks in workflow shell,
   before any verifier code runs, that the verifier (tip or hold) is on
   first-parent `main` at or after the floor; "Record the encoder-main
-  verifier" records it. A change of the hold (alone, with the floor or with
+  verifier" records it. That record comes from `verifier-identity` under the
+  supervisor, which reads the running commit from the runtime attestation.
+  In `main` mode "Provision protected verification supervisor" therefore
+  gives the provisioner the verifier checkout (`--encoder-commit`,
+  `--encoder-git-root`, `--encoder-origin-repository`), so the runtime holds
+  the package exported from that commit and its `runtime-attestation.json`;
+  the step fails on every leg when the attestation is not a readable regular
+  file. The provisioner refuses a hold that is not the newest version bump
+  of its own history (an encoder file changed after the bump). A change of the hold (alone, with the floor or with
   another pin) is a full dependency bump: every file and every waiver is
   checked under the new verifier before the change can merge. Only a
   floor-only change runs the first shard and the guard ratchet with `--all`,

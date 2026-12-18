@@ -5181,6 +5181,8 @@ jobs:
           TRUST_EVAL_ROOT: ${{ vars.AXIOM_ENCODE_EVAL_SIGNING_PUBLIC_KEY }}
           TRUST_CORPUS_RELEASE_ROOT: ${{ vars.AXIOM_CORPUS_RELEASE_PUBLIC_KEY }}
           TRUST_RETIRED_CORPUS_RELEASE_ROOT: ${{ vars.AXIOM_CORPUS_RELEASE_RETIRED_PUBLIC_KEY }}
+          ENCODER_VERIFIER: ${{ needs.shards.outputs.encoder_verifier }}
+          VERIFIER_ENCODE_REF: ${{ needs.shards.outputs.verifier_encode_ref }}
         run: |
           set -euo pipefail
           unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
@@ -5202,6 +5204,40 @@ jobs:
           if [ -n "${TRUST_RETIRED_CORPUS_RELEASE_ROOT:-}" ]; then
             retired_root_args=(--retired-corpus-release-root "$TRUST_RETIRED_CORPUS_RELEASE_ROOT")
           fi
+          # main-verifier-attestation-start
+          # "Record the encoder-main verifier" runs `verifier-identity` under
+          # the supervisor. The supervisor marks its child as the trusted
+          # runtime, and the encoder then reads its own commit from the
+          # root-written runtime-attestation.json, never from a claim. The
+          # provisioner writes that file only when it gets the encoder's Git
+          # history: it then proves the commit, installs the package exported
+          # from that commit and binds the attestation to those bytes. Without
+          # the arguments there is no attestation and verifier-identity
+          # refuses. The pinned verifier needs none and keeps its provisioning.
+          encoder_attestation_args=()
+          if [ "${ENCODER_VERIFIER:-pinned}" = "main" ]; then
+            encoder_checkout="$AXIOM_DEPENDENCY_ROOT/axiom-encode"
+            if [[ ! "${VERIFIER_ENCODE_REF:-}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "MainVerifierAttestation: the verifier commit must be an exact commit" >&2
+              exit 1
+            fi
+            # "Authenticate dependency commits" checked this commit out and
+            # unshallowed official main. The provisioner needs the full,
+            # self-contained history and checks the commit, the origin and the
+            # version bump itself.
+            test "$(git -C "$encoder_checkout" rev-parse HEAD)" = "$VERIFIER_ENCODE_REF"
+            test "$(git -C "$encoder_checkout" rev-parse --is-shallow-repository)" = false
+            test -d "$encoder_checkout/.git" && test ! -L "$encoder_checkout/.git"
+            test ! -e "$encoder_checkout/.git/objects/info/alternates"
+            test ! -L "$encoder_checkout/.git/objects/info/alternates"
+            test ! -e "$encoder_checkout/.git/objects/info/http-alternates"
+            test ! -L "$encoder_checkout/.git/objects/info/http-alternates"
+            encoder_attestation_args=(
+              --encoder-origin-repository github.com/TheAxiomFoundation/axiom-encode
+              --encoder-commit "$VERIFIER_ENCODE_REF" --encoder-git-root "$encoder_checkout"
+            )
+          fi
+          # main-verifier-attestation-end
           python -I /opt/axiom-dependency-integrity/check.py verify
           sudo "$(command -v python)" -I scripts/provision_verification_supervisor.py \
             --destination /opt/axiom-verification \
@@ -5210,7 +5246,19 @@ jobs:
             --apply-root "$TRUST_APPLY_ROOT" --eval-root "$TRUST_EVAL_ROOT" \
             --corpus-release-root "$TRUST_CORPUS_RELEASE_ROOT" \
             ${retired_root_args[@]+"${retired_root_args[@]}"} \
+            ${encoder_attestation_args[@]+"${encoder_attestation_args[@]}"} \
             --git "$(command -v git)"
+          # main-verifier-attestation-check-start
+          # Fail here, on every leg and with the cause, not later on the one
+          # leg that records the verifier.
+          if [ "${ENCODER_VERIFIER:-pinned}" = "main" ]; then
+            attestation=/opt/axiom-verification/python/runtime-attestation.json
+            if [ -L "$attestation" ] || [ ! -f "$attestation" ] || [ ! -r "$attestation" ] || [ ! -s "$attestation" ]; then
+              echo "::error::MainVerifierAttestation: the encoder-main verifier runtime has no readable runtime attestation at $attestation; verifier-identity cannot name the running commit." >&2
+              exit 1
+            fi
+          fi
+          # main-verifier-attestation-check-end
           sudo chown -R 0:0 /opt/axiom-verification
           sudo chmod -R go-w /opt/axiom-verification
           # The supervisor refuses a trust chain with group/other-writable
@@ -7022,6 +7070,7 @@ jobs:
           checkpoint_base_corpus() {
             sudo "$(command -v python)" -I /opt/axiom-dependency-integrity/check.py refresh-base-corpus
           }
+          # base-corpus-placement-start
           if [ -d "$base_dependencies/axiom-corpus/.axiom/corpus-locks" ]; then
             if ! base_corpus_fetch corpus-fetch --help >/dev/null 2>&1; then
               echo "::error::Protected-base corpus pin uses locks; its encoder must support corpus-fetch." >&2
@@ -7031,7 +7080,15 @@ jobs:
               --corpus-path "$base_dependencies/axiom-corpus" \
               --release "$base_release_name" \
               --content-sha256 "$base_release_sha256"; then
-              :
+              # base-placement-checkpoint-start
+              # A successful placement wrote provisions files into the
+              # protected-base corpus. Record them now: the next corpus-fetch
+              # (the earlier releases below) starts with an integrity check,
+              # and files that no checkpoint recorded are drift to it. The
+              # checkpoint admits changes only under releases/ and
+              # data/corpus/; any other change in the checkout still refuses.
+              checkpoint_base_corpus
+              # base-placement-checkpoint-end
             else
               status=$?
               echo "::error::Failed to place protected-base corpus provisions (exit $status); see corpus-fetch diagnostics above." >&2
@@ -7067,6 +7124,9 @@ jobs:
                 --corpus-path "$base_dependencies/axiom-corpus" \
                 --release "$earlier_name" \
                 --content-sha256 "$earlier_sha" < /dev/null; then
+                # Record this release's files before the next release's
+                # integrity check (same reason as after the base placement).
+                checkpoint_base_corpus
                 echo "Carry earlier releases: provisions of $earlier_name are in the protected-base corpus."
               else
                 echo "::warning::Carry earlier releases: provisions of $earlier_name not placed; manifests attested to it are not carried"

@@ -866,11 +866,17 @@ class EarlierReleaseProvisionsFetch(unittest.TestCase):
                 # The stand-in reads its standard input to the end, as a real
                 # command may: the loop must not hand it the list.
                 f'place_with_retries() {{ cat > /dev/null; echo "$*" >> "{calls}"; case "$*" in *"{fail or "NEVER"}"*) return 1;; esac; return 0; }}\n'
+                # Recorded apart from the fetches: one checkpoint follows each
+                # release that was placed (scripts/test_dependency_integrity_workflow.py
+                # runs the real checkpoint).
+                f'checkpoint_base_corpus() {{ echo checkpoint >> "{root}/checkpoints.txt"; }}\n'
             )
             result = subprocess.run(
                 ["bash", "-c", prelude + script + "\necho reached-the-end\n"],
                 env={"PATH": f"{tools}:/usr/bin:/bin"}, capture_output=True, text=True,
             )
+            checkpoints = root / "checkpoints.txt"
+            self.checkpoints = len(checkpoints.read_text().splitlines()) if checkpoints.exists() else 0
             return result, calls.read_text().splitlines() if calls.exists() else []
 
     def entry(self, name: str, sha: str = "a" * 64) -> dict:
@@ -883,6 +889,7 @@ class EarlierReleaseProvisionsFetch(unittest.TestCase):
         self.assertTrue(calls[0].startswith("checkpoint_base_corpus base_corpus_fetch_with_credentials corpus-fetch --corpus-path "))
         self.assertTrue(calls[0].endswith("/deps/axiom-corpus --release release-r --content-sha256 " + "a" * 64))
         self.assertTrue(calls[1].endswith("--release release-q --content-sha256 " + "b" * 64))
+        self.assertEqual(self.checkpoints, 2)
         self.assertIn("reached-the-end", result.stdout)
 
     def test_a_failed_fetch_is_a_warning_and_the_next_release_is_still_fetched(self) -> None:
@@ -893,6 +900,8 @@ class EarlierReleaseProvisionsFetch(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertIn("::warning::Carry earlier releases: provisions of release-r not placed", result.stdout)
         self.assertIn("provisions of release-q are in the protected-base corpus", result.stdout)
+        # Only the release that was placed is recorded.
+        self.assertEqual(self.checkpoints, 1)
         self.assertIn("reached-the-end", result.stdout)
 
     def test_no_inventory_no_locks_or_bad_entries_fetch_nothing(self) -> None:
