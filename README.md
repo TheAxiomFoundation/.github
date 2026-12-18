@@ -155,6 +155,42 @@ Before each rerun the step checkpoints what the failed run placed
 the source-integrity fingerprint covers `data/corpus`; a failed checkpoint or
 integrity check ends placement.
 
+The protected-base audit also checkpoints after a successful placement of the
+base pin and after each earlier release it places for the attestation carry:
+the next `corpus-fetch` starts with the integrity check, and files that no
+checkpoint recorded are drift to it. A checkpoint records the corpus as it is
+at that moment and admits changes only under `releases/` and `data/corpus/`;
+a change to a source file, a lock or the Git configuration ends the step.
+Both fetches run with `--verify`, so exit 0 says that every artifact the
+command selected, placed now or present before, hashed to the release.
+
+The checkpoints change when a file is recorded, not which files can be
+recorded. A change under `releases/` or `data/corpus/` that comes after a
+checkpoint stops the next `corpus-fetch` of the step; the step's last
+`refresh-base-corpus` then records it, as it recorded every such change before
+the checkpoints existed. The set of changes the whole step admits is the same
+with and without them. A checkpoint does not prove which bytes a placement
+wrote: that is `corpus-fetch`'s digest check, and the encoder's check of each
+release object's signature and each artifact digest when it reads them.
+
+An earlier release that fails gets no checkpoint and is not carried. The step
+removes the entries its failed run added under `releases/` and `data/corpus/`
+(paths are compared, not contents, so a file the failed run moved to a new
+path is removed too; the corpus is opened without following a link at its last
+name and must have the device and inode recorded before the fetch; every
+directory below it is opened one name at a time without following a link,
+also one swapped in during the step; a new link is unlinked; nothing at all is
+removed when the corpus does not match, a directory does not open that way, or
+the list of earlier entries is empty or unreadable, because every check runs
+before the first removal; an error during the removal itself, a change or a
+permission, stops it part way, and what is left is drift. This is not a
+privilege boundary: it runs as the runner user, like the placement) and fetches the
+next release only when the integrity check then finds the corpus at its last
+checkpoint. Otherwise the later earlier releases are refused too. That is the
+case when the failed run changed an entry that was already recorded, and when
+the release failed after a retry: a retry records the files of the run before
+it.
+
 For provisions available only in R2, configure read-only organization or
 repository secrets `R2_CORPUS_READ_ACCESS_KEY_ID` and
 `R2_CORPUS_READ_SECRET_ACCESS_KEY`, and pass them with `secrets: inherit` as in
@@ -322,7 +358,21 @@ behavior: `axiom_encode_ref` verifies every pull request. With `main`
   request. "Authenticate dependency commits" checks in workflow shell,
   before any verifier code runs, that the verifier (tip or hold) is on
   first-parent `main` at or after the floor; "Record the encoder-main
-  verifier" records it. A change of the hold (alone, with the floor or with
+  verifier" records it. That record comes from `verifier-identity` under the
+  supervisor, which reads the running commit from the runtime attestation.
+  In `main` mode "Provision protected verification supervisor" therefore
+  gives the provisioner the verifier checkout (`--encoder-commit`,
+  `--encoder-git-root`, `--encoder-origin-repository`), so the runtime holds
+  the package exported from that commit and its `runtime-attestation.json`;
+  the step fails on every leg when the attestation is not a readable regular
+  file that names that commit. The provisioner refuses a hold with an
+  encoder file changed after the newest version bump in the hold's own
+  history, so not every `main` commit can be a hold. Pick the merge commit
+  of an encoder version-bump PR that no other encoder change precedes
+  unversioned (the tip of `main` between a merge and its bump does not
+  qualify); a hold that does not qualify fails this step on every leg with
+  the provisioner's "encoder files changed after the latest version bump".
+  A change of the hold (alone, with the floor or with
   another pin) is a full dependency bump: every file and every waiver is
   checked under the new verifier before the change can merge. Only a
   floor-only change runs the first shard and the guard ratchet with `--all`,
