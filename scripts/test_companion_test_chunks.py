@@ -89,7 +89,8 @@ def run_step(tests, workers=None, behaviour=None, skip=(), script=None):
         encoder.chmod(encoder.stat().st_mode | stat.S_IXUSR)
         # The step calls `python`; some machines only have `python3`.
         (bin_path / 'python').symlink_to(sys.executable)
-        (runner_temp / 'tests.txt').write_text(''.join(f'{name}\n' for name in tests))
+        # Bytes, as the selection step writes them: no newline translation.
+        (runner_temp / 'tests.txt').write_bytes(b''.join(as_bytes(name) + b'\n' for name in tests))
         (runner_temp / 'validate-skip.txt').write_text(''.join(f'{name}\n' for name in skip))
         record = root / 'record.jsonl'
         record.write_text('')
@@ -119,6 +120,14 @@ def run_step(tests, workers=None, behaviour=None, skip=(), script=None):
         return process, invocations
 
 
+def as_bytes(name):
+    return name if isinstance(name, bytes) else name.encode('utf-8', 'surrogateescape')
+
+
+def as_text(name):
+    return name.decode('utf-8', 'surrogateescape') if isinstance(name, bytes) else name
+
+
 def executed(invocations):
     """Every test file the stand-in was given, with repeats, as repository paths."""
     return sorted(
@@ -144,9 +153,9 @@ def check(directory, *arguments):
 
 def chunk_directory(root, serial, chunks, logs=None):
     directory = Path(root)
-    (directory / 'serial.txt').write_text(''.join(f'{name}\n' for name in serial))
+    (directory / 'serial.txt').write_bytes(b''.join(as_bytes(name) + b'\n' for name in serial))
     for index, chunk in enumerate(chunks):
-        (directory / f'{index}.txt').write_text(''.join(f'{name}\n' for name in chunk))
+        (directory / f'{index}.txt').write_bytes(b''.join(as_bytes(name) + b'\n' for name in chunk))
     for index, log in enumerate(logs or []):
         (directory / f'{index}.log').write_text(log)
     return directory
@@ -178,6 +187,17 @@ class InputTests(unittest.TestCase):
             self.assertEqual(process.returncode, 1, value)
             self.assertIn('companion-test-workers must be an integer between 1 and 4', process.stderr)
             self.assertEqual(invocations, [], value)
+
+    def test_a_wrong_value_is_refused_also_when_no_test_is_selected(self):
+        for tests, skip in (([], ()), (names('us', 2), ('us/statutes/000.yaml', 'us/statutes/001.yaml'))):
+            for value in ('0', '5', '2x'):
+                process, invocations = run_step(tests, workers=value, skip=skip)
+                self.assertEqual(process.returncode, 1, (tests, value))
+                self.assertIn('companion-test-workers must be an integer between 1 and 4', process.stderr)
+                self.assertNotIn('No RuleSpec companion tests selected', process.stdout)
+                self.assertEqual(invocations, [])
+        run = STEP['run']
+        self.assertLess(run.index('companion-test-workers must be'), run.index('mapfile -t test_files'))
 
 
 class OneProcessTests(unittest.TestCase):
@@ -246,11 +266,43 @@ class ChunkedRunTests(unittest.TestCase):
             self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
             self.assertEqual(len(invocations), workers)
 
-    def test_a_jurisdiction_with_one_file_runs_as_one_process(self):
+    def test_a_jurisdiction_with_one_file_is_one_chunk_under_the_same_check(self):
         process, invocations = run_step(names('us', 1), workers='4')
         self.assertEqual(process.returncode, 0, process.stderr)
         self.assertEqual(len(invocations), 1)
-        self.assertNotIn('RULESPEC_COMPANION_TEST', process.stdout)
+        self.assertIn('RULESPEC_COMPANION_TEST_CHUNKS total=1 files=1', process.stdout)
+        self.assertIn('RULESPEC_COMPANION_TEST_TOTAL chunks=1 files=1 cases=2', process.stdout)
+        for behaviour in ('silent', 'undercount'):
+            process, _ = run_step(names('us', 1), workers='2', behaviour={behaviour: ['us/statutes/000.test.yaml']})
+            self.assertEqual(process.returncode, 1, behaviour)
+            self.assertIn('::error::companion test chunks: chunk 0 ', process.stderr)
+
+    def test_a_listed_file_that_the_encoder_does_not_run_is_refused_only_with_more_workers(self):
+        # The encoder leaves some listed names out without an error (for
+        # example a `.test.yml` name) and reports fewer files. With more than
+        # one worker that is refused. The one-process default is as it was:
+        # it does not compare the count, so there the step still passes.
+        tests = names('us', 6)
+        dropped = {'undercount': ['us/statutes/004.test.yaml']}
+        for workers in ('2', '3', '4'):
+            process, _ = run_step(tests, workers=workers, behaviour=dropped)
+            self.assertEqual(process.returncode, 1, workers)
+            self.assertIn('file(s), expected', process.stderr)
+        for workers in (None, '1'):
+            process, _ = run_step(tests, workers=workers, behaviour=dropped)
+            self.assertEqual(process.returncode, 0, process.stderr)
+
+    def test_a_name_with_a_carriage_return_or_bytes_that_are_not_utf8_runs_as_in_one_process(self):
+        tests = [b'us/statutes/a\rb.test.yaml', b'us/statutes/c\xff\xfe.test.yaml',
+                 b'us/statutes/d.test.yaml', b'us/statutes/e\r.test.yaml', b'us/statutes/\xc3(.test.yaml']
+        serial, serial_invocations = run_step(tests)
+        self.assertEqual(serial.returncode, 0, serial.stderr)
+        self.assertEqual(executed(serial_invocations), sorted(as_text(name) for name in tests))
+        for workers in ('2', '3', '4'):
+            process, invocations = run_step(tests, workers=workers)
+            self.assertEqual(process.returncode, 0, process.stderr)
+            self.assertEqual(executed(invocations), executed(serial_invocations), workers)
+            self.assertEqual(len(invocations), int(workers))
 
     def test_the_log_names_each_chunk_and_the_total(self):
         process, _ = run_step(names('us', 10), workers='4')
@@ -428,6 +480,33 @@ class ChunkCheckTests(unittest.TestCase):
         chunks = self.deal(2)
         chunks[0][0], chunks[1][0] = chunks[1][0], chunks[0][0]
         self.refused(self.SERIAL, chunks, 2, 'chunk 0 is not the round-robin deal of the serial list')
+        # Two files change places between chunks that are not the first.
+        for count, first, second in ((3, 1, 2), (4, 1, 3), (4, 2, 3)):
+            chunks = self.deal(count)
+            chunks[first][0], chunks[second][0] = chunks[second][0], chunks[first][0]
+            self.refused(self.SERIAL, chunks, count, f'chunk {first} is not the round-robin deal of the serial list')
+        # The right files in a chunk, in another order.
+        chunks = self.deal(3)
+        chunks[2].reverse()
+        self.refused(self.SERIAL, chunks, 3, 'chunk 2 is not the round-robin deal of the serial list')
+
+    def test_one_chunk_is_accepted(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = chunk_directory(root, self.SERIAL[:1], [self.SERIAL[:1]], [passed(1)])
+            self.assertEqual(check(directory, 'plan', '1').stdout, 'RULESPEC_COMPANION_TEST_CHUNKS total=1 files=1\n')
+            result = check(directory, 'result', '1', '0')
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_names_are_bytes_of_one_line(self):
+        serial = [b'statutes/a\rb.test.yaml', b'statutes/\xff.test.yaml', b'statutes/c.test.yaml', b'statutes/d\r.test.yaml']
+        with tempfile.TemporaryDirectory() as root:
+            result = check(chunk_directory(root, serial, [serial[0::2], serial[1::2]]), 'plan', '2')
+            self.assertEqual(result.returncode, 0, result.stderr)
+        # A dropped name that is not UTF-8 is named, escaped, in the refusal.
+        with tempfile.TemporaryDirectory() as root:
+            result = check(chunk_directory(root, serial, [serial[0::2], serial[3:]]), 'plan', '2')
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('test file in no chunk: statutes/\\udcff.test.yaml', result.stderr)
 
     def test_a_chunk_file_beyond_the_count_is_refused(self):
         self.refused(self.SERIAL, self.deal(3), 2, "chunk files are ['0.txt', '1.txt', '2.txt']")
@@ -443,7 +522,7 @@ class ChunkCheckTests(unittest.TestCase):
         self.refused(self.SERIAL[:2], [self.SERIAL[:1], self.SERIAL[1:2], []], 3, '3 chunks for 2 test file(s)')
 
     def test_a_count_outside_two_to_four_is_refused(self):
-        for count in ('1', '5', '0', '2x', ''):
+        for count in ('5', '0', '2x', '', '-1'):
             self.refused(self.SERIAL, self.deal(2), count, 'chunk count')
 
     def test_passing_chunks_give_the_total(self):

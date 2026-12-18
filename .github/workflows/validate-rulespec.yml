@@ -8244,6 +8244,16 @@ jobs:
           unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
           python -I /opt/axiom-dependency-integrity/check.py verify
 
+          # A harness that runs this step without the input leaves the
+          # variable unset; that is the one-process default. The value is checked
+          # before the test list is read, so a wrong value is refused also
+          # when no test is selected.
+          companion_workers="${COMPANION_TEST_WORKERS:-1}"
+          if ! [[ "$companion_workers" =~ ^[1-4]$ ]]; then
+            echo "companion-test-workers must be an integer between 1 and 4" >&2
+            exit 1
+          fi
+
           mapfile -t test_files < "$RULESPEC_TEST_FILE_LIST"
 
           # A module ratcheted under validate_failures cannot be expected to
@@ -8291,14 +8301,6 @@ jobs:
             test -x /opt/axiom-compose-verification/axiom-compose
             composer_args=(--axiom-compose-path /opt/axiom-compose-verification/axiom-compose)
           fi
-          # A harness that runs this step without the input leaves the
-          # variable unset; that is the one-process default.
-          companion_workers="${COMPANION_TEST_WORKERS:-1}"
-          if ! [[ "$companion_workers" =~ ^[1-4]$ ]]; then
-            echo "companion-test-workers must be an integer between 1 and 4" >&2
-            exit 1
-          fi
-
           # The chunk check. `plan` runs before any chunk starts and `result`
           # after every chunk has ended. Both refuse a set of chunks that is
           # not the serial list dealt round-robin: an empty chunk, a test
@@ -8306,7 +8308,9 @@ jobs:
           # file that is not in the serial list. `result` also refuses a
           # chunk that exits 0 without the encoder's line "RuleSpec companion
           # tests passed: N file(s), M case(s)" for exactly its N files, so a
-          # chunk that ran fewer files, or none, is not a pass.
+          # chunk that ran fewer files, or none, is not a pass. That line
+          # holds a count and no names: the check proves which files each
+          # process was given and how many it reports, not which it ran.
           companion_chunk_check=$(cat <<'COMPANION_CHUNK_CHECK'
           import pathlib
           import re
@@ -8315,13 +8319,20 @@ jobs:
           PASSED = re.compile(r"RuleSpec companion tests passed: ([0-9]+) file\(s\), ([0-9]+) case\(s\)")
 
 
+          # A name is the bytes of one line. Bash passes it on unchanged, so
+          # read it without newline translation and keep bytes that are not
+          # UTF-8; print such a name escaped.
+          for stream in (sys.stdout, sys.stderr):
+              stream.reconfigure(errors="backslashreplace")
+
+
           def refuse(message):
               print(f"::error::companion test chunks: {message}", file=sys.stderr)
               raise SystemExit(1)
 
 
           def read_list(path):
-              text = path.read_text(encoding="utf-8")
+              text = path.read_bytes().decode("utf-8", "surrogateescape")
               if text and not text.endswith("\n"):
                   refuse(f"{path.name} does not end with a newline")
               return text.split("\n")[:-1]
@@ -8331,8 +8342,8 @@ jobs:
               if len(arguments) < 3 or arguments[0] not in ("plan", "result"):
                   refuse("usage: plan|result <directory> <count> [status...]")
               mode, directory = arguments[0], pathlib.Path(arguments[1])
-              if re.fullmatch(r"[2-4]", arguments[2]) is None:
-                  refuse(f"chunk count {arguments[2]!r} is not 2, 3 or 4")
+              if re.fullmatch(r"[1-4]", arguments[2]) is None:
+                  refuse(f"chunk count {arguments[2]!r} is not 1, 2, 3 or 4")
               count = int(arguments[2])
               serial = read_list(directory / "serial.txt")
               if not serial or any(not name for name in serial):
@@ -8414,14 +8425,15 @@ jobs:
             if [ "$worker_count" -gt "${#group[@]}" ]; then
               worker_count="${#group[@]}"
             fi
-            if [ "$worker_count" -eq 1 ]; then
+            if [ "$companion_workers" -eq 1 ]; then
               run_companion_tests "$jurisdiction" "${group[@]}"
               continue
             fi
 
             # Deal the jurisdiction's test files round-robin, in list order,
             # into one chunk for each process. The encoder executes each test
-            # file on its own, so a chunk is a serial run of its files.
+            # file on its own, so a chunk is a serial run of its files. A
+            # jurisdiction with one file is one chunk, under the same check.
             chunk_dir="$(mktemp -d "$RUNNER_TEMP/rulespec-companion-chunks.XXXXXX")"
             printf '%s\n' "${group[@]}" > "$chunk_dir/serial.txt"
             for ((worker = 0; worker < worker_count; worker++)); do
