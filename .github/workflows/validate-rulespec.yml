@@ -5955,7 +5955,18 @@ jobs:
                   continue
               if set(states) == {"pending"}:
                   # An entry with only a pending record changes only by becoming
-                  # an active entry with the same record bytes.
+                  # an active entry with the same record bytes, and only when
+                  # that record is one plain waiver record.
+                  record = states["pending"]
+                  if not (
+                      isinstance(record, dict)
+                      and set(record) == {"fingerprint", "owner", "issue", "expires"}
+                      and all(type(value) is str for value in record.values())
+                  ):
+                      refuse(
+                          f"{module}: the pending record must hold exactly fingerprint, "
+                          "owner, issue and expires as strings before it can be activated"
+                      )
                   if not (
                       len(lines) > 2 and lines[1] == b"    pending:\n"
                       and head_lines == [lines[0], b"    active:\n", *lines[2:]]

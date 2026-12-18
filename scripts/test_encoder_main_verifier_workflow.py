@@ -1394,6 +1394,14 @@ def test_ratchet_refuses_any_other_change_of_a_pending_only_entry() -> None:
         ),
         "only the fingerprint of an active record may change",
     )
+    # A comment line held inside the entry (shallower than the record).
+    plain = restate_ledger(RESTATE_BASE)
+    four_base = plain.index(b"  us/statutes/four.yaml:")
+    refused_restate(
+        head + tail.replace(b"    active:\n", b"    active:\n  # held\n"), message,
+        base_ledger=plain[:four_base]
+        + plain[four_base:].replace(b"    pending:\n", b"    pending:\n  # held\n"),
+    )
     # A comment or a reordered key inside the activated entry.
     refused_restate(head + tail.replace(b"    active:\n", b"    active:  # ok\n"), message)
     refused_restate(
@@ -1416,7 +1424,8 @@ def test_the_ratchet_checks_the_activations_that_the_byte_check_reports() -> Non
     for output in (
         # The activated entry reported as a fingerprint restate as well.
         {"restated": ["us/statutes/four.yaml"], "activated": ["us/statutes/four.yaml"]},
-        # An entry that had an active record reported as activated.
+        # An entry that had an active record reported as activated: refused by
+        # the union of restated and activated entries.
         {"restated": [], "activated": ["us/statutes/four.yaml", "us/statutes/three.yaml"]},
     ):
         result, marked, _ = run_restate_ratchet(
@@ -1424,7 +1433,8 @@ def test_the_ratchet_checks_the_activations_that_the_byte_check_reports() -> Non
         )
         assert result.returncode != 0 and not marked, result.stdout
         assert "the restate check and the parsed ledgers disagree" in result.stderr
-    # A consumption beside an active record, reported as an activation.
+    # A consumption beside an active record, reported as an activation:
+    # refused by the pending-only rule.
     staged = restate_ledger({**RESTATE_BASE, "us/statutes/three.yaml": ("4",)})
     result, marked, _ = run_restate_ratchet(
         staged,
@@ -1449,11 +1459,39 @@ def test_the_ratchet_checks_the_activations_that_the_byte_check_reports() -> Non
 def test_an_activation_outside_a_mode_switch_is_no_restate() -> None:
     head = restate_ledger({**RESTATE_BASE, "us/statutes/four.yaml": ("5",)})
     # No switch: no restate marker, so the audit runs without
-    # --verifier-restate and its ordinary consumption rule applies.
+    # --verifier-restate and its ordinary consumption rule applies (the
+    # audit then requires the module to fail with exactly that fingerprint
+    # under the same verifier).
     for mode in (None, "main"):
-        result, marked, _ = run_restate_ratchet(head, base_mode=mode, head_mode=mode)
+        result, marked, audit_changed = run_restate_ratchet(
+            head, base_mode=mode, head_mode=mode,
+            changed=(LEDGER, ".axiom/toolchain.toml"),
+        )
+        assert result.returncode == 0, result.stderr
         assert not marked, result.stdout
         assert "Verifier restate" not in result.stdout
+        assert ".axiom/workflow-toolchain.toml" not in audit_changed.splitlines()
+
+
+def test_only_a_plain_pending_record_can_be_activated() -> None:
+    plain = restate_ledger(RESTATE_BASE)
+    activated = restate_ledger({**RESTATE_BASE, "us/statutes/four.yaml": ("5",)})
+    message = "must hold exactly fingerprint, owner, issue and expires as strings"
+    extra = b'      expires: "2026-12-21"\n      note: "x"\n'
+    four_base = plain.index(b"  us/statutes/four.yaml:")
+    four_head = activated.index(b"  us/statutes/four.yaml:")
+    # An extra key, on the base and (byte-equal) on the head.
+    refused_restate(
+        activated[:four_head] + activated[four_head:].replace(b'      expires: "2026-12-21"\n', extra),
+        message,
+        base_ledger=plain[:four_base] + plain[four_base:].replace(b'      expires: "2026-12-21"\n', extra),
+    )
+    # A value that is not a string.
+    refused_restate(
+        activated[:four_head] + activated[four_head:].replace(b'"2026-12-21"', b"2026-12-21"),
+        message,
+        base_ledger=plain[:four_base] + plain[four_base:].replace(b'"2026-12-21"', b"2026-12-21"),
+    )
 
 
 def test_ratchet_refuses_a_restate_outside_a_clean_mode_switch() -> None:
