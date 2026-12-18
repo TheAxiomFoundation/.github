@@ -5185,7 +5185,9 @@ jobs:
           set -euo pipefail
           unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
           python -I /opt/axiom-dependency-integrity/check.py verify
-          test -n "$TRUST_APPLY_ROOT" && test -n "$TRUST_EVAL_ROOT" && test -n "$TRUST_CORPUS_RELEASE_ROOT"
+          test -n "$TRUST_APPLY_ROOT"
+          test -n "$TRUST_EVAL_ROOT"
+          test -n "$TRUST_CORPUS_RELEASE_ROOT"
           CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-buildid=' \
             -o "$RUNNER_TEMP/axiom-encode-signing-supervisor" \
             ./cmd/axiom-encode-signing-supervisor
@@ -5223,10 +5225,13 @@ jobs:
             fi
             inventory=/opt/axiom-dependency-integrity/retired-apply.json
             IFS=' ' read -r -a roots <<< "$retired_apply_roots"
-            # Stream into the protected directory created at snapshot time.
-            # Check the exact bytes before any JSON reader sees them.
-            curl --disable --fail --silent --show-error --proto '=https' --tlsv1.2 --max-time 180 \
-              "https://raw.githubusercontent.com/TheAxiomFoundation/.github/$retired_apply_commit/.github/retired-apply-inventory.json" |
+            # Let curl finish all retries before the protected writer checks the exact bytes.
+            (
+              download="$(mktemp "$RUNNER_TEMP/retired-apply.XXXXXXXX")"
+              trap 'rm -- "$download"' EXIT
+              curl --disable --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+                --max-time 60 --retry 5 --retry-all-errors --retry-delay 5 --output "$download" \
+                "https://raw.githubusercontent.com/TheAxiomFoundation/.github/$retired_apply_commit/.github/retired-apply-inventory.json"
               sudo "$(command -v python)" -I -c '
           import base64, hashlib, os, sys
 
@@ -5236,9 +5241,12 @@ jobs:
               raise SystemExit("Retired apply inventory size or SHA-256 mismatch")
           active = active.strip().replace("\\n", "\n")
           if active.startswith("-----BEGIN PUBLIC KEY-----"):
-              # Ed25519 PKIX ends with the 32 public key bytes.
-              active = "".join(active.splitlines()[1:-1])
-          current = base64.b64decode(active)[-32:]
+              # Skip the 12-byte Ed25519 PKIX header.
+              current = base64.b64decode("".join(active.splitlines()[1:-1]))[12:]
+          else:
+              current = base64.b64decode(active)
+          if len(current) != 32:
+              raise SystemExit("Active apply public key must be exactly 32 bytes")
           for root in roots:
               raw = base64.b64decode(root, validate=True)
               if len(raw) != 32 or base64.b64encode(raw).decode() != root:
@@ -5250,7 +5258,8 @@ jobs:
               with os.fdopen(fd, "wb") as output:
                   output.write(payload)
                   os.fchmod(fd, 0o444)  # Also readable by later steps under a restrictive umask.
-          ' "$inventory" "$retired_apply_sha256" "$TRUST_APPLY_ROOT" "${roots[@]}"
+          ' "$inventory" "$retired_apply_sha256" "$TRUST_APPLY_ROOT" "${roots[@]}" < "$download"
+            )
             for root in "${roots[@]}"; do
               retired_root_args+=(--retired-apply-root "$root")
             done
@@ -7896,31 +7905,7 @@ jobs:
           fi
           # encoder-main-verifier-guard-end
 
-          # retired-apply-audit-start
-          # Only the ordinary head diff runs for a scheduled or manual audit.
-          # Pin and floor ratchets already use --all for persisted evidence.
-          retrospective_args=()
-          inventory=/opt/axiom-dependency-integrity/retired-apply.json
-          if [[ -f "$inventory" && ( "${{ github.event_name }}" = schedule || "${{ github.event_name }}" = workflow_dispatch ) ]]; then
-            cutoff="$(python -I -c '
-          import json, sys
-          with open(sys.argv[1], "rb") as source:
-              for repo in json.load(source)["repositories"]:
-                  if repo["repository"] == sys.argv[2]:
-                      print(repo["cutoff_commit"])
-          ' "$inventory" "$GITHUB_REPOSITORY")"
-            if [ -n "$cutoff" ]; then
-              test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
-              status=0
-              git --no-replace-objects merge-base --is-ancestor "$GITHUB_SHA" "$cutoff" || status=$?
-              case "$status" in
-                0) retrospective_args=(--retrospective) ;;
-                1) ;;
-                *) echo "Cannot check retired apply cutoff ancestry" >&2; exit 1 ;;
-              esac
-            fi
-          fi
-          # retired-apply-audit-end
+          # No entry point checks out a pre-cutoff commit for retrospective audits while pinning the workflow at current main.
           run_generated_guard() {
             local runtime="$1" repo="$2" dependencies="$3" head="$4"
             shift 4
@@ -7943,7 +7928,7 @@ jobs:
               ${floor_args[@]+"${floor_args[@]}"} "$@"
           }
           if [ "$DEPENDENCY_PINS_CHANGED" != "true" ] && [ "${ENCODER_FLOOR_ONLY:-false}" != "true" ]; then
-            run_generated_guard /opt/axiom-verification "$GITHUB_WORKSPACE" "$AXIOM_DEPENDENCY_ROOT" "$GITHUB_SHA" ${retrospective_args[@]+"${retrospective_args[@]}"}
+            run_generated_guard /opt/axiom-verification "$GITHUB_WORKSPACE" "$AXIOM_DEPENDENCY_ROOT" "$GITHUB_SHA"
             exit 0
           fi
 
