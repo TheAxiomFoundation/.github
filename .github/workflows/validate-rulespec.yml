@@ -5248,17 +5248,6 @@ jobs:
             ${retired_root_args[@]+"${retired_root_args[@]}"} \
             ${encoder_attestation_args[@]+"${encoder_attestation_args[@]}"} \
             --git "$(command -v git)"
-          # main-verifier-attestation-check-start
-          # Fail here, on every leg and with the cause, not later on the one
-          # leg that records the verifier.
-          if [ "${ENCODER_VERIFIER:-pinned}" = "main" ]; then
-            attestation=/opt/axiom-verification/python/runtime-attestation.json
-            if [ -L "$attestation" ] || [ ! -f "$attestation" ] || [ ! -r "$attestation" ] || [ ! -s "$attestation" ]; then
-              echo "::error::MainVerifierAttestation: the encoder-main verifier runtime has no readable runtime attestation at $attestation; verifier-identity cannot name the running commit." >&2
-              exit 1
-            fi
-          fi
-          # main-verifier-attestation-check-end
           sudo chown -R 0:0 /opt/axiom-verification
           sudo chmod -R go-w /opt/axiom-verification
           # The supervisor refuses a trust chain with group/other-writable
@@ -5267,6 +5256,18 @@ jobs:
           # later in this job creates new /opt entries).
           sudo chown root:root /opt
           sudo chmod go-w /opt
+          # main-verifier-attestation-check-start
+          # Fail here, on every leg and with the cause, not later on the one
+          # leg that records the verifier. After the ownership change: this is
+          # how the unprivileged steps will read the file.
+          if [ "${ENCODER_VERIFIER:-pinned}" = "main" ]; then
+            attestation=/opt/axiom-verification/python/runtime-attestation.json
+            if [ -L "$attestation" ] || [ ! -f "$attestation" ] || [ ! -r "$attestation" ] || [ ! -s "$attestation" ]; then
+              echo "::error::MainVerifierAttestation: the encoder-main verifier runtime has no readable runtime attestation at $attestation; verifier-identity cannot name the running commit." >&2
+              exit 1
+            fi
+          fi
+          # main-verifier-attestation-check-end
 
       - name: Build protected axiom-compose runtime
         if: ${{ needs.shards.outputs.axiom_compose_ref != '' }}

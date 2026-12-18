@@ -1102,7 +1102,7 @@ class Pre1883AttestationProvisioningTests(unittest.TestCase):
                 self.assertFalse((self.audit / "encoder-attestation-source").exists())
                 self.assertEqual(self.calls.read_text(), "")
 
-    def test_both_steps_share_gate_and_head_provisioning_never_receives_flags(self):
+    def test_both_steps_share_gate_and_head_provisioning_gets_flags_only_as_encoder_main_verifier(self):
         guard = step_source("Reject manual RuleSpec changes")
         self.assertEqual(marked_source(self.preparation, "pre1883-bridge-gate"),
                          marked_source(guard, "pre1883-bridge-gate"))
@@ -1111,8 +1111,19 @@ class Pre1883AttestationProvisioningTests(unittest.TestCase):
                 continue
             source = step.get("run", "")
             if "provision_verification_supervisor.py" in source:
+                # The bridge gives the head runtime nothing. The only encoder
+                # flags of the head provisioning are those of the encoder-main
+                # verifier, which reads its own commit from the attestation
+                # (scripts/test_dependency_integrity_workflow.py); the pinned
+                # verifier's argument list stays empty.
+                attested = marked_source(source, "main-verifier-attestation")
+                self.assertIn('encoder_attestation_args=()\nif [ "${ENCODER_VERIFIER:-pinned}" = "main" ]; then',
+                              attested)
                 for flag in ("--encoder-origin-repository", "--encoder-commit", "--encoder-git-root"):
-                    self.assertNotIn(flag, source)
+                    self.assertEqual(attested.count(flag), 1)
+                    self.assertNotIn(flag, source.replace(attested, ""))
+                self.assertNotIn("BASE_ENCODER_REF", source)
+                self.assertNotIn("pre1883", source)
                 call_start = 'sudo "$(command -v python)" -I scripts/provision_verification_supervisor.py'
                 invocation = call_start + source.split(call_start, 1)[1].split('\nsudo chown', 1)[0]
                 self.assertEqual(invocation, textwrap.dedent(r'''
@@ -1123,6 +1134,7 @@ class Pre1883AttestationProvisioningTests(unittest.TestCase):
                       --apply-root "$TRUST_APPLY_ROOT" --eval-root "$TRUST_EVAL_ROOT" \
                       --corpus-release-root "$TRUST_CORPUS_RELEASE_ROOT" \
                       ${retired_root_args[@]+"${retired_root_args[@]}"} \
+                      ${encoder_attestation_args[@]+"${encoder_attestation_args[@]}"} \
                       --git "$(command -v git)"
                     ''').strip())
         self.assertLess(self.preparation.index("base-encoder-attestation-source"),
