@@ -46,7 +46,8 @@ on:
         type: string
       corpus-release-registry-anon-key:
         description: >-
-          Public Supabase anon key required when corpus-release-registry-url is set.
+          Supabase publishable key or legacy anon key required when
+          corpus-release-registry-url is set.
         required: false
         default: ""
         type: string
@@ -4941,13 +4942,20 @@ jobs:
           # the content sha256 check below decides.
           retry_delay=$(( 3 + RANDOM % 5 ))
           retry=(--connect-timeout 30 --speed-limit 1024 --speed-time 30 --max-time 180 --retry 5 --retry-all-errors --retry-delay "$retry_delay" --retry-max-time 600)
+          set_registry_headers() {
+            local key="$1"
+            registry_headers=(--header "apikey: $key")
+            if [[ "$key" != sb_* ]]; then
+              registry_headers+=(--header "Authorization: Bearer $key")
+            fi
+            registry_headers+=(--header "Accept-Profile: corpus")
+          }
           if [ -n "$RELEASE_REGISTRY_URL" ]; then
             acquisition=registry
             url="${RELEASE_REGISTRY_URL%/}/rest/v1/release_objects?select=release_object&release_name=eq.${RELEASE_NAME}&content_sha256=eq.${RELEASE_CONTENT_SHA256}&limit=2"
+            set_registry_headers "$RELEASE_REGISTRY_ANON_KEY"
             curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 "${retry[@]}" \
-              --header "apikey: $RELEASE_REGISTRY_ANON_KEY" \
-              --header "Authorization: Bearer $RELEASE_REGISTRY_ANON_KEY" \
-              --header "Accept-Profile: corpus" \
+              "${registry_headers[@]}" \
               --output "$destination.tmp" "$url"
           else
             acquisition=object
@@ -6739,6 +6747,13 @@ jobs:
                   return []
               return sorted(found)
           # carry-earlier-release-fetch-end
+
+          def registry_headers(key):
+              headers = ["--header", f"apikey: {key}"]
+              if not key.startswith("sb_"):
+                  headers += ["--header", f"Authorization: Bearer {key}"]
+              return headers + ["--header", "Accept-Profile: corpus"]
+
           # Retries as in "Fetch pinned signed corpus release object". curl only
           # discards a failed partial transfer it wrote with --output, so the
           # response goes to a file, never a pipe.
@@ -6747,14 +6762,17 @@ jobs:
                      "--retry", "5", "--retry-all-errors",
                      "--retry-delay", str(random.randint(3, 7)), "--retry-max-time", "600"]
           if registry:
-              key = os.environ["RELEASE_REGISTRY_ANON_KEY"]
-              command += ["--header", f"apikey: {key}", "--header", f"Authorization: Bearer {key}", "--header", "Accept-Profile: corpus"]
+              command += registry_headers(os.environ["RELEASE_REGISTRY_ANON_KEY"])
               url = f"{registry.rstrip('/')}/rest/v1/release_objects?select=release_object&release_name=eq.{name}&content_sha256=eq.{sha}&limit=2"
           else:
               url = f"{os.environ['RELEASE_BASE_URL'].rstrip('/')}/releases/{name}/{sha}.json"
           with tempfile.TemporaryDirectory() as scratch:
               downloaded = Path(scratch) / "release.json"
-              subprocess.run([*command, "--output", str(downloaded), url], check=True)
+              try:
+                  subprocess.run([*command, "--output", str(downloaded), url], check=True)
+              except subprocess.CalledProcessError as error:
+                  # The exception includes the full command and registry headers.
+                  raise SystemExit(f"ManifestAuditError: base release fetch failed (curl exit status {error.returncode})") from None
               response = json.loads(downloaded.read_bytes())
           if registry:
               if not isinstance(response, list) or len(response) != 1 or not isinstance(response[0], dict):

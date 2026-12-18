@@ -627,6 +627,82 @@ def _release_fetch_shell(integrity: Path, timings: dict[str, str] | None = None,
     return run
 
 
+def _check_registry_headers(*, base: bool) -> None:
+    """Exercise the workflow's curl arguments without recording any header values."""
+    import yaml
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        content = {"git": {"commit": "a" * 40}}
+        sha = hashlib.sha256(json.dumps(content, separators=(",", ":")).encode()).hexdigest()
+        curl = root / "curl"
+        curl.write_text("""#!/usr/bin/env python
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+headers = [args[i + 1] for i, flag in enumerate(args) if flag in ("--header", "-H")]
+name = args[-1].split("release_name=eq.")[1].split("&")[0]
+with open("requests", "a") as log:
+    log.write(f"{name} {headers == json.loads(os.environ['EXPECTED_HEADERS'])}\\n")
+if os.environ.get("FAIL_FETCH"):
+    sys.exit(22)
+release = json.loads(os.environ["RELEASE"])
+release["release"] = name
+Path(args[args.index("--output") + 1]).write_text(json.dumps([{"release_object": release}]))
+""")
+        curl.chmod(0o755)
+        if base:
+            steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["validate"]["steps"]
+            run = next(step["run"] for step in steps if step.get("name") == BASE_CORPUS_PREPARATION_STEP)
+            script = run.split("<<'PYBASECORPUS'", 1)[1].split("\n", 1)[1].split("\nPYBASECORPUS", 1)[0]
+            command = [sys.executable, "-I", "-c", script, ".", "corpus"]
+            manifests = root / ".axiom/encoding-manifests"
+            manifests.mkdir(parents=True)
+            (root / ".axiom/toolchain.toml").write_text(
+                f'[toolchain]\naxiom_corpus_release = "pinned"\naxiom_corpus_release_content_sha256 = "{sha}"\n')
+            (manifests / "earlier.json").write_text(json.dumps({"source_attestation": {
+                "corpus_release": "earlier", "corpus_release_content_sha256": sha}}))
+            (root / "git").write_text("#!/bin/sh\nexit 0\n")
+            (root / "git").chmod(0o755)
+        else:
+            integrity = root / "integrity.py"
+            integrity.touch()
+            command = ["bash", "-c", _release_fetch_shell(integrity)]
+
+        for key, bearer in (("sb_publishable_test", False), ("sb_secret_test", False), ("header.payload.sig", True)):
+            headers = [f"apikey: {key}"]
+            if bearer:
+                headers.append(f"Authorization: Bearer {key}")
+            headers.append("Accept-Profile: corpus")
+            env = {
+                "PATH": f"{root}:{Path(sys.executable).parent}:{os.environ['PATH']}", "TMPDIR": directory,
+                "RUNNER_TEMP": directory, "AXIOM_DEPENDENCY_ROOT": directory, "BASE_CORPUS_REF": "b" * 40,
+                "RELEASE_REGISTRY_URL": "https://registry.invalid", "RELEASE_REGISTRY_ANON_KEY": key,
+                "RELEASE_NAME": "pinned", "RELEASE_CONTENT_SHA256": sha, "EXPECTED_HEADERS": json.dumps(headers),
+                "RELEASE": json.dumps({"content": content, "content_sha256": sha}),
+            }
+            requests = root / "requests"
+            requests.write_text("")
+            result = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=30)
+            assert result.returncode == 0
+            assert requests.read_text().splitlines() == (["pinned True", "earlier True"] if base else ["pinned True"])
+            if base:
+                failed = subprocess.run(command, cwd=root, env={**env, "FAIL_FETCH": "1"},
+                                        capture_output=True, text=True, timeout=30)
+                if key in failed.stdout + failed.stderr:
+                    raise AssertionError("base fetch diagnostics included the registry key")
+                assert failed.returncode != 0 and "exit status 22" in failed.stderr
+
+
+def test_pinned_release_registry_headers() -> None:
+    _check_registry_headers(base=False)
+
+
+def test_protected_base_and_earlier_release_registry_headers() -> None:
+    _check_registry_headers(base=True)
+
+
 # How long a scripted stall or trickle lasts before the server drops it: longer
 # than the scaled retry window, so a try that waits it out leaves no retry.
 STALL_SECONDS = 16
@@ -9767,9 +9843,11 @@ def main() -> None:
     test_corpus_placement_checkpoints_partial_placements_under_the_real_integrity_check()
     test_corpus_release_object_fetches_retry_and_still_verify()
     test_release_object_fetch_bounds_agree_and_leave_room_for_every_retry()
+    test_pinned_release_registry_headers()
+    test_protected_base_and_earlier_release_registry_headers()
     test_release_object_fetch_retries_transient_failures_and_still_verifies_over_https()
     test_protected_base_placement_reruns_the_same_way_with_its_credentials()
-    print("pinned corpus placement: 15 regression checks passed")
+    print("pinned corpus placement: 18 regression checks passed")
     test_waiver_ratchet_rejects_invalid_ledger_schema()
     test_waiver_ratchet_metadata_comparisons_are_type_strict()
     test_waiver_ratchet_growth_entry_shape_property()
