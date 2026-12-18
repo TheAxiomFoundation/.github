@@ -175,9 +175,14 @@ release object's signature and each artifact digest when it reads them.
 
 An earlier release that fails gets no checkpoint and is not carried. The step
 removes the entries its failed run added under `releases/` and `data/corpus/`
-(it removes nothing that was there before, unlinks a new link without
-following it, and removes nothing at all when `releases`, `data` or
-`data/corpus` is a link or the list of earlier entries is empty or unreadable) and fetches the
+(it opens every directory, the corpus included, one name at a time without
+following a link, also one swapped in during the step; it unlinks a new link;
+it removes nothing at all when the corpus is not the directory recorded before
+the fetch, a directory does not open that way, or the list of earlier entries
+is empty or unreadable, because every check runs before the first removal; a
+change during the removal itself stops it part way, and what is left is
+drift. This is not a privilege boundary: it runs as the runner user, like the
+placement) and fetches the
 next release only when the integrity check then finds the corpus at its last
 checkpoint. Otherwise the later earlier releases are refused too. That is the
 case when the failed run changed an entry that was already recorded, and when

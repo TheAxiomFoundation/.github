@@ -7238,65 +7238,110 @@ jobs:
               pass' "$earlier_inventory" 2>/dev/null || true)"
             # A release that fails is never recorded. The files its failed
             # run left would be drift to the next release's integrity check,
-            # so one bad release would stop every later one. "record" lists
-            # the entries of the two artifact directories before a fetch;
-            # "restore" removes the entries that are new since then and changes
-            # nothing else. Both refuse when the corpus, releases, data or
-            # data/corpus is a link or not a directory, and "restore" refuses
-            # an empty or unreadable list and an entry whose parent resolves
-            # outside the two directories; a new entry that is itself a link
-            # is unlinked, not followed. After a refusal nothing is removed. The integrity check then decides: when the corpus
-            # is at its last checkpoint again, the next release is fetched;
-            # when it is not (a rerun checkpointed part of the failed release,
-            # or an entry that was there before changed), nothing is recorded
-            # and the later releases are refused as before.
+            # so one bad release would stop every later one. "record" writes
+            # the corpus directory's identity and the entries of the two
+            # artifact directories before a fetch; "restore" removes the
+            # entries that are new since then and changes nothing else.
+            # Both work through directory descriptors: every directory, the
+            # corpus included, is opened one name at a time with O_NOFOLLOW
+            # and O_DIRECTORY, so no link is followed anywhere, also not one
+            # swapped in while the step runs; a new entry that is itself a link
+            # is unlinked. "restore" checks everything first (the corpus is the
+            # same directory, the list is readable and not empty, every
+            # directory opens) and removes nothing when a check fails. A
+            # change during the removal itself stops it part way; what is left
+            # is drift. The integrity check then decides: when the corpus is
+            # at its last checkpoint again, the next release is fetched; when
+            # it is not, nothing is recorded and the later releases are
+            # refused as before. This is not a privilege boundary: both run
+            # as the runner user, like the placement.
             earlier_entries() {
-              python -I -c 'import json, os, sys
+              python -I -c 'import json, os, stat, sys
           root, mode = sys.argv[1], sys.argv[2]
-          tops = ("releases", "data/corpus")
+          NOFOLLOW = os.O_NOFOLLOW
+          DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW
           def refuse(why):
               print("Carry earlier releases: " + why, file=sys.stderr)
               raise SystemExit(1)
-          def entries():
-              # os.walk follows the directory it starts at, so a top directory
-              # that is a link would lead out of the corpus.
-              for relative in ("", "releases", "data", "data/corpus"):
-                  path = os.path.join(root, relative)
-                  if os.path.islink(path) or (os.path.lexists(path) and not os.path.isdir(path)):
-                      refuse("not a plain directory: " + (relative or "the corpus"))
+          def open_directory(name, parent=None):
+              # One name, never followed when it is a link.
+              try:
+                  return os.open(name, DIRECTORY, dir_fd=parent)
+              except OSError as error:
+                  refuse("not a plain directory: " + name + " (" + error.strerror + ")")
+          def identity(descriptor):
+              status = os.fstat(descriptor)
+              return [status.st_dev, status.st_ino]
+          def walk(descriptor, prefix, found):
+              for name in sorted(os.listdir(descriptor)):
+                  relative = prefix + "/" + name
+                  status = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+                  found.add(relative)
+                  if stat.S_ISDIR(status.st_mode):
+                      child = open_directory(name, descriptor)
+                      try:
+                          if identity(child) != [status.st_dev, status.st_ino]:
+                              refuse("a directory changed while it was read: " + relative)
+                          walk(child, relative, found)
+                      finally:
+                          os.close(child)
+          def entries(corpus):
               found = set()
-              for top in tops:
-                  for directory, directories, files in os.walk(os.path.join(root, top), followlinks=False):
-                      found.update(os.path.relpath(os.path.join(directory, name), root) for name in directories + files)
+              for top in ("releases", "data/corpus"):
+                  descriptors = []
+                  try:
+                      parent = corpus
+                      for name in top.split("/"):
+                          try:
+                              os.stat(name, dir_fd=parent, follow_symlinks=False)
+                          except FileNotFoundError:
+                              break
+                          parent = open_directory(name, parent)
+                          descriptors.append(parent)
+                      else:
+                          walk(parent, top, found)
+                  finally:
+                      for descriptor in descriptors:
+                          os.close(descriptor)
               return found
+          corpus = open_directory(root)
           if mode == "record":
-              before = entries()
+              before = entries(corpus)
               if not before:
                   refuse("no entry to record")
-              json.dump(sorted(before), sys.stdout)
-          else:
+              json.dump({"corpus": identity(corpus), "entries": sorted(before)}, sys.stdout)
+              raise SystemExit(0)
+          # restore: every check before the first removal.
+          try:
+              with open(sys.argv[3], encoding="utf-8") as handle:
+                  recorded = json.load(handle)
+          except (OSError, ValueError):
+              recorded = None
+          listed = recorded.get("entries") if isinstance(recorded, dict) else None
+          # An empty or damaged list must not read as "remove every entry".
+          if not isinstance(listed, list) or not listed or not all(isinstance(each, str) for each in listed):
+              refuse("the list of entries before the placement is not readable")
+          if recorded.get("corpus") != identity(corpus):
+              refuse("the corpus is not the directory recorded before the placement")
+          before = set(listed)
+          new = sorted(entries(corpus) - before, key=lambda each: each.count("/"), reverse=True)
+          for relative in new:
+              *parents, name = relative.split("/")
+              descriptors = []
               try:
-                  with open(sys.argv[3], encoding="utf-8") as handle:
-                      listed = json.load(handle)
-              except (OSError, ValueError):
-                  listed = None
-              # An empty or damaged list must not read as "remove every entry".
-              if not isinstance(listed, list) or not listed or not all(isinstance(each, str) for each in listed):
-                  refuse("the list of entries before the placement is not readable")
-              before = set(listed)
-              real_root = os.path.realpath(root)
-              allowed = tuple(os.path.join(real_root, top) + os.sep for top in tops)
-              for relative in sorted(entries() - before, key=len, reverse=True):
-                  path = os.path.join(root, relative)
-                  # The entry itself may be a link (it is unlinked, not
-                  # followed); its parent must resolve inside the two directories.
-                  if not (os.path.realpath(os.path.dirname(path)) + os.sep).startswith(allowed):
-                      refuse("an entry resolves outside the artifact directories: " + relative)
-                  if os.path.isdir(path) and not os.path.islink(path):
-                      os.rmdir(path)
+                  parent = corpus
+                  for each in parents:
+                      parent = open_directory(each, parent)
+                      descriptors.append(parent)
+                  status = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                  if stat.S_ISDIR(status.st_mode):
+                      os.rmdir(name, dir_fd=parent)
                   else:
-                      os.unlink(path)
-              raise SystemExit(0 if entries() == before else 1)' "$base_dependencies/axiom-corpus" "$@"
+                      os.unlink(name, dir_fd=parent)
+              finally:
+                  for descriptor in descriptors:
+                      os.close(descriptor)
+          raise SystemExit(0 if entries(corpus) == before else 1)' "$base_dependencies/axiom-corpus" "$@"
             }
             # The list is read on descriptor 3 and the command gets no input, so
             # nothing the command runs can consume the rest of the list.
