@@ -843,13 +843,29 @@ def test_collector_tally_counts_verdicts() -> None:
     result, _ = run_collector(files)
     assert result.returncode == 0
     assert tally(result) == {
-        "event": "", "incomplete": 0, "matrix": 3, "missing": 0, "narrowed": False, "off": False,
+        "event": "", "full_flagged": 0, "incomplete": 0, "matrix": 3, "missing": 0, "narrowed": False,
+        "off": False,
         "partition_keys": 3, "records": 3, "selection_seconds_max": None,
         "selection_seconds_sum": None, "unavailable": 0,
         "unsafe": 0, "untrusted": False, "validate_result": "success",
         "verdicts": {"agree": 2, "incremental_extra": 1},
     }
     assert validate_step_env("SHADOW_EVENT") == "${{ github.event_name }}"
+
+
+def test_collector_tally_counts_the_records_the_full_audit_flagged() -> None:
+    # A run where the full audit flags nothing agrees by construction. The
+    # tally line says how many records it flagged, so such a run can be told
+    # from one that could have shown a miss.
+    files = complete()
+    flagged = dict(record(SHARDS[0]), full={"checked": 37, "flagged": 2, "success": False})
+    files[f"waiver-shadow-{SHARDS[0]}"]["record.json"] = flagged
+    odd = dict(record(SHARDS[1]), full={"checked": 37, "flagged": True, "success": True})
+    files[f"waiver-shadow-{SHARDS[1]}"]["record.json"] = odd
+    result, _ = run_collector(files)
+    assert tally(result)["full_flagged"] == 2
+    result, _ = run_collector(complete())
+    assert tally(result)["full_flagged"] == 0
 
 
 def test_collector_tally_carries_the_selection_time() -> None:

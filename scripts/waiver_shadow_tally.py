@@ -22,6 +22,11 @@ only some legs (changed-legs-on-pull-request) is `narrowed`: its records are
 counted by verdict, but the run is not a complete comparison and does not
 count toward the number of complete runs. Totals name their event.
 
+A complete run in which the full audit flagged no record agrees with every
+selection by construction. `complete_runs_with_a_flagged_record` counts the
+runs that could have shown a miss (the tally line's `full_flagged`); a tally
+line without that field counts as none.
+
 A merge-group run has no pull request. It is trusted only when, in addition
 to the collector's own flag, the run is a `merge_group` run of a
 `gh-readonly-queue/` branch and its head commit changes nothing under
@@ -132,6 +137,17 @@ def summarize(rows: Iterable[dict], *, event: str = "pull_request") -> dict:
         "states": dict(sorted(states.items())),
         "complete_runs": states.get("complete", 0),
         "narrowed_runs": states.get("narrowed", 0),
+        # Complete runs where the full audit flagged a record. Only these can
+        # show a miss; the others agree by construction and do not count
+        # toward "zero missed".
+        "complete_runs_with_a_flagged_record": sum(
+            1
+            for row in rows
+            if row["state"] == "complete"
+            and isinstance((row.get("tally") or {}).get("full_flagged"), int)
+            and not isinstance(row["tally"]["full_flagged"], bool)
+            and row["tally"]["full_flagged"] > 0
+        ),
         # The slowest shadow selection of one leg, over all runs with a time.
         "selection_seconds_max": max(seconds) if seconds else None,
         "runs_with_selection_seconds": len(seconds),

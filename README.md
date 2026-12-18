@@ -348,6 +348,18 @@ time on pull requests is known: the collector's `WAIVER_SHADOW_TALLY` line has
 `selection_seconds_max`, and `scripts/waiver_shadow_tally.py` reports the
 largest value over a date range. The shadow never changes the audit's result.
 
+A complete shadow run in which the full audit flagged no record agrees with
+every selection by construction, so it shows nothing about misses. The tally
+line has `full_flagged` (records that the full audit flagged, over all legs),
+and `scripts/waiver_shadow_tally.py` reports
+`complete_runs_with_a_flagged_record`. Proposed exit criterion for an
+incremental audit, **not decided, needs the owner's confirmation**: 14 days;
+at least 10 complete merge-group runs and 100 complete pull-request runs; of
+these, at least 3 complete runs with a flagged record; zero
+`incremental_missed`. Runs without a flagged record count toward the 10 and
+the 100 (they show that the shadow works and what it costs) and do not count
+toward "zero missed".
+
 ### Changed-jurisdiction legs on a pull request
 
 The `changed-legs-on-pull-request` input defaults to `false`. It is for a

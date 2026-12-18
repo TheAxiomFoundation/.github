@@ -8833,6 +8833,10 @@ jobs:
           # Time of the shadow's own selection on each leg, from its record.
           # It is the measured cost that the shadow adds to an audit step.
           selection_seconds = []
+          # Records that the full audit flagged, over all legs. A run with
+          # none agrees with any selection by construction: it shows no miss
+          # and proves nothing about misses.
+          full_flagged = 0
           verdicts = {}
           unavailable = {}
 
@@ -8979,6 +8983,10 @@ jobs:
               known = verdict if verdict in ("agree", "incremental_extra", "incremental_missed", "inconclusive") else "other"
               verdicts[known] = verdicts.get(known, 0) + 1
               incremental = record.get("incremental") if isinstance(record.get("incremental"), dict) else {}
+              full = record.get("full") if isinstance(record.get("full"), dict) else {}
+              flagged = full.get("flagged")
+              if isinstance(flagged, int) and not isinstance(flagged, bool) and flagged > 0:
+                  full_flagged += flagged
               seconds = record.get("selection_seconds")
               if (
                   isinstance(seconds, (int, float))
@@ -9036,6 +9044,7 @@ jobs:
               "partition_keys": key_count,
               "narrowed": key_count != len(matrix),
               "event": os.environ.get("SHADOW_EVENT", ""),
+              "full_flagged": full_flagged,
               "selection_seconds_max": max(selection_seconds) if selection_seconds else None,
               "selection_seconds_sum": round(sum(selection_seconds), 3) if selection_seconds else None,
               "records": len(rows),

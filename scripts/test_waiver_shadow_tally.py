@@ -91,6 +91,21 @@ def test_a_run_of_some_legs_is_narrowed_and_not_complete() -> None:
     assert totals["records_by_verdict"] == {"agree": 54, "incremental_extra": 1}
 
 
+def test_only_a_complete_run_with_a_flagged_record_can_show_a_miss() -> None:
+    rows = [
+        {"state": "complete", "tally": parsed(full_flagged=0)},
+        {"state": "complete", "tally": parsed(full_flagged=2)},
+        {"state": "complete", "tally": parsed()},  # an older collector
+        {"state": "complete", "tally": parsed(full_flagged=True)},
+        {"state": "narrowed", "tally": parsed(full_flagged=3)},
+        {"state": "unsafe", "tally": parsed(full_flagged=1)},
+        {"state": "not-run", "tally": None},
+    ]
+    totals = tally.summarize(rows)
+    assert totals["complete_runs"] == 4
+    assert totals["complete_runs_with_a_flagged_record"] == 1
+
+
 HEAD = "c" * 40
 TWO = [{"sha": "a" * 40}, {"sha": "b" * 40}]
 
