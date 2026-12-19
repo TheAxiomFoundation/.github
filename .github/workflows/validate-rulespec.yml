@@ -4066,7 +4066,7 @@ jobs:
             # The same cleanup, detached: it frees the space while the next
             # steps run, instead of holding the leg (about 2 minutes).
             nohup sudo bash -c 'rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
-              /usr/local/.ghcup /opt/hostedtoolcache/CodeQL; docker image prune --all --force; echo "cleanup finished"' \
+              /usr/local/.ghcup /opt/hostedtoolcache/CodeQL; docker image prune --all --force > /dev/null; echo "cleanup finished"' \
               > "$RUNNER_TEMP/background-disk-cleanup.log" 2>&1 < /dev/null &
             echo "Disk cleanup continues in the background."
             exit 0
@@ -5765,11 +5765,16 @@ jobs:
           fi
 
       - name: Report the background disk cleanup
-        if: ${{ inputs.lean-leg-setup }}
+        # Also after a failed step (a full disk is where this report matters).
+        # It only prints, so it cannot change an outcome.
+        if: ${{ !cancelled() && inputs.lean-leg-setup }}
         shell: bash
         run: |
           # Report only: a full disk fails the step that hits it either way.
-          tail -n 20 "$RUNNER_TEMP/background-disk-cleanup.log" || true
+          log="$RUNNER_TEMP/background-disk-cleanup.log"
+          tail -n 20 "$log" || true
+          grep -qx "cleanup finished" "$log" 2>/dev/null \
+            || echo "::notice::The background disk cleanup has not finished yet."
           df -h /
 
       - name: Reject obsolete generated files

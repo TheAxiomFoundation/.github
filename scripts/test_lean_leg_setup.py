@@ -31,7 +31,7 @@ class Wiring(unittest.TestCase):
         users = [step["name"] for step in STEPS if "lean-leg-setup" in str(step)]
         self.assertEqual(users, ["Free runner disk space", "Report the background disk cleanup"])
         report = STEPS[NAMES.index("Report the background disk cleanup")]
-        self.assertEqual(report["if"], "${{ inputs.lean-leg-setup }}")
+        self.assertEqual(report["if"], "${{ !cancelled() && inputs.lean-leg-setup }}")
         self.assertLess(NAMES.index("Report the background disk cleanup"),
                         NAMES.index("Enforce validation waiver ratchet"))
 
