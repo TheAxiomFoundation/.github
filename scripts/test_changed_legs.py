@@ -37,7 +37,7 @@ def git(root, *args, data=None):
     ).stdout.strip().decode()
 
 
-def repository(root, shards, extra=()):
+def repository(root, shards, extra=(), base_files=None):
     git(root, 'init', '-q', '-b', 'main')
     git(root, 'config', 'user.email', 'workflow-test@example.com')
     git(root, 'config', 'user.name', 'Workflow Test')
@@ -51,6 +51,8 @@ def repository(root, shards, extra=()):
                  'tests/test_check.py', 'programs/us-il/snap.yaml', 'sources/us-il/a.txt',
                  '.axiom/index/reverse.json', *extra):
         write(root, path, 'before\n')
+    for path, content in (base_files or {}).items():
+        write(root, path, content)
     return commit(root)
 
 
@@ -70,7 +72,7 @@ def commit(root, index=None):
 
 
 def select(changes=None, *, shards=SHARDS, env=None, mutate=None, index=None, base=None, head=None,
-           path_prefix=None, all_shards=None, extra=()):
+           path_prefix=None, all_shards=None, extra=(), base_files=None):
     """Run the workflow's program on a real two-commit repository.
 
     Returns (legs, stderr, returncode). `legs` is the list that the step
@@ -78,7 +80,7 @@ def select(changes=None, *, shards=SHARDS, env=None, mutate=None, index=None, ba
     """
     with tempfile.TemporaryDirectory(prefix='changed-legs-') as directory:
         root = Path(directory)
-        base_commit = repository(root, shards, extra)
+        base_commit = repository(root, shards, extra, base_files)
         for path, content in (changes or {}).items():
             if content is None:
                 (root / path).unlink()
@@ -218,7 +220,6 @@ class NotApplied(unittest.TestCase):
             '.axiom/repository-structure.yaml',
             'known-validation-gaps.yaml',
             'known-missing-money-atoms.yaml',
-            'oracle-coverage-pending.yaml',
             'tools/check.py',
             'tests/test_check.py',
             'programs/us-il/snap.yaml',
@@ -716,6 +717,159 @@ class ShadowCollector(unittest.TestCase):
         for keys in (None, ''):
             result, _ = shadow.run_collector(shadow.complete(), partition_keys=keys)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+PENDING_HEADER = (
+    '# Declared oracle-coverage debt.\n'
+    '# Maintained by: axiom-encode oracle-coverage-pending sync.\n'
+    'version: 1\n'
+    'issue: https://github.com/TheAxiomFoundation/rulespec-us/issues/1236\n'
+)
+
+
+def pending(*records, ceiling=2, header=PENDING_HEADER):
+    """The oracle pending list as its sync tool writes it."""
+    body = ''.join(
+        f"- legal_id: {legal_id}\n  source: {source}\n  since: '{since}'\n"
+        for legal_id, source, since in records
+    )
+    return f'{header}ceiling: {ceiling}\nentries:\n{body}'
+
+
+BASE_RECORDS = (
+    ('us-ak:policies/a#x', 'bulk', '2026-11-30'),
+    ('us-tx:statutes/a#y', 'manual', '2026-07-22'),
+)
+PENDING_BASE = {'oracle-coverage-pending.yaml': pending(*BASE_RECORDS)}
+
+
+class OraclePendingList(unittest.TestCase):
+    """A merge train adds pending records of the outputs it lands.
+
+    The list is one shared file. It narrows the run only when every record
+    the change adds or removes names a known jurisdiction; those legs run.
+    Every other change of it runs every leg.
+    """
+
+    def run_change(self, content, *, units=(), extra_changes=None):
+        changes = {'oracle-coverage-pending.yaml': content}
+        for shard in units:
+            changes.update(unit(shard))
+        changes.update(extra_changes or {})
+        return select(changes, base_files=PENDING_BASE)
+
+    def assertLegs(self, expected, result):
+        legs, stderr, code = result
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(legs, expected, stderr)
+        self.assertIn('scope=changed-legs (' + ' '.join(expected) + ')', stderr)
+
+    def assertNotApplied(self, result, reason):
+        legs, stderr, code = result
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(legs, [], stderr)
+        self.assertIn('changed-legs: not applied (', stderr)
+        self.assertIn(reason, stderr)
+
+    def test_a_train_adds_the_records_of_its_units(self):
+        added = (('us-il:statutes/b#z', 'bulk', '2026-12-19'),
+                 ('us:statutes/7/b#w', 'bulk', '2026-12-19'))
+        self.assertLegs(['us-il', 'us'], self.run_change(
+            pending(*BASE_RECORDS, *added, ceiling=4), units=('us-il', 'us')))
+
+    def test_a_record_of_a_jurisdiction_without_files_adds_its_leg(self):
+        added = (('us-co:policies/c#v', 'bulk', '2026-12-19'),)
+        self.assertLegs(['us-co', 'us-il'], self.run_change(
+            pending(*BASE_RECORDS, *added, ceiling=3), units=('us-il',)))
+
+    def test_a_removed_record_and_a_changed_record_add_their_legs(self):
+        self.assertLegs(['us-ak', 'us-il'], self.run_change(
+            pending(('us-tx:statutes/a#y', 'manual', '2026-07-22'), ceiling=1), units=('us-il',)))
+        changed = (('us-ak:policies/a#x', 'bulk', '2026-12-01'), BASE_RECORDS[1])
+        self.assertLegs(['us-ak', 'us-il'], self.run_change(pending(*changed), units=('us-il',)))
+        reordered = (BASE_RECORDS[1], BASE_RECORDS[0])
+        self.assertNotApplied(self.run_change(pending(*reordered), units=('us-il',)),
+                              'the oracle pending list changed no record')
+
+    def test_a_record_of_an_unknown_jurisdiction(self):
+        added = (('us-zz:policies/c#v', 'bulk', '2026-12-19'),)
+        self.assertNotApplied(self.run_change(pending(*BASE_RECORDS, *added, ceiling=3), units=('us-il',)),
+                              "the oracle pending list names an unknown jurisdiction 'us-zz'")
+
+    def test_only_the_ceiling_changed(self):
+        self.assertNotApplied(self.run_change(pending(*BASE_RECORDS, ceiling=9), units=('us-il',)),
+                              'the oracle pending list changed no record')
+
+    def test_the_header_changed_beyond_the_ceiling(self):
+        added = (('us-il:statutes/b#z', 'bulk', '2026-12-19'),)
+        for header in (PENDING_HEADER.replace('version: 1', 'version: 2'),
+                       PENDING_HEADER + 'strict: false\n',
+                       PENDING_HEADER.replace('# Declared', '# Changed')):
+            with self.subTest(header=header):
+                self.assertNotApplied(
+                    self.run_change(pending(*BASE_RECORDS, *added, ceiling=3, header=header), units=('us-il',)),
+                    'the oracle pending list header changed beyond its ceiling')
+
+    def test_an_unknown_form_of_the_list(self):
+        good = pending(*BASE_RECORDS, ('us-il:statutes/b#z', 'bulk', '2026-12-19'), ceiling=3)
+        broken = {
+            'a fourth record line': good + '  note: extra\n',
+            'a record without its output name': good.replace('us-il:statutes/b#z', 'us-il:statutes/b'),
+            'a record without a jurisdiction': good.replace('us-il:statutes/b#z', 'statutes/b#z'),
+            'an unquoted date': good.replace("'2026-12-19'", '2026-12-19'),
+            'a flow-style record': good.replace("- legal_id: us-il:statutes/b#z\n  source: bulk\n  since: '2026-12-19'\n",
+                                                "- {legal_id: us-il:statutes/b#z, source: bulk, since: '2026-12-19'}\n"),
+            'two entries keys': good + 'entries:\n',
+            'no ceiling': good.replace('ceiling: 3\n', ''),
+            'two ceilings': good.replace('ceiling: 3\n', 'ceiling: 3\nceiling: 4\n'),
+            'an indented record': good.replace('- legal_id: us-il', '  - legal_id: us-il'),
+            'not text': 'oracle\xff'.encode('latin-1').decode('latin-1'),
+        }
+        for name, content in broken.items():
+            with self.subTest(name=name):
+                self.assertNotApplied(self.run_change(content, units=('us-il',)), 'the oracle pending list')
+
+    def test_a_list_in_an_unknown_form_on_the_base(self):
+        added = pending(*BASE_RECORDS, ('us-il:statutes/b#z', 'bulk', '2026-12-19'), ceiling=3)
+        changes = {'oracle-coverage-pending.yaml': added, **unit('us-il')}
+        self.assertNotApplied(select(changes, base_files={'oracle-coverage-pending.yaml': 'before\n'}),
+                              'the oracle pending list has an unknown form')
+
+    def test_a_removed_or_added_list_runs_every_leg(self):
+        self.assertNotApplied(select({'oracle-coverage-pending.yaml': None, **unit('us-il')},
+                                     base_files=PENDING_BASE), 'shared or unknown path')
+        # Added: the base does not hold the list.
+        legs, stderr, code = select(
+            {'oracle-coverage-pending.yaml': pending(*BASE_RECORDS), **unit('us-il')},
+            base=_base_without_pending_list,
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(legs, [], stderr)
+        self.assertIn('shared or unknown path', stderr)
+
+    def test_a_list_that_is_not_a_regular_file(self):
+        def link(root):
+            target = root / 'oracle-coverage-pending.yaml'
+            target.unlink()
+            target.symlink_to('us-il/statutes/a.yaml')
+        self.assertNotApplied(select(unit('us-il'), mutate=link, base_files=PENDING_BASE),
+                              'symbolic link or not a regular file')
+
+    def test_the_records_still_count_against_the_leg_limit(self):
+        shards = [f'us-s{index:02d}' for index in range(12)] + ['us']
+        added = tuple((f'{shard}:statutes/b#z', 'bulk', '2026-12-19') for shard in shards[:11])
+        base = {'oracle-coverage-pending.yaml': pending(*BASE_RECORDS)}
+        result = select({'oracle-coverage-pending.yaml': pending(*BASE_RECORDS, *added, ceiling=13)},
+                        shards=shards + ['us-ak', 'us-tx'], base_files=base)
+        self.assertNotApplied(result, 'more than 10')
+
+
+def _base_without_pending_list(root):
+    """A commit before the base that does not hold the list (the list is added)."""
+    git(root, 'rm', '-q', '--cached', 'oracle-coverage-pending.yaml')
+    git(root, 'commit', '-q', '-m', 'no list')
+    commit_without = git(root, 'rev-parse', 'HEAD')
+    return commit_without
 
 
 if __name__ == '__main__':
