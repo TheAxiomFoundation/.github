@@ -1388,9 +1388,10 @@ jobs:
           # A github.com or package-index stall must not fail a validation leg
           # (rulespec-us run 50426749573: a fetch hung 300 s on connect). Run
           # one network command up to four times, 10, 30 and 90 s apart. Each
-          # try is bounded: Git drops a transfer slower than 1 KiB/s for 60 s,
-          # and `timeout` ends a try that runs past the given seconds (this
-          # also ends a connect that hangs; Git's own limit there is 300 s). A retry
+          # try is bounded: Git drops a connection that moves no data for 120 s
+          # (server keepalives while a pack is prepared count as data), and
+          # `timeout` ends a try that runs past the given seconds, a hung
+          # connect included (Git's own connect limit is 300 s). A retry
           # repeats the exact command, so it asks for the same pinned commit or
           # locked file, and every identity check after it still runs. Only the
           # successful try's standard output is printed.
@@ -1400,7 +1401,7 @@ jobs:
             local waits=(10 30 90)
             while :; do
               status=0
-              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=60 \
+              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=120 \
                 timeout --kill-after=30 "$limit" "$@")" || status=$?
               if [ "$status" -eq 0 ]; then
                 if [ -n "$output" ]; then printf '%s\n' "$output"; fi
@@ -1409,10 +1410,10 @@ jobs:
               # A failed try's output goes to the log, not to the caller.
               if [ -n "$output" ]; then printf '%s\n' "$output" >&2; fi
               if [ "$try" -gt "${#waits[@]}" ]; then
-                echo "::error::Network command $1 failed $try times; last exit status $status." >&2
+                echo "::error::Network command '${*:1:4}' failed $try times; last exit status $status." >&2
                 return "$status"
               fi
-              echo "::warning::Network command $1 failed (try $try, exit status $status); trying again in ${waits[try - 1]} s." >&2
+              echo "::warning::Network command '${*:1:4}' failed (try $try, exit status $status); trying again in ${waits[try - 1]} s." >&2
               sleep "${waits[try - 1]}"
               try=$((try + 1))
             done
@@ -3967,10 +3968,10 @@ jobs:
       - name: Checkout rules repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         env:
-          # A stalled transfer fails its try instead of hanging; checkout
+          # A connection that moves no data for 120 s fails its try; checkout
           # retries a failed fetch itself.
-          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
-          GIT_HTTP_LOW_SPEED_TIME: "60"
+          GIT_HTTP_LOW_SPEED_LIMIT: "1"
+          GIT_HTTP_LOW_SPEED_TIME: "120"
         with:
           fetch-depth: 0
 
@@ -4299,10 +4300,10 @@ jobs:
       - name: Checkout axiom-encode
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         env:
-          # A stalled transfer fails its try instead of hanging; checkout
+          # A connection that moves no data for 120 s fails its try; checkout
           # retries a failed fetch itself.
-          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
-          GIT_HTTP_LOW_SPEED_TIME: "60"
+          GIT_HTTP_LOW_SPEED_LIMIT: "1"
+          GIT_HTTP_LOW_SPEED_TIME: "120"
         with:
           repository: TheAxiomFoundation/axiom-encode
           ref: ${{ needs.shards.outputs.verifier_encode_ref }}
@@ -4324,10 +4325,10 @@ jobs:
       - name: Checkout axiom-rules-engine
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         env:
-          # A stalled transfer fails its try instead of hanging; checkout
+          # A connection that moves no data for 120 s fails its try; checkout
           # retries a failed fetch itself.
-          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
-          GIT_HTTP_LOW_SPEED_TIME: "60"
+          GIT_HTTP_LOW_SPEED_LIMIT: "1"
+          GIT_HTTP_LOW_SPEED_TIME: "120"
         with:
           repository: TheAxiomFoundation/axiom-rules-engine
           ref: ${{ needs.shards.outputs.axiom_rules_engine_ref }}
@@ -4349,10 +4350,10 @@ jobs:
       - name: Checkout axiom-corpus
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         env:
-          # A stalled transfer fails its try instead of hanging; checkout
+          # A connection that moves no data for 120 s fails its try; checkout
           # retries a failed fetch itself.
-          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
-          GIT_HTTP_LOW_SPEED_TIME: "60"
+          GIT_HTTP_LOW_SPEED_LIMIT: "1"
+          GIT_HTTP_LOW_SPEED_TIME: "120"
         with:
           repository: TheAxiomFoundation/axiom-corpus
           ref: ${{ needs.shards.outputs.axiom_corpus_ref }}
@@ -4374,10 +4375,10 @@ jobs:
       - name: Checkout rulespec-us canonical targets
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         env:
-          # A stalled transfer fails its try instead of hanging; checkout
+          # A connection that moves no data for 120 s fails its try; checkout
           # retries a failed fetch itself.
-          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
-          GIT_HTTP_LOW_SPEED_TIME: "60"
+          GIT_HTTP_LOW_SPEED_LIMIT: "1"
+          GIT_HTTP_LOW_SPEED_TIME: "120"
         with:
           repository: TheAxiomFoundation/rulespec-us
           ref: ${{ needs.shards.outputs.rulespec_us_ref }}
@@ -4411,9 +4412,10 @@ jobs:
           # A github.com or package-index stall must not fail a validation leg
           # (rulespec-us run 50426749573: a fetch hung 300 s on connect). Run
           # one network command up to four times, 10, 30 and 90 s apart. Each
-          # try is bounded: Git drops a transfer slower than 1 KiB/s for 60 s,
-          # and `timeout` ends a try that runs past the given seconds (this
-          # also ends a connect that hangs; Git's own limit there is 300 s). A retry
+          # try is bounded: Git drops a connection that moves no data for 120 s
+          # (server keepalives while a pack is prepared count as data), and
+          # `timeout` ends a try that runs past the given seconds, a hung
+          # connect included (Git's own connect limit is 300 s). A retry
           # repeats the exact command, so it asks for the same pinned commit or
           # locked file, and every identity check after it still runs. Only the
           # successful try's standard output is printed.
@@ -4423,7 +4425,7 @@ jobs:
             local waits=(10 30 90)
             while :; do
               status=0
-              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=60 \
+              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=120 \
                 timeout --kill-after=30 "$limit" "$@")" || status=$?
               if [ "$status" -eq 0 ]; then
                 if [ -n "$output" ]; then printf '%s\n' "$output"; fi
@@ -4432,10 +4434,10 @@ jobs:
               # A failed try's output goes to the log, not to the caller.
               if [ -n "$output" ]; then printf '%s\n' "$output" >&2; fi
               if [ "$try" -gt "${#waits[@]}" ]; then
-                echo "::error::Network command $1 failed $try times; last exit status $status." >&2
+                echo "::error::Network command '${*:1:4}' failed $try times; last exit status $status." >&2
                 return "$status"
               fi
-              echo "::warning::Network command $1 failed (try $try, exit status $status); trying again in ${waits[try - 1]} s." >&2
+              echo "::warning::Network command '${*:1:4}' failed (try $try, exit status $status); trying again in ${waits[try - 1]} s." >&2
               sleep "${waits[try - 1]}"
               try=$((try + 1))
             done
@@ -4448,7 +4450,13 @@ jobs:
             }
             default_branch="$(axiom_network_retry 60 git -C "$repo" ls-remote --symref origin HEAD | sed -n 's#^ref: refs/heads/\([^[:space:]]*\)[[:space:]]*HEAD$#\1#p')"
             test -n "$default_branch" || { echo "Cannot resolve $repo default branch" >&2; return 1; }
-            axiom_network_retry 600 git -C "$repo" fetch --no-tags --unshallow origin "+refs/heads/$default_branch:refs/remotes/origin/$default_branch"
+            # The full depth, as --unshallow fetches, but a retry after a try
+            # that already completed the history does not fail; the check
+            # below keeps --unshallow's guarantee of a complete history.
+            axiom_network_retry 600 git -C "$repo" fetch --no-tags --depth=2147483647 origin "+refs/heads/$default_branch:refs/remotes/origin/$default_branch"
+            test "$(git -C "$repo" rev-parse --is-shallow-repository)" = false || {
+              echo "$repo history is still shallow after the fetch" >&2; return 1;
+            }
             git -C "$repo" merge-base --is-ancestor "$expected" "refs/remotes/origin/$default_branch" || {
               echo "$repo SHA $expected is not an ancestor of protected default branch $default_branch" >&2; return 1;
             }
@@ -4501,10 +4509,10 @@ jobs:
         if: ${{ needs.shards.outputs.axiom_compose_ref != '' }}
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         env:
-          # A stalled transfer fails its try instead of hanging; checkout
+          # A connection that moves no data for 120 s fails its try; checkout
           # retries a failed fetch itself.
-          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
-          GIT_HTTP_LOW_SPEED_TIME: "60"
+          GIT_HTTP_LOW_SPEED_LIMIT: "1"
+          GIT_HTTP_LOW_SPEED_TIME: "120"
         with:
           repository: TheAxiomFoundation/axiom-compose
           ref: ${{ needs.shards.outputs.axiom_compose_ref }}
@@ -4552,9 +4560,10 @@ jobs:
           # A github.com or package-index stall must not fail a validation leg
           # (rulespec-us run 50426749573: a fetch hung 300 s on connect). Run
           # one network command up to four times, 10, 30 and 90 s apart. Each
-          # try is bounded: Git drops a transfer slower than 1 KiB/s for 60 s,
-          # and `timeout` ends a try that runs past the given seconds (this
-          # also ends a connect that hangs; Git's own limit there is 300 s). A retry
+          # try is bounded: Git drops a connection that moves no data for 120 s
+          # (server keepalives while a pack is prepared count as data), and
+          # `timeout` ends a try that runs past the given seconds, a hung
+          # connect included (Git's own connect limit is 300 s). A retry
           # repeats the exact command, so it asks for the same pinned commit or
           # locked file, and every identity check after it still runs. Only the
           # successful try's standard output is printed.
@@ -4564,7 +4573,7 @@ jobs:
             local waits=(10 30 90)
             while :; do
               status=0
-              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=60 \
+              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=120 \
                 timeout --kill-after=30 "$limit" "$@")" || status=$?
               if [ "$status" -eq 0 ]; then
                 if [ -n "$output" ]; then printf '%s\n' "$output"; fi
@@ -4573,10 +4582,10 @@ jobs:
               # A failed try's output goes to the log, not to the caller.
               if [ -n "$output" ]; then printf '%s\n' "$output" >&2; fi
               if [ "$try" -gt "${#waits[@]}" ]; then
-                echo "::error::Network command $1 failed $try times; last exit status $status." >&2
+                echo "::error::Network command '${*:1:4}' failed $try times; last exit status $status." >&2
                 return "$status"
               fi
-              echo "::warning::Network command $1 failed (try $try, exit status $status); trying again in ${waits[try - 1]} s." >&2
+              echo "::warning::Network command '${*:1:4}' failed (try $try, exit status $status); trying again in ${waits[try - 1]} s." >&2
               sleep "${waits[try - 1]}"
               try=$((try + 1))
             done
@@ -4586,7 +4595,7 @@ jobs:
           test "$(git -C "$repo" rev-parse HEAD)" = "$AXIOM_COMPOSE_REF"
           test -z "$(git -C "$repo" status --porcelain)"
           test "$(git -C "$repo" remote get-url origin)" = "https://github.com/TheAxiomFoundation/axiom-compose"
-          axiom_network_retry 600 git -C "$repo" fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          axiom_network_retry 180 git -C "$repo" fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
           git -C "$repo" merge-base --is-ancestor "$AXIOM_COMPOSE_REF" refs/remotes/origin/main
 
       - name: Snapshot authenticated dependency sources
@@ -4756,8 +4765,8 @@ jobs:
       - name: Install Python dependencies
         shell: bash
         env:
-          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
-          GIT_HTTP_LOW_SPEED_TIME: "60"
+          GIT_HTTP_LOW_SPEED_LIMIT: "1"
+          GIT_HTTP_LOW_SPEED_TIME: "120"
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
@@ -5167,9 +5176,10 @@ jobs:
           # A github.com or package-index stall must not fail a validation leg
           # (rulespec-us run 50426749573: a fetch hung 300 s on connect). Run
           # one network command up to four times, 10, 30 and 90 s apart. Each
-          # try is bounded: Git drops a transfer slower than 1 KiB/s for 60 s,
-          # and `timeout` ends a try that runs past the given seconds (this
-          # also ends a connect that hangs; Git's own limit there is 300 s). A retry
+          # try is bounded: Git drops a connection that moves no data for 120 s
+          # (server keepalives while a pack is prepared count as data), and
+          # `timeout` ends a try that runs past the given seconds, a hung
+          # connect included (Git's own connect limit is 300 s). A retry
           # repeats the exact command, so it asks for the same pinned commit or
           # locked file, and every identity check after it still runs. Only the
           # successful try's standard output is printed.
@@ -5179,7 +5189,7 @@ jobs:
             local waits=(10 30 90)
             while :; do
               status=0
-              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=60 \
+              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=120 \
                 timeout --kill-after=30 "$limit" "$@")" || status=$?
               if [ "$status" -eq 0 ]; then
                 if [ -n "$output" ]; then printf '%s\n' "$output"; fi
@@ -5188,10 +5198,10 @@ jobs:
               # A failed try's output goes to the log, not to the caller.
               if [ -n "$output" ]; then printf '%s\n' "$output" >&2; fi
               if [ "$try" -gt "${#waits[@]}" ]; then
-                echo "::error::Network command $1 failed $try times; last exit status $status." >&2
+                echo "::error::Network command '${*:1:4}' failed $try times; last exit status $status." >&2
                 return "$status"
               fi
-              echo "::warning::Network command $1 failed (try $try, exit status $status); trying again in ${waits[try - 1]} s." >&2
+              echo "::warning::Network command '${*:1:4}' failed (try $try, exit status $status); trying again in ${waits[try - 1]} s." >&2
               sleep "${waits[try - 1]}"
               try=$((try + 1))
             done
@@ -5212,7 +5222,7 @@ jobs:
             exit 1
           fi
           default_branch="$(axiom_network_retry 60 git -C "${AXIOM_DEPENDENCY_ROOT}/axiom-corpus" ls-remote --symref origin HEAD | sed -n 's#^ref: refs/heads/\([^[:space:]]*\)[[:space:]]*HEAD$#\1#p')"
-          axiom_network_retry 600 git -C "${AXIOM_DEPENDENCY_ROOT}/axiom-corpus" fetch --no-tags origin \
+          axiom_network_retry 180 git -C "${AXIOM_DEPENDENCY_ROOT}/axiom-corpus" fetch --no-tags origin \
             "+refs/heads/$default_branch:refs/remotes/origin/$default_branch"
           git -C "${AXIOM_DEPENDENCY_ROOT}/axiom-corpus" merge-base --is-ancestor \
             "$release_commit" "refs/remotes/origin/$default_branch" || {
@@ -5531,8 +5541,8 @@ jobs:
       - name: Build protected axiom-compose runtime
         if: ${{ needs.shards.outputs.axiom_compose_ref != '' }}
         env:
-          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
-          GIT_HTTP_LOW_SPEED_TIME: "60"
+          GIT_HTTP_LOW_SPEED_LIMIT: "1"
+          GIT_HTTP_LOW_SPEED_TIME: "120"
           AXIOM_COMPOSE_REF: ${{ needs.shards.outputs.axiom_compose_ref }}
         run: |
           set -euo pipefail
@@ -6855,8 +6865,8 @@ jobs:
         shell: bash
         working-directory: ${{ runner.temp }}
         env:
-          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
-          GIT_HTTP_LOW_SPEED_TIME: "60"
+          GIT_HTTP_LOW_SPEED_LIMIT: "1"
+          GIT_HTTP_LOW_SPEED_TIME: "120"
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           DEPENDENCY_PINS_CHANGED: ${{ needs.shards.outputs.dependency_pins_changed }}
           BASE_ENCODER_REF: ${{ needs.shards.outputs.base_axiom_encode_ref }}
@@ -6878,9 +6888,10 @@ jobs:
           # A github.com or package-index stall must not fail a validation leg
           # (rulespec-us run 50426749573: a fetch hung 300 s on connect). Run
           # one network command up to four times, 10, 30 and 90 s apart. Each
-          # try is bounded: Git drops a transfer slower than 1 KiB/s for 60 s,
-          # and `timeout` ends a try that runs past the given seconds (this
-          # also ends a connect that hangs; Git's own limit there is 300 s). A retry
+          # try is bounded: Git drops a connection that moves no data for 120 s
+          # (server keepalives while a pack is prepared count as data), and
+          # `timeout` ends a try that runs past the given seconds, a hung
+          # connect included (Git's own connect limit is 300 s). A retry
           # repeats the exact command, so it asks for the same pinned commit or
           # locked file, and every identity check after it still runs. Only the
           # successful try's standard output is printed.
@@ -6890,7 +6901,7 @@ jobs:
             local waits=(10 30 90)
             while :; do
               status=0
-              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=60 \
+              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=120 \
                 timeout --kill-after=30 "$limit" "$@")" || status=$?
               if [ "$status" -eq 0 ]; then
                 if [ -n "$output" ]; then printf '%s\n' "$output"; fi
@@ -6899,10 +6910,10 @@ jobs:
               # A failed try's output goes to the log, not to the caller.
               if [ -n "$output" ]; then printf '%s\n' "$output" >&2; fi
               if [ "$try" -gt "${#waits[@]}" ]; then
-                echo "::error::Network command $1 failed $try times; last exit status $status." >&2
+                echo "::error::Network command '${*:1:4}' failed $try times; last exit status $status." >&2
                 return "$status"
               fi
-              echo "::warning::Network command $1 failed (try $try, exit status $status); trying again in ${waits[try - 1]} s." >&2
+              echo "::warning::Network command '${*:1:4}' failed (try $try, exit status $status); trying again in ${waits[try - 1]} s." >&2
               sleep "${waits[try - 1]}"
               try=$((try + 1))
             done
@@ -9224,10 +9235,10 @@ jobs:
         if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' && steps.validation_targets.outputs.mode != 'full-caller-inputs' }}
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         env:
-          # A stalled transfer fails its try instead of hanging; checkout
+          # A connection that moves no data for 120 s fails its try; checkout
           # retries a failed fetch itself.
-          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
-          GIT_HTTP_LOW_SPEED_TIME: "60"
+          GIT_HTTP_LOW_SPEED_LIMIT: "1"
+          GIT_HTTP_LOW_SPEED_TIME: "120"
         with:
           repository: TheAxiomFoundation/axiom-encode
           ref: ${{ needs.shards.outputs.verifier_encode_ref }}
@@ -9269,9 +9280,10 @@ jobs:
           # A github.com or package-index stall must not fail a validation leg
           # (rulespec-us run 50426749573: a fetch hung 300 s on connect). Run
           # one network command up to four times, 10, 30 and 90 s apart. Each
-          # try is bounded: Git drops a transfer slower than 1 KiB/s for 60 s,
-          # and `timeout` ends a try that runs past the given seconds (this
-          # also ends a connect that hangs; Git's own limit there is 300 s). A retry
+          # try is bounded: Git drops a connection that moves no data for 120 s
+          # (server keepalives while a pack is prepared count as data), and
+          # `timeout` ends a try that runs past the given seconds, a hung
+          # connect included (Git's own connect limit is 300 s). A retry
           # repeats the exact command, so it asks for the same pinned commit or
           # locked file, and every identity check after it still runs. Only the
           # successful try's standard output is printed.
@@ -9281,7 +9293,7 @@ jobs:
             local waits=(10 30 90)
             while :; do
               status=0
-              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=60 \
+              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=120 \
                 timeout --kill-after=30 "$limit" "$@")" || status=$?
               if [ "$status" -eq 0 ]; then
                 if [ -n "$output" ]; then printf '%s\n' "$output"; fi
@@ -9290,10 +9302,10 @@ jobs:
               # A failed try's output goes to the log, not to the caller.
               if [ -n "$output" ]; then printf '%s\n' "$output" >&2; fi
               if [ "$try" -gt "${#waits[@]}" ]; then
-                echo "::error::Network command $1 failed $try times; last exit status $status." >&2
+                echo "::error::Network command '${*:1:4}' failed $try times; last exit status $status." >&2
                 return "$status"
               fi
-              echo "::warning::Network command $1 failed (try $try, exit status $status); trying again in ${waits[try - 1]} s." >&2
+              echo "::warning::Network command '${*:1:4}' failed (try $try, exit status $status); trying again in ${waits[try - 1]} s." >&2
               sleep "${waits[try - 1]}"
               try=$((try + 1))
             done
@@ -9337,7 +9349,7 @@ jobs:
             oracles_commit="${BASH_REMATCH[3]}"
             oracles_mirror="$(mktemp -d "$RUNNER_TEMP/axiom-oracles-mirror.XXXXXXXX")"
             git init --quiet --bare "$oracles_mirror"
-            axiom_network_retry 600 git -C "$oracles_mirror" fetch --no-tags "$oracles_url" "$oracles_commit"
+            axiom_network_retry 180 git -C "$oracles_mirror" fetch --no-tags "$oracles_url" "$oracles_commit"
             test "$(git -C "$oracles_mirror" rev-parse --verify 'FETCH_HEAD^{commit}')" = "$oracles_commit"
             git -C "$oracles_mirror" update-ref refs/heads/main "$oracles_commit"
             git -C "$oracles_mirror" symbolic-ref HEAD refs/heads/main

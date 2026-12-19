@@ -151,7 +151,8 @@ class DependencyStepTests(unittest.TestCase):
 
     NAMES = ("axiom-encode", "axiom-rules-engine", "axiom-corpus", "rulespec-us")
 
-    def run_step(self, *, fail_fetches: int, wrong: str | None = None, ls_remote_down: bool = False):
+    def run_step(self, *, fail_fetches: int, wrong: str | None = None, ls_remote_down: bool = False,
+                 fail_after_fetch: bool = False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             dependencies = root / "dependencies"
@@ -188,6 +189,7 @@ class DependencyStepTests(unittest.TestCase):
                   if [ "$arg" = fetch ]; then
                     n=$(( $(cat "{counter}") + 1 )); echo "$n" > "{counter}"
                     if [ "$n" -le {fail_fetches} ]; then
+                      if [ "{int(fail_after_fetch)}" = 1 ]; then "{real_git}" "$@" || exit 1; fi
                       echo "fatal: unable to access: Connection timed out after 300013 ms" >&2; exit 128
                     fi
                     break
@@ -205,6 +207,14 @@ class DependencyStepTests(unittest.TestCase):
 
     def test_one_failed_fetch_is_retried_and_every_checkout_is_authenticated(self):
         result, fetches, waits, shallow = self.run_step(fail_fetches=1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((fetches, waits), (5, ["10"]))
+        self.assertEqual(shallow, ["false"] * 4)
+
+    def test_a_retry_after_a_try_that_completed_the_history_passes(self):
+        # The first fetch completes the history and then reports a failure;
+        # --unshallow would refuse the retry ("complete repository").
+        result, fetches, waits, shallow = self.run_step(fail_fetches=1, fail_after_fetch=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((fetches, waits), (5, ["10"]))
         self.assertEqual(shallow, ["false"] * 4)
@@ -239,15 +249,20 @@ class OraclesMirrorTests(unittest.TestCase):
         start = run.index("# oracles-mirror-start\n")
         return textwrap.dedent(run[start:run.index("# oracles-mirror-end\n", start)])
 
-    def run_block(self, *, pin: str | None = None, fail_fetches: int = 0, url_suffix: str = ""):
+    def run_block(self, *, pin: str | None = None, fail_fetches: int = 0, url_suffix: str = "",
+                  serve_filter: bool = False):
         directory = tempfile.TemporaryDirectory()
         root = Path(directory.name)
         work = root / "oracles-work"
         git("init", "-q", str(work))
         (work / "pkg").mkdir()
-        (work / "pkg" / "bridge.py").write_text("MAPPINGS = {}\n")
+        (work / "pkg" / "old.py").write_text("HISTORY_ONLY = 1\n")
         git("add", ".", cwd=work)
-        git("commit", "-qm", "oracles", cwd=work)
+        git("commit", "-qm", "oracles 1", cwd=work)
+        (work / "pkg" / "old.py").unlink()
+        (work / "pkg" / "bridge.py").write_text("MAPPINGS = {}\n")
+        git("add", "-A", ".", cwd=work)
+        git("commit", "-qm", "oracles 2", cwd=work)
         commit = git("rev-parse", "HEAD", cwd=work)
         origin = root / "axiom-oracles.git"
         git("clone", "-q", "--bare", str(work), str(origin))
@@ -280,8 +295,11 @@ class OraclesMirrorTests(unittest.TestCase):
         spec = (f"axiom-oracles @ git+https://github.com/TheAxiomFoundation/axiom-oracles{url_suffix}"
                 f"@{pin or commit}")
         probe = root / "probe"
+        block = self.mirror_block()
+        if serve_filter:  # known-bad: a mirror that honours the clone's filter
+            block = block.replace("config uploadpack.allowFilter false", "config uploadpack.allowFilter true")
         shell = (SLEEP_STUB + retry_function(step("validate", "Authenticate dependency commits")["run"])
-                 + f"oracles_spec='{spec}'\n" + self.mirror_block()
+                 + f"oracles_spec='{spec}'\n" + block
                  # As pip does: a partial clone of the same URL, then the pinned checkout.
                  + f'"{real_git}" clone --quiet --filter=blob:none '
                  + f'"https://github.com/TheAxiomFoundation/axiom-oracles{url_suffix}" "{probe}"\n'
@@ -303,12 +321,24 @@ class OraclesMirrorTests(unittest.TestCase):
                     self.assertEqual((root / "sleeps").read_text().split(), ["10"])
                     self.assertEqual(git("-C", str(probe), "rev-parse", "HEAD"), commit)
                     self.assertEqual((probe / "pkg" / "bridge.py").read_text(), "MAPPINGS = {}\n")
-                    missing = subprocess.run(
-                        ["git", "-C", str(probe), "rev-list", "--objects", "--missing=print", "HEAD"],
-                        capture_output=True, text=True, check=True).stdout
-                    self.assertNotIn("\n?", "\n" + missing)
+                    self.assertEqual(self.missing_objects(probe), [])
                     mirror = next((root / "runner").glob("axiom-oracles-mirror.*"))
                     self.assertEqual(git("-C", str(mirror), "rev-parse", "refs/heads/main"), commit)
+
+    @staticmethod
+    def missing_objects(probe: Path) -> list[str]:
+        listing = subprocess.run(
+            ["git", "-C", str(probe), "rev-list", "--objects", "--missing=print", "--all"],
+            capture_output=True, text=True, check=True, env={**os.environ, **GIT_ENV}).stdout
+        return [line for line in listing.splitlines() if line.startswith("?")]
+
+    def test_a_mirror_that_serves_the_filter_leaves_a_lazy_fetch(self):
+        # Known-bad: without `uploadpack.allowFilter false` the clone is partial,
+        # so the history-only blob would be fetched later from a remote.
+        directory, _, result, _, probe, _ = self.run_block(serve_filter=True)
+        with directory:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotEqual(self.missing_objects(probe), [])
 
     def test_a_pin_the_remote_lacks_fails(self):
         directory, root, result, _, _, fetches = self.run_block(pin=ORACLE_PIN)
@@ -344,8 +374,8 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(set(copies), RETRY_STEPS)
         self.assertEqual(len(set(copies.values())), 1)
         function = next(iter(copies.values()))
-        for fragment in ("local waits=(10 30 90)", "GIT_HTTP_LOW_SPEED_LIMIT=1024",
-                         "GIT_HTTP_LOW_SPEED_TIME=60", 'timeout --kill-after=30 "$limit" "$@"'):
+        for fragment in ("local waits=(10 30 90)", "GIT_HTTP_LOW_SPEED_LIMIT=1 ",
+                         "GIT_HTTP_LOW_SPEED_TIME=120 ", 'timeout --kill-after=30 "$limit" "$@"'):
             self.assertIn(fragment, function)
 
     def test_every_leg_network_command_runs_through_the_retry(self):
@@ -371,15 +401,15 @@ class CoverageTests(unittest.TestCase):
     def test_every_locked_install_step_bounds_a_stalled_git_transfer(self):
         for name in INSTALL_STEPS:
             env = step("validate", name).get("env", {})
-            self.assertEqual(env.get("GIT_HTTP_LOW_SPEED_LIMIT"), "1024", name)
-            self.assertEqual(env.get("GIT_HTTP_LOW_SPEED_TIME"), "60", name)
+            self.assertEqual(env.get("GIT_HTTP_LOW_SPEED_LIMIT"), "1", name)
+            self.assertEqual(env.get("GIT_HTTP_LOW_SPEED_TIME"), "120", name)
 
     def test_every_leg_checkout_has_a_low_speed_bound(self):
         checkouts = [s for s in JOBS["validate"]["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
         self.assertEqual(len(checkouts), 7)
         for item in checkouts:
-            self.assertEqual(item.get("env", {}).get("GIT_HTTP_LOW_SPEED_LIMIT"), "1024", item["name"])
-            self.assertEqual(item.get("env", {}).get("GIT_HTTP_LOW_SPEED_TIME"), "60", item["name"])
+            self.assertEqual(item.get("env", {}).get("GIT_HTTP_LOW_SPEED_LIMIT"), "1", item["name"])
+            self.assertEqual(item.get("env", {}).get("GIT_HTTP_LOW_SPEED_TIME"), "120", item["name"])
             self.assertNotIn("filter", item.get("with", {}), item["name"])
 
     def test_pins_and_identity_checks_are_unchanged(self):
