@@ -68,6 +68,16 @@ on:
         required: false
         type: number
         default: 1
+      lean-leg-setup:
+        description: >-
+          Shorten each validation leg's setup without removing a check: the
+          runner disk cleanup (the same paths) runs in the background instead
+          of holding the leg for about two minutes. The runner starts with
+          about 86 GB free; the cleanup only frees more. Its log and the free
+          space are printed before the waiver audit.
+        required: false
+        type: boolean
+        default: false
       companion-test-workers:
         description: >-
           Number of companion-test processes to run concurrently inside each
@@ -4083,9 +4093,20 @@ jobs:
       # mid-job with "No space left on device" (and no usable step logs).
       - name: Free runner disk space
         shell: bash
+        env:
+          LEAN_LEG_SETUP: ${{ inputs.lean-leg-setup }}
         run: |
           set -euo pipefail
           echo "Disk before cleanup:" && df -h /
+          if [ "$LEAN_LEG_SETUP" = true ]; then
+            # The same cleanup, detached: it frees the space while the next
+            # steps run, instead of holding the leg (about 2 minutes).
+            nohup sudo bash -c 'rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+              /usr/local/.ghcup /opt/hostedtoolcache/CodeQL; docker image prune --all --force > /dev/null; echo "cleanup finished"' \
+              > "$RUNNER_TEMP/background-disk-cleanup.log" 2>&1 < /dev/null &
+            echo "Disk cleanup continues in the background."
+            exit 0
+          fi
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
             /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
           sudo docker image prune --all --force >/dev/null 2>&1 || true
@@ -5778,6 +5799,19 @@ jobs:
           if [ "$(basename "$GITHUB_WORKSPACE")" != "rulespec-us" ]; then
             ln -sfn "${AXIOM_DEPENDENCY_ROOT}/rulespec-us" "$GITHUB_WORKSPACE/../rulespec-us"
           fi
+
+      - name: Report the background disk cleanup
+        # Also after a failed step (a full disk is where this report matters).
+        # It only prints, so it cannot change an outcome.
+        if: ${{ !cancelled() && inputs.lean-leg-setup }}
+        shell: bash
+        run: |
+          # Report only: a full disk fails the step that hits it either way.
+          log="$RUNNER_TEMP/background-disk-cleanup.log"
+          tail -n 20 "$log" || true
+          grep -qx "cleanup finished" "$log" 2>/dev/null \
+            || echo "::notice::The background disk cleanup has not finished yet."
+          df -h /
 
       - name: Reject obsolete generated files
         if: ${{ matrix.shard == needs.shards.outputs.first }}

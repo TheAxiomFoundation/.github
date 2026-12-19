@@ -29,6 +29,8 @@ jobs:
         run: python scripts/test_leg_start_order.py
       - name: Test the companion test chunks
         run: python scripts/test_companion_test_chunks.py
+      - name: Test the lean leg setup
+        run: python scripts/test_lean_leg_setup.py
       - name: Test the changed-jurisdiction legs of a pull request
         run: python scripts/test_changed_legs.py
       - name: Test the change closure validated first
