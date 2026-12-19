@@ -121,6 +121,51 @@ class Closure(unittest.TestCase):
                 paths, _ = closure(base, {'us/statutes/7/2024/e.yaml': PLAIN})
                 self.assertEqual('us/statutes/7/2015/b/1.yaml' in paths, expected)
 
+    def test_placeholder_identifiers_without_section_text_are_cited(self):
+        # The validator's exception and semantic placeholder forms need an
+        # identifier with "section_<N>", not the words "section N".
+        exception = ('format: rulespec/v1\nsource: |\n  except as provided in sections 2014 and 2024\n'
+                     'rules:\n- name: a\n  formula: section_2024_exception\n')
+        semantic = ('format: rulespec/v1\nsource: |\n  the amount under 7 U.S.C. 2024(e)\n'
+                    'rules:\n- name: b\n  formula: amount_under_section_2024_e\n')
+        base = {'us/statutes/7/2015/b/1.yaml': exception, 'us/statutes/7/2015/b/2.yaml': semantic,
+                'us/statutes/7/2015/b/3.yaml': PLAIN.replace('nothing cited here', 'section_20245_value')}
+        paths, _ = closure(base, {'us/statutes/7/2024/e.yaml': PLAIN})
+        self.assertEqual(paths, ['us/statutes/7/2015/b/1.yaml', 'us/statutes/7/2015/b/2.yaml',
+                                 'us/statutes/7/2024/e.yaml'])
+
+    def test_a_nested_added_module_selects_its_whole_section(self):
+        # Adding 7/2024/e/1.yaml creates the directory 7/2024/e/, which a
+        # subsection placeholder probe of 7/2024/a.yaml can see.
+        base = {'us/statutes/7/2024/a.yaml': PLAIN, 'us/statutes/7/2024.yaml': PLAIN,
+                'us/statutes/7/2025/a.yaml': PLAIN}
+        paths, _ = closure(base, {'us/statutes/7/2024/e/1.yaml': PLAIN})
+        self.assertEqual(paths, ['us/statutes/7/2024.yaml', 'us/statutes/7/2024/a.yaml',
+                                 'us/statutes/7/2024/e/1.yaml'])
+
+    def test_only_canonical_content_roots_are_selected(self):
+        # The full selection under validate-roots "auto" validates only
+        # <root>/statutes|regulations|policies|legislation; the early step
+        # must not refuse a module that the full step never validates.
+        base = {'us-mo/manual/dss/block-1.yaml': 'imports:\n  - us-mo:policies/a\n',
+                'us-mo/programs/snap.yaml': 'imports:\n  - us-mo:policies/a\n',
+                'us-mo/policies/a.yaml': PLAIN, 'us-mo/policies/b.yaml': 'imports:\n  - us-mo:policies/a\n'}
+        paths, _ = closure(base, {'us-mo/policies/a.yaml': PLAIN + '# edited\n'}, roots='us-mo')
+        self.assertEqual(paths, ['us-mo/policies/a.yaml', 'us-mo/policies/b.yaml'])
+
+    def test_importers_of_a_deleted_module_are_selected(self):
+        base = {'us/statutes/7/2014/e.yaml': PLAIN,
+                'us/statutes/7/2015/d.yaml': 'imports:\n  - us:statutes/7/2014/e#x\n'}
+        paths, _ = closure(base, {'us/statutes/7/2014/e.yaml': None})
+        self.assertIn('us/statutes/7/2015/d.yaml', paths)
+        self.assertNotIn('us/statutes/7/2014/e.yaml', paths)
+
+    def test_a_reference_with_a_longer_root_name(self):
+        base = {'us-ny-nyc/policies/a.yaml': PLAIN,
+                'us-ny-nyc/policies/b.yaml': 'imports:\n  - us-ny-nyc:policies/a#x\n'}
+        paths, _ = closure(base, {'us-ny-nyc/policies/a.yaml': PLAIN + '# edited\n'}, roots='us-ny-nyc')
+        self.assertEqual(paths, ['us-ny-nyc/policies/a.yaml', 'us-ny-nyc/policies/b.yaml'])
+
     def test_importers_are_selected_transitively(self):
         base = {
             'us/statutes/7/2014/e.yaml': PLAIN,
@@ -166,6 +211,7 @@ class Closure(unittest.TestCase):
             ('no root', dict(changes=change, roots=''), 'no plain leg root'),
             ('a path root', dict(changes=change, roots='us/statutes'), 'no plain leg root'),
             ('over the limit', dict(changes=change, env={'CLOSURE_LIMIT': '1'}), 'more than 1'),
+            ('over the byte limit', dict(changes=change, env={'CLOSURE_BYTE_LIMIT': '10'}), 'bytes, more than 10'),
         ):
             with self.subTest(name=name):
                 paths, stderr = closure(base, **kwargs)

@@ -137,8 +137,12 @@ on:
           its complete "Validate RuleSpec YAML" selection afterwards. The
           closure is a fail-early selection, not a proof that no other
           module changes outcome; the complete merge group run stays that
-          proof. Above 400 modules, or on any doubt, the step validates
-          nothing.
+          proof. It keeps only modules of a canonical content root, as
+          the full selection under validate-roots "auto" does. Above 200
+          modules or 2 MB, or on any doubt, the step validates nothing. On a
+          pull request it can fail for an existing module that the change
+          did not touch (an importer, a neighbour, a citing module), as the
+          merge group would.
         required: false
         type: boolean
         default: false
@@ -5890,7 +5894,9 @@ jobs:
         # same validator, roots, corpus and skip list.
         if: ${{ inputs.change-closure-first && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
         shell: bash
-        timeout-minutes: 30
+        # At most 200 modules and 2 MB (see the program): at the measured
+        # 10-20 s per module and worker, at most about 17 minutes on 4 workers.
+        timeout-minutes: 45
         env:
           AXIOM_COMPOSE_REF: ${{ needs.shards.outputs.axiom_compose_ref }}
           CLOSURE_ROOTS: ${{ steps.resolve_roots.outputs.roots }}
@@ -5922,12 +5928,19 @@ jobs:
           # outcome can depend on which modules exist: the modules that cite a section
           # that the change adds or removes, and the modules beside an added or removed
           # one. It decides only what is validated EARLY; the leg still validates its
-          # full selection afterwards. Prints one repository path per line.
+          # full selection afterwards. Like the full selection under validate-roots
+          # "auto", it keeps only modules of a canonical content root
+          # (<root>/statutes|regulations|policies|legislation/...). Prints one
+          # repository path per line.
           SHA = re.compile(r"[0-9a-f]{40}")
           # Any reference "<jurisdiction>:<path>" in a module's text (imports, relation
           # targets and the like) counts as a dependency: more than the engine reads.
-          REFERENCE = re.compile(r"(?<![A-Za-z0-9_-])(?P<root>[a-z]{2}(?:-[a-z]{2})?):(?P<path>[A-Za-z0-9_][A-Za-z0-9_./:-]*)")
-          LIMIT = int(os.environ.get("CLOSURE_LIMIT", "400"))
+          REFERENCE = re.compile(r"(?<![A-Za-z0-9_-])(?P<root>[a-z]{2}(?:-[a-z0-9_]+)*):(?P<path>[A-Za-z0-9_][A-Za-z0-9_./:-]*)")
+          CANONICAL = ("statutes", "regulations", "policies", "legislation")
+          # Bounds so the early step stays short (about 10-20 s per module and worker):
+          # a larger closure validates nothing early; the full step validates it.
+          LIMIT = int(os.environ.get("CLOSURE_LIMIT", "200"))
+          BYTE_LIMIT = int(os.environ.get("CLOSURE_BYTE_LIMIT", "2000000"))
 
 
           def stop(reason):
@@ -5979,7 +5992,8 @@ jobs:
               present = set(modules)
 
               def in_leg(path):
-                  return path.split("/")[0] in roots
+                  parts = path.split("/")
+                  return len(parts) >= 3 and parts[0] in roots and parts[1] in CANONICAL
 
               texts = {}
 
@@ -6018,16 +6032,33 @@ jobs:
                       index = parts.index("statutes")
                       if len(parts) > index + 2:
                           section = parts[index + 2]
-                          cite = re.compile(rf"\bsection\s+{re.escape(section)}(?![A-Za-z0-9])", re.IGNORECASE)
+                          # The validator's placeholder checks need an identifier with
+                          # "section_<N>" (exception and semantic forms need no
+                          # "section N" text), so either form selects the module.
+                          cite = re.compile(
+                              rf"(?:\bsection\s+|section_){re.escape(section)}(?![A-Za-z0-9])", re.IGNORECASE,
+                          )
                           for module in modules:
                               if module.split("/")[0] == root and in_leg(module) and cite.search(text(module)):
                                   selected.add(module)
-                  directory = "/".join(parts[:-1]) + "/"
+                  # Neighbours: the whole section directory (and the section file) of a
+                  # statute, because an added nested file also creates directories that
+                  # an existence probe of a subsection placeholder can see; otherwise
+                  # the module's own directory.
+                  if "statutes" in parts and len(parts) > parts.index("statutes") + 3:
+                      section_parts = parts[: parts.index("statutes") + 3]
+                  else:
+                      section_parts = parts[:-1]
+                  directory = "/".join(section_parts) + "/"
+                  section_file = "/".join(section_parts) + ".yaml"
                   for module in modules:
-                      if in_leg(module) and module.startswith(directory):
+                      if in_leg(module) and (module.startswith(directory) or module == section_file):
                           selected.add(module)
               if len(selected) > LIMIT:
                   stop(f"{len(selected)} modules, more than {LIMIT}; the full step validates them")
+              size = sum(os.path.getsize(path) for path in selected if os.path.isfile(path))
+              if size > BYTE_LIMIT:
+                  stop(f"{size} bytes, more than {BYTE_LIMIT}; the full step validates them")
               for path in sorted(selected):
                   print(path)
               print(f"change-closure: {len(selected)} modules", file=sys.stderr)
