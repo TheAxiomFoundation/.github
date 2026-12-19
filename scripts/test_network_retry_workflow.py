@@ -141,8 +141,10 @@ class RetryFunctionTests(unittest.TestCase):
             '[ "$n" -gt FAIL_FIRST ] || { trap "" TERM; /bin/sleep 90; }', limit="1", fail_first=1)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((tries, waits), (2, ["10"]))
-        # Killed 30 s after the bound (exit 137), not left to finish its 90 s.
-        self.assertIn("exit status 137", result.stderr)
+        # Killed 30 s after the bound, not left to finish its 90 s. The status
+        # is 137 when timeout dies with its process group, 124 when it reports
+        # the timeout itself; the elapsed time is what proves the kill.
+        self.assertRegex(result.stderr, r"exit status (124|137)\b")
         self.assertLess(time.monotonic() - started, 60)
 
     def test_a_failed_try_output_goes_to_the_log(self):
