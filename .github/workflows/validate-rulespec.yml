@@ -129,6 +129,38 @@ on:
         required: false
         type: boolean
         default: false
+      change-closure-first:
+        description: >-
+          Opt in to an early validation step on pull requests and merge
+          groups. Before the waiver audit, each leg validates the change
+          closure of its roots: the modules that the change adds or edits,
+          every module that references one of them (transitively, over the
+          whole repository, by any "<jurisdiction>:<path>" text), and the
+          modules that cite a section ("section N") the change adds or
+          removes or sit in the directory of an added or removed module.
+          It adds a check and removes none: the leg still runs the audit and
+          its complete "Validate RuleSpec YAML" selection afterwards. The
+          closure is a fail-early selection, not a proof that no other
+          module changes outcome; the complete merge group run stays that
+          proof. It filters like the full selection: never a program spec,
+          and under validate-roots "auto" only modules of a canonical
+          content root. Above 200
+          modules or 2 MB, or on any doubt, the step validates nothing. On a
+          pull request it can fail for an existing module that the change
+          did not touch (an importer, a neighbour, a citing module), as the
+          merge group would.
+        required: false
+        type: boolean
+        default: false
+      fail-fast-merge-group:
+        description: >-
+          Opt in to stop the other legs of a merge group run at its first
+          failed leg (GitHub Actions fail-fast), so the merge queue removes a
+          failing entry when the failure happens. Only merge groups; their
+          entry fails either way.
+        required: false
+        type: boolean
+        default: false
       import-aware-selection:
         description: >-
           Opt in to PR jurisdiction selection using base and head module
@@ -4032,7 +4064,11 @@ jobs:
     # The limit is the waiver ratchet step's 210 minutes plus setup.
     timeout-minutes: 240
     strategy:
-      fail-fast: false
+      # Opt-in (fail-fast-merge-group): a merge group stops its other legs at
+      # the first failed leg, so the queue drops the entry within minutes of
+      # the failure instead of after the slowest leg. Pull requests, pushes
+      # and schedules always run every leg to the end.
+      fail-fast: ${{ inputs.fail-fast-merge-group && github.event_name == 'merge_group' }}
       # The org plan runs at most 60 hosted jobs at once, and rulespec-us
       # fans out 52 legs (rulespec-uk 101). Cap one run at a third of the
       # pool so two concurrent runs still leave room for every other repo.
@@ -5929,6 +5965,310 @@ jobs:
             printf '%s\n' "${disallowed[@]}" >&2
             exit 1
           fi
+
+      - name: Validate the change closure first
+        # Opt-in (change-closure-first). On a pull request or a merge group,
+        # validate first, before the long waiver audit, the modules whose
+        # outcome the change can alter: the leg's added and edited modules,
+        # their importers (transitively), and the modules that cite a
+        # section the change adds or removes or sit beside an added or
+        # removed module. Today's failure kind (a new module makes an
+        # existing module's cross-reference placeholder refuse) then fails
+        # this leg within minutes instead of after the audit. It only adds
+        # an earlier check: the leg still runs the audit and validates its
+        # complete selection in "Validate RuleSpec YAML" below, with the
+        # same validator, roots, corpus and skip list.
+        if: ${{ inputs.change-closure-first && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
+        shell: bash
+        # At most 200 modules and 2 MB (see the program): at the measured
+        # 10-20 s per module and worker, at most about 17 minutes on 4 workers.
+        timeout-minutes: 45
+        env:
+          AXIOM_COMPOSE_REF: ${{ needs.shards.outputs.axiom_compose_ref }}
+          CLOSURE_ROOTS: ${{ steps.resolve_roots.outputs.roots }}
+          CLOSURE_ROOTS_MODE: ${{ needs.shards.outputs.caller-roots-mode }}
+          CLOSURE_BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          CLOSURE_HEAD_SHA: ${{ github.sha }}
+          VALIDATION_WORKERS: ${{ inputs.validation-workers }}
+          AXIOM_RULESPEC_REPO_ROOTS: ${{ github.workspace }}:${{ env.AXIOM_DEPENDENCY_ROOT }}/rulespec-us
+          AXIOM_CORPUS_ARTIFACT_ROOT: ${{ github.workspace }}/data/corpus
+          AXIOM_CORPUS_REPO: ${{ env.AXIOM_DEPENDENCY_ROOT }}/axiom-corpus
+        run: |
+          set -euo pipefail
+          unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
+          python -I /opt/axiom-dependency-integrity/check.py verify
+
+          closure_list="$RUNNER_TEMP/change-closure.txt"
+          # The program prints nothing when it finds no closure (no module
+          # changed, more modules than its limit, any doubt): this step then
+          # validates nothing and the full step below does all the work.
+          python3 -I > "$closure_list" <<'CLOSURE' || : > "$closure_list"
+          # change-closure-program-start
+          import os
+          import re
+          import subprocess
+          import sys
+
+          # The change closure of one validation leg: the RuleSpec modules of the leg's
+          # roots that the change adds or edits, every module that imports one of them
+          # (transitively, over the whole repository), and every existing module whose
+          # outcome can depend on which modules exist: the modules that cite a section
+          # that the change adds or removes, and the modules beside an added or removed
+          # one. It decides only what is validated EARLY; the leg still validates its
+          # full selection afterwards. Like the full selection under validate-roots
+          # "auto", it keeps only modules of a canonical content root
+          # (<root>/statutes|regulations|policies|legislation/...). Prints one
+          # repository path per line.
+          SHA = re.compile(r"[0-9a-f]{40}")
+          # Any reference "<jurisdiction>:<path>" in a module's text (imports, relation
+          # targets and the like) counts as a dependency: more than the engine reads.
+          REFERENCE = re.compile(r"(?<![A-Za-z0-9_-])(?P<root>[a-z]{2}(?:-[a-z0-9_]+)*):(?P<path>[A-Za-z0-9_][A-Za-z0-9_./:-]*)")
+          CANONICAL = ("statutes", "regulations", "policies", "legislation")
+          PROGRAM_SPEC = re.compile(r"^([a-z]{2}(-[a-z0-9_]+)*/)?programs/")
+          ROOTS_MODE = os.environ.get("CLOSURE_ROOTS_MODE", "")
+          # Bounds so the early step stays short (about 10-20 s per module and worker):
+          # a larger closure validates nothing early; the full step validates it.
+          LIMIT = int(os.environ.get("CLOSURE_LIMIT", "200"))
+          BYTE_LIMIT = int(os.environ.get("CLOSURE_BYTE_LIMIT", "2000000"))
+
+
+          def stop(reason):
+              print(f"change-closure: none ({reason})", file=sys.stderr)
+              raise SystemExit(0)
+
+
+          def git(*args):
+              result = subprocess.run(["git", *args], capture_output=True)
+              if result.returncode != 0:
+                  stop("git " + args[0] + " failed")
+              return result.stdout
+
+
+          def is_module(path):
+              return path.endswith(".yaml") and not path.endswith(".test.yaml")
+
+
+          def main():
+              base = os.environ.get("CLOSURE_BASE_SHA", "")
+              head = os.environ.get("CLOSURE_HEAD_SHA", "")
+              roots = os.environ.get("CLOSURE_ROOTS", "").split()
+              if SHA.fullmatch(base) is None or SHA.fullmatch(head) is None:
+                  stop("the base and the head are not exact commits")
+              if not roots or any("/" in root or root in ("", ".", "..") for root in roots):
+                  stop("no plain leg root")
+              fields = git("diff", "--name-status", "-z", "--no-renames", base, head).split(b"\0")
+              if fields and fields[-1] == b"":
+                  fields.pop()
+              if len(fields) % 2:
+                  stop("the diff has an unknown form")
+              changed, appeared = set(), set()
+              for status, raw in zip(fields[0::2], fields[1::2]):
+                  path = raw.decode("utf-8", "surrogateescape")
+                  if path.endswith(".test.yaml"):
+                      path = path[: -len(".test.yaml")] + ".yaml"
+                  if not is_module(path):
+                      continue
+                  changed.add(path)
+                  if status in (b"A", b"D"):
+                      appeared.add(path)
+              if not changed:
+                  stop("no module changed")
+              listing = git("ls-tree", "-r", "-z", "--name-only", head).split(b"\0")
+              modules = sorted(
+                  path for path in (item.decode("utf-8", "surrogateescape") for item in listing if item)
+                  if is_module(path) and not path.startswith(".")
+              )
+              present = set(modules)
+
+              def in_leg(path):
+                  # The filter of the full selection (add_rulespec_target): never a
+                  # program spec; under validate-roots "auto" only modules of a
+                  # canonical content root of the jurisdiction.
+                  parts = path.split("/")
+                  if parts[0] not in roots or PROGRAM_SPEC.match(path):
+                      return False
+                  if ROOTS_MODE != "auto":
+                      return True
+                  return len(parts) >= 3 and parts[1] in CANONICAL
+
+              texts = {}
+
+              def text(path):
+                  if path not in texts:
+                      try:
+                          with open(path, encoding="utf-8", errors="replace") as handle:
+                              texts[path] = handle.read()
+                      except OSError:
+                          texts[path] = ""
+                  return texts[path]
+
+              # Reverse reference graph over every module of the head.
+              importers = {}
+              for module in modules:
+                  for reference in REFERENCE.finditer(text(module)):
+                      target = f"{reference.group('root')}/{reference.group('path').rstrip('.:/')}.yaml"
+                      if target != module:
+                          importers.setdefault(target, set()).add(module)
+              selected = {path for path in changed if path in present and in_leg(path)}
+              queue = list(changed)
+              seen = set(queue)
+              while queue:
+                  target = queue.pop()
+                  for importer in importers.get(target, ()):
+                      if importer not in seen:
+                          seen.add(importer)
+                          queue.append(importer)
+                          if in_leg(importer):
+                              selected.add(importer)
+
+              def check_limit():
+                  if len(selected) > LIMIT:
+                      stop(f"{len(selected)} modules, more than {LIMIT}; the full step validates them")
+
+              check_limit()
+              # Existence-dependent outcomes: cited sections and neighbours.
+              for path in appeared:
+                  parts = path[: -len(".yaml")].split("/")
+                  root = parts[0]
+                  if "statutes" in parts:
+                      index = parts.index("statutes")
+                      if len(parts) > index + 2:
+                          section = parts[index + 2]
+                          # The validator's placeholder checks need an identifier with
+                          # "section_<N>" (exception and semantic forms need no
+                          # "section N" text), so either form selects the module.
+                          cite = re.compile(
+                              rf"(?:\bsection\s+|section_){re.escape(section)}(?![A-Za-z0-9])", re.IGNORECASE,
+                          )
+                          for module in modules:
+                              if module.split("/")[0] == root and in_leg(module) and cite.search(text(module)):
+                                  selected.add(module)
+                  # Neighbours: the whole section directory (and the section file) of a
+                  # statute, because an added nested file also creates directories that
+                  # an existence probe of a subsection placeholder can see; otherwise
+                  # the module's own directory.
+                  if "statutes" in parts and len(parts) >= parts.index("statutes") + 3:
+                      section_parts = parts[: parts.index("statutes") + 3]
+                  else:
+                      section_parts = parts[:-1]
+                  directory = "/".join(section_parts) + "/"
+                  section_file = "/".join(section_parts) + ".yaml"
+                  for module in modules:
+                      if in_leg(module) and (module.startswith(directory) or module == section_file):
+                          selected.add(module)
+                  check_limit()
+              size = sum(os.path.getsize(path) for path in selected if os.path.isfile(path))
+              if size > BYTE_LIMIT:
+                  stop(f"{size} bytes, more than {BYTE_LIMIT}; the full step validates them")
+              for path in sorted(selected):
+                  print(path)
+              print(f"change-closure: {len(selected)} modules", file=sys.stderr)
+
+
+          main()
+          # change-closure-program-end
+          CLOSURE
+          mapfile -t closure_files < "$closure_list"
+          if [ "${#closure_files[@]}" -eq 0 ]; then
+            echo "No change closure to validate first."
+            exit 0
+          fi
+
+          # The same skip list as "Validate RuleSpec YAML": active
+          # validate_failures waivers and the retired-schema freeze.
+          skip_list="$RUNNER_TEMP/change-closure-skip.txt"
+          : > "$skip_list"
+          if [ -f known-validation-gaps.yaml ]; then
+            python -I - <<'SKIP' > "$skip_list"
+          import yaml
+          payload = yaml.safe_load(open("known-validation-gaps.yaml")) or {}
+          failures = payload.get("validate_failures") or {}
+          if isinstance(failures, dict):
+              for module, states in failures.items():
+                  if isinstance(states, dict) and "active" in states:
+                      print(module)
+          SKIP
+          fi
+          cat "$RUNNER_TEMP/retired-schema-skip.txt" >> "$skip_list"
+          sort -u "$skip_list" -o "$skip_list"
+
+          selected=()
+          for file in "${closure_files[@]}"; do
+            if grep -qxF "$file" "$skip_list"; then
+              echo "SKIPPED (known-validation-gaps validate_failures): $file"
+              continue
+            fi
+            selected+=("$GITHUB_WORKSPACE/$file")
+          done
+          if [ "${#selected[@]}" -eq 0 ]; then
+            echo "Every change closure module is skipped."
+            exit 0
+          fi
+          echo "Change closure validated first (${#selected[@]} modules):"
+          printf '%s\n' "${selected[@]#"$GITHUB_WORKSPACE/"}" | sed 's/^/- /'
+
+          if ! [[ "$VALIDATION_WORKERS" =~ ^[1-4]$ ]]; then
+            echo "validation-workers must be an integer between 1 and 4" >&2
+            exit 1
+          fi
+          worker_count="$VALIDATION_WORKERS"
+          if [ "$worker_count" -gt "${#selected[@]}" ]; then
+            worker_count="${#selected[@]}"
+          fi
+          dependency_args=()
+          if [ -n "$AXIOM_COMPOSE_REF" ] && [ "$(basename "$GITHUB_WORKSPACE")" != "rulespec-us" ]; then
+            dependency_args=(--rulespec-dependency-root "$AXIOM_DEPENDENCY_ROOT/rulespec-us")
+          fi
+          composer_args=()
+          if [ -n "$AXIOM_COMPOSE_REF" ]; then
+            test -x /opt/axiom-compose-verification/axiom-compose
+            composer_args=(--axiom-compose-path /opt/axiom-compose-verification/axiom-compose)
+          fi
+          run_validation() {
+            local log_path="$1"
+            shift
+            /opt/axiom-verification/axiom-encode-signing-supervisor \
+              --trusted-signing-roots /opt/axiom-verification/signing-trust-roots.json \
+              --trusted-python-runtime-root /opt/axiom-verification/python \
+              --trusted-python-import-root /opt/axiom-verification/python/lib/python${{ inputs.python-version }}/site-packages \
+              --trusted-python-package-root /opt/axiom-verification/python/lib/python${{ inputs.python-version }}/site-packages/axiom_encode \
+              -- /opt/axiom-verification/axiom-encode validate "$@" \
+              --skip-reviewers "${composer_args[@]}" "${dependency_args[@]}" \
+              --corpus-path "${AXIOM_DEPENDENCY_ROOT}/axiom-corpus" \
+              --axiom-rules-engine-path "${AXIOM_DEPENDENCY_ROOT}/axiom-rules-engine" \
+              > "$log_path" 2>&1
+          }
+
+          chunk_dir="$RUNNER_TEMP/change-closure-chunks"
+          mkdir -p "$chunk_dir"
+          for ((worker = 0; worker < worker_count; worker++)); do
+            : > "$chunk_dir/$worker.txt"
+          done
+          for ((index = 0; index < ${#selected[@]}; index++)); do
+            printf '%s\n' "${selected[$index]}" >> "$chunk_dir/$((index % worker_count)).txt"
+          done
+          pids=()
+          for ((worker = 0; worker < worker_count; worker++)); do
+            mapfile -t chunk < "$chunk_dir/$worker.txt"
+            run_validation "$RUNNER_TEMP/change-closure-$worker.log" "${chunk[@]}" &
+            pids+=("$!")
+          done
+          status=0
+          statuses=()
+          for pid in "${pids[@]}"; do
+            chunk_status=0
+            wait "$pid" || chunk_status=$?
+            statuses+=("$chunk_status")
+            if [ "$chunk_status" -ne 0 ]; then
+              status=1
+            fi
+          done
+          for ((worker = 0; worker < worker_count; worker++)); do
+            cat "$RUNNER_TEMP/change-closure-$worker.log"
+            mapfile -t chunk < "$chunk_dir/$worker.txt"
+            printf 'CHANGE_CLOSURE_CHUNK files=%s status=%s\n' "${#chunk[@]}" "${statuses[$worker]}"
+          done
+          exit "$status"
 
       - name: Stage the waiver shadow preparation
         shell: bash
