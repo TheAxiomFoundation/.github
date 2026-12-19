@@ -90,7 +90,9 @@ class LayoutTests(unittest.TestCase):
                 result = subprocess.run(['bash', '-eu', '-c', block + '\nif [ "${#dependency_args[@]}" -gt 0 ]; then printf "%s\\n" "${dependency_args[@]}"; fi'], env={**os.environ, 'GITHUB_WORKSPACE': '/source/rulespec-' + country, 'AXIOM_COMPOSE_REF': composer, 'AXIOM_DEPENDENCY_ROOT': '/external path'}, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.splitlines(), expected)
-        self.assertEqual(WORKFLOW.read_text().count('"${composer_args[@]}" "${dependency_args[@]}"'), 3)
+        # Four invocations: the opt-in change closure step repeats the
+        # "Validate RuleSpec YAML" invocation.
+        self.assertEqual(WORKFLOW.read_text().count('"${composer_args[@]}" "${dependency_args[@]}"'), 4)
 
     def test_release_removes_stage_and_leaves_caller_root(self):
         with tempfile.TemporaryDirectory() as directory:

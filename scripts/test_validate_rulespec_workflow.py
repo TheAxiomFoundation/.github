@@ -7933,9 +7933,20 @@ def test_merge_group_runs_the_full_gate_and_reports_the_required_check() -> None
     assert report_upload["if"] == shadow_upload_if
     assert report_upload["continue-on-error"] is True
     assert "run" not in report_upload
+    # One more exception: the opt-in early closure validation. It only adds a
+    # check that runs before the audit, on pull requests AND merge groups;
+    # the complete "Validate RuleSpec YAML" step has no condition and still
+    # runs in every event, so skipping the early step can skip no gate.
+    closure_if = (
+        "${{ inputs.change-closure-first && (github.event_name == 'pull_request' "
+        "|| github.event_name == 'merge_group') }}"
+    )
+    assert steps["Validate the change closure first"]["if"] == closure_if
+    assert "if" not in steps["Validate RuleSpec YAML"]
     event_conditions = {
         strict_if: None,
         changed_if: None,
+        closure_if: {("validate", "Validate the change closure first")},
         shadow_upload_if: {
             ("validate", "Upload incremental waiver shadow record"),
             ("validate", "Upload validation waiver audit report"),
@@ -9353,7 +9364,12 @@ def test_validation_jobs_are_bounded_in_time_and_parallelism() -> None:
         # Only the current workflow runs the partitioned waiver ratchet,
         # whose 210-minute step sets its job limit.
         assert validate["timeout-minutes"] == {WORKFLOW: 240, legacy: 180}[path], path.name
-        assert strategy["fail-fast"] is False, path.name
+        # The current workflow lets a caller opt merge groups in to
+        # fail-fast (fail-fast-merge-group); every other run keeps it off.
+        assert strategy["fail-fast"] == {
+            WORKFLOW: "${{ inputs.fail-fast-merge-group && github.event_name == 'merge_group' }}",
+            legacy: False,
+        }[path], path.name
         assert strategy["max-parallel"] == 20, path.name
         # Two concurrent runs of one repository must leave hosted runners for
         # every other repository in the org.

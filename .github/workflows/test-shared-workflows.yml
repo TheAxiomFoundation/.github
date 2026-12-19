@@ -31,6 +31,8 @@ jobs:
         run: python scripts/test_companion_test_chunks.py
       - name: Test the changed-jurisdiction legs of a pull request
         run: python scripts/test_changed_legs.py
+      - name: Test the change closure validated first
+        run: python scripts/test_change_closure_first.py
       - name: Test the encoder-main verifier mode
         run: python scripts/test_encoder_main_verifier_workflow.py
       - name: Test the incremental waiver audit shadow

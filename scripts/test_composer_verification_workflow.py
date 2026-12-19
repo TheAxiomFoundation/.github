@@ -92,8 +92,10 @@ class ComposerWorkflowTests(unittest.TestCase):
                                         env={**os.environ, 'AXIOM_COMPOSE_REF': 'a' * 40}, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.splitlines(), ['--axiom-compose-path', str(binary)])
-        self.assertEqual(text.count('composer_args=()'), 3)
-        self.assertEqual(text.count('test -x /opt/axiom-compose-verification/axiom-compose'), 3)
+        # Four validator invocations: the change closure step (opt-in) runs
+        # the same block as "Validate RuleSpec YAML".
+        self.assertEqual(text.count('composer_args=()'), 4)
+        self.assertEqual(text.count('test -x /opt/axiom-compose-verification/axiom-compose'), 4)
         for command in ['validation-waivers audit "${composer_args[@]}"',
                         '--skip-reviewers "${composer_args[@]}"',
                         'axiom-encode test "${composer_args[@]}"']:
