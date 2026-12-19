@@ -137,8 +137,9 @@ on:
           its complete "Validate RuleSpec YAML" selection afterwards. The
           closure is a fail-early selection, not a proof that no other
           module changes outcome; the complete merge group run stays that
-          proof. It keeps only modules of a canonical content root, as
-          the full selection under validate-roots "auto" does. Above 200
+          proof. It filters like the full selection: never a program spec,
+          and under validate-roots "auto" only modules of a canonical
+          content root. Above 200
           modules or 2 MB, or on any doubt, the step validates nothing. On a
           pull request it can fail for an existing module that the change
           did not touch (an importer, a neighbour, a citing module), as the
@@ -5900,6 +5901,7 @@ jobs:
         env:
           AXIOM_COMPOSE_REF: ${{ needs.shards.outputs.axiom_compose_ref }}
           CLOSURE_ROOTS: ${{ steps.resolve_roots.outputs.roots }}
+          CLOSURE_ROOTS_MODE: ${{ needs.shards.outputs.caller-roots-mode }}
           CLOSURE_BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
           CLOSURE_HEAD_SHA: ${{ github.sha }}
           VALIDATION_WORKERS: ${{ inputs.validation-workers }}
@@ -5937,6 +5939,8 @@ jobs:
           # targets and the like) counts as a dependency: more than the engine reads.
           REFERENCE = re.compile(r"(?<![A-Za-z0-9_-])(?P<root>[a-z]{2}(?:-[a-z0-9_]+)*):(?P<path>[A-Za-z0-9_][A-Za-z0-9_./:-]*)")
           CANONICAL = ("statutes", "regulations", "policies", "legislation")
+          PROGRAM_SPEC = re.compile(r"^([a-z]{2}(-[a-z0-9_]+)*/)?programs/")
+          ROOTS_MODE = os.environ.get("CLOSURE_ROOTS_MODE", "")
           # Bounds so the early step stays short (about 10-20 s per module and worker):
           # a larger closure validates nothing early; the full step validates it.
           LIMIT = int(os.environ.get("CLOSURE_LIMIT", "200"))
@@ -5992,8 +5996,15 @@ jobs:
               present = set(modules)
 
               def in_leg(path):
+                  # The filter of the full selection (add_rulespec_target): never a
+                  # program spec; under validate-roots "auto" only modules of a
+                  # canonical content root of the jurisdiction.
                   parts = path.split("/")
-                  return len(parts) >= 3 and parts[0] in roots and parts[1] in CANONICAL
+                  if parts[0] not in roots or PROGRAM_SPEC.match(path):
+                      return False
+                  if ROOTS_MODE != "auto":
+                      return True
+                  return len(parts) >= 3 and parts[1] in CANONICAL
 
               texts = {}
 
@@ -6024,6 +6035,12 @@ jobs:
                           queue.append(importer)
                           if in_leg(importer):
                               selected.add(importer)
+
+              def check_limit():
+                  if len(selected) > LIMIT:
+                      stop(f"{len(selected)} modules, more than {LIMIT}; the full step validates them")
+
+              check_limit()
               # Existence-dependent outcomes: cited sections and neighbours.
               for path in appeared:
                   parts = path[: -len(".yaml")].split("/")
@@ -6045,7 +6062,7 @@ jobs:
                   # statute, because an added nested file also creates directories that
                   # an existence probe of a subsection placeholder can see; otherwise
                   # the module's own directory.
-                  if "statutes" in parts and len(parts) > parts.index("statutes") + 3:
+                  if "statutes" in parts and len(parts) >= parts.index("statutes") + 3:
                       section_parts = parts[: parts.index("statutes") + 3]
                   else:
                       section_parts = parts[:-1]
@@ -6054,8 +6071,7 @@ jobs:
                   for module in modules:
                       if in_leg(module) and (module.startswith(directory) or module == section_file):
                           selected.add(module)
-              if len(selected) > LIMIT:
-                  stop(f"{len(selected)} modules, more than {LIMIT}; the full step validates them")
+                  check_limit()
               size = sum(os.path.getsize(path) for path in selected if os.path.isfile(path))
               if size > BYTE_LIMIT:
                   stop(f"{size} bytes, more than {BYTE_LIMIT}; the full step validates them")

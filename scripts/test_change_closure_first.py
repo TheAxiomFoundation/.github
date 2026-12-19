@@ -81,6 +81,7 @@ def closure(base_files, changes, roots='us', env=None, base=None, head=None):
             'CLOSURE_BASE_SHA': base_commit if base is None else base,
             'CLOSURE_HEAD_SHA': head_commit if head is None else head,
             'CLOSURE_ROOTS': roots,
+            'CLOSURE_ROOTS_MODE': 'auto',
         }
         variables.update(env or {})
         process_env = {key: value for key, value in os.environ.items() if not key.startswith('CLOSURE_')}
@@ -165,6 +166,37 @@ class Closure(unittest.TestCase):
                 'us-ny-nyc/policies/b.yaml': 'imports:\n  - us-ny-nyc:policies/a#x\n'}
         paths, _ = closure(base, {'us-ny-nyc/policies/a.yaml': PLAIN + '# edited\n'}, roots='us-ny-nyc')
         self.assertEqual(paths, ['us-ny-nyc/policies/a.yaml', 'us-ny-nyc/policies/b.yaml'])
+
+    def test_explicit_roots_keep_top_level_content_roots(self):
+        # validate-roots "statutes regulations policies" (not "auto"): a
+        # single-jurisdiction layout; only program specs are left out.
+        base = {'statutes/7/2015/b/1.yaml': CITING, 'statutes/7/2014/a.yaml': PLAIN,
+                'programs/snap.yaml': 'imports:\n  - xx:statutes/7/2024/e#x\n'}
+        paths, _ = closure(base, {'statutes/7/2024/e.yaml': PLAIN}, roots='statutes regulations policies',
+                           env={'CLOSURE_ROOTS_MODE': 'statutes regulations policies'})
+        self.assertEqual(paths, ['statutes/7/2015/b/1.yaml', 'statutes/7/2024/e.yaml'])
+
+    def test_program_specs_are_never_selected(self):
+        # Explicit roots "us": the full selection still leaves program specs out.
+        base = {'us/statutes/7/2014/a.yaml': PLAIN,
+                'us/programs/snap.yaml': 'imports:\n  - us:statutes/7/2014/a#x\n'}
+        paths, _ = closure(base, {'us/statutes/7/2014/a.yaml': PLAIN + '# edited\n',
+                                  'us/programs/snap.yaml': 'imports:\n  - us:statutes/7/2014/a#y\n'},
+                           env={'CLOSURE_ROOTS_MODE': 'us'})
+        self.assertEqual(paths, ['us/statutes/7/2014/a.yaml'])
+
+    def test_an_added_section_file_selects_its_section_not_its_title(self):
+        base = {'us/statutes/26/61/a.yaml': PLAIN, 'us/statutes/26/62.yaml': PLAIN,
+                'us/statutes/26/63/a.yaml': PLAIN}
+        paths, _ = closure(base, {'us/statutes/26/61.yaml': PLAIN})
+        self.assertEqual(paths, ['us/statutes/26/61.yaml', 'us/statutes/26/61/a.yaml'])
+
+    def test_a_non_canonical_importer_passes_the_change_on(self):
+        base = {'us-mo/policies/a.yaml': PLAIN,
+                'us-mo/manual/m.yaml': 'imports:\n  - us-mo:policies/a#x\n',
+                'us-mo/policies/b.yaml': 'imports:\n  - us-mo:manual/m#y\n'}
+        paths, _ = closure(base, {'us-mo/policies/a.yaml': PLAIN + '# edited\n'}, roots='us-mo')
+        self.assertEqual(paths, ['us-mo/policies/a.yaml', 'us-mo/policies/b.yaml'])
 
     def test_importers_are_selected_transitively(self):
         base = {
@@ -251,6 +283,9 @@ class Wiring(unittest.TestCase):
                     'AXIOM_CORPUS_ARTIFACT_ROOT', 'AXIOM_CORPUS_REPO'):
             self.assertEqual(STEP['env'][key], FULL['env'][key], key)
         self.assertEqual(STEP['env']['CLOSURE_ROOTS'], FULL['env']['VALIDATE_ROOTS'])
+        # The roots mode that the full selection's filter reads.
+        select = STEPS[NAMES.index('Select RuleSpec validation targets')]
+        self.assertEqual(STEP['env']['CLOSURE_ROOTS_MODE'], select['env']['VALIDATE_ROOTS_INPUT'])
         self.assertIn('python -I /opt/axiom-dependency-integrity/check.py verify', STEP['run'])
 
     def test_the_full_step_is_unchanged_and_still_runs(self):
@@ -300,7 +335,7 @@ class WholeStep(unittest.TestCase):
             run = run.replace('python -I -', sys.executable + ' -I -')
             run = run.replace('python3 -I >', sys.executable + ' -I >')
             env = {**os.environ, 'RUNNER_TEMP': str(temp), 'GITHUB_WORKSPACE': str(work),
-                   'CLOSURE_ROOTS': 'us', 'CLOSURE_BASE_SHA': base, 'CLOSURE_HEAD_SHA': head,
+                   'CLOSURE_ROOTS': 'us', 'CLOSURE_ROOTS_MODE': 'auto', 'CLOSURE_BASE_SHA': base, 'CLOSURE_HEAD_SHA': head,
                    'VALIDATION_WORKERS': '2', 'AXIOM_COMPOSE_REF': '', 'AXIOM_DEPENDENCY_ROOT': str(root)}
             result = subprocess.run(['bash', '-c', run], cwd=work, env=env, capture_output=True, text=True)
             return result
