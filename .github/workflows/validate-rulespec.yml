@@ -1384,6 +1384,37 @@ jobs:
           ENCODER_VERIFIER_HOLD: ${{ steps.dependency_inputs.outputs.encoder_verifier_hold }}
         run: |
           set -euo pipefail
+          # network-retry-start
+          # A github.com or package-index stall must not fail a validation leg
+          # (rulespec-us run 50426749573: a fetch hung 300 s on connect). Run
+          # one network command up to four times, 10, 30 and 90 s apart. Each
+          # try is bounded: Git drops a transfer slower than 1 KiB/s for 60 s,
+          # and `timeout` ends a try that runs past the given seconds. A retry
+          # repeats the exact command, so it asks for the same pinned commit or
+          # locked file, and every identity check after it still runs. Only the
+          # successful try's standard output is printed.
+          axiom_network_retry() {
+            local limit="$1" try=1 status output
+            shift
+            local waits=(10 30 90)
+            while :; do
+              status=0
+              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=60 \
+                timeout --kill-after=30 "$limit" "$@")" || status=$?
+              if [ "$status" -eq 0 ]; then
+                if [ -n "$output" ]; then printf '%s\n' "$output"; fi
+                return 0
+              fi
+              if [ "$try" -gt "${#waits[@]}" ]; then
+                echo "::error::Network command $1 failed $try times; last exit status $status." >&2
+                return "$status"
+              fi
+              echo "::warning::Network command $1 failed (try $try, exit status $status); trying again in ${waits[try - 1]} s." >&2
+              sleep "${waits[try - 1]}"
+              try=$((try + 1))
+            done
+          }
+          # network-retry-end
           # verifier-scope-start
           verifier="$FLOOR_REF"
           if [ "${ENCODER_VERIFIER:-pinned}" = "main" ] && [ -n "${ENCODER_VERIFIER_HOLD:-}" ]; then
@@ -1400,7 +1431,7 @@ jobs:
             # One resolution per run: every matrix leg uses this exact commit,
             # and the guard step records it with its producer floor.
             # Exact ref name: ls-remote patterns also match */refs/heads/main.
-            verifier="$(git ls-remote https://github.com/TheAxiomFoundation/axiom-encode.git refs/heads/main \
+            verifier="$(axiom_network_retry 120 git ls-remote https://github.com/TheAxiomFoundation/axiom-encode.git refs/heads/main \
               | awk -F '\t' '$2 == "refs/heads/main" { print $1 }')"
             if [[ ! "$verifier" =~ ^[0-9a-f]{40}$ ]]; then
               echo "EncoderMainVerifier: cannot resolve axiom-encode main" >&2
@@ -3932,6 +3963,11 @@ jobs:
 
       - name: Checkout rules repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        env:
+          # A stalled transfer fails its try instead of hanging; checkout
+          # retries a failed fetch itself.
+          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           fetch-depth: 0
 
@@ -4259,6 +4295,11 @@ jobs:
 
       - name: Checkout axiom-encode
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        env:
+          # A stalled transfer fails its try instead of hanging; checkout
+          # retries a failed fetch itself.
+          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           repository: TheAxiomFoundation/axiom-encode
           ref: ${{ needs.shards.outputs.verifier_encode_ref }}
@@ -4279,6 +4320,11 @@ jobs:
 
       - name: Checkout axiom-rules-engine
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        env:
+          # A stalled transfer fails its try instead of hanging; checkout
+          # retries a failed fetch itself.
+          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           repository: TheAxiomFoundation/axiom-rules-engine
           ref: ${{ needs.shards.outputs.axiom_rules_engine_ref }}
@@ -4299,6 +4345,11 @@ jobs:
 
       - name: Checkout axiom-corpus
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        env:
+          # A stalled transfer fails its try instead of hanging; checkout
+          # retries a failed fetch itself.
+          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           repository: TheAxiomFoundation/axiom-corpus
           ref: ${{ needs.shards.outputs.axiom_corpus_ref }}
@@ -4319,6 +4370,11 @@ jobs:
 
       - name: Checkout rulespec-us canonical targets
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        env:
+          # A stalled transfer fails its try instead of hanging; checkout
+          # retries a failed fetch itself.
+          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           repository: TheAxiomFoundation/rulespec-us
           ref: ${{ needs.shards.outputs.rulespec_us_ref }}
@@ -4348,14 +4404,45 @@ jobs:
           PRODUCER_FLOOR: ${{ needs.shards.outputs.axiom_encode_ref }}
         run: |
           set -euo pipefail
+          # network-retry-start
+          # A github.com or package-index stall must not fail a validation leg
+          # (rulespec-us run 50426749573: a fetch hung 300 s on connect). Run
+          # one network command up to four times, 10, 30 and 90 s apart. Each
+          # try is bounded: Git drops a transfer slower than 1 KiB/s for 60 s,
+          # and `timeout` ends a try that runs past the given seconds. A retry
+          # repeats the exact command, so it asks for the same pinned commit or
+          # locked file, and every identity check after it still runs. Only the
+          # successful try's standard output is printed.
+          axiom_network_retry() {
+            local limit="$1" try=1 status output
+            shift
+            local waits=(10 30 90)
+            while :; do
+              status=0
+              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=60 \
+                timeout --kill-after=30 "$limit" "$@")" || status=$?
+              if [ "$status" -eq 0 ]; then
+                if [ -n "$output" ]; then printf '%s\n' "$output"; fi
+                return 0
+              fi
+              if [ "$try" -gt "${#waits[@]}" ]; then
+                echo "::error::Network command $1 failed $try times; last exit status $status." >&2
+                return "$status"
+              fi
+              echo "::warning::Network command $1 failed (try $try, exit status $status); trying again in ${waits[try - 1]} s." >&2
+              sleep "${waits[try - 1]}"
+              try=$((try + 1))
+            done
+          }
+          # network-retry-end
           verify_ancestor() {
             local repo="$1" expected="$2"
             test "$(git -C "$repo" rev-parse HEAD)" = "$expected" || {
               echo "$repo did not check out expected SHA $expected" >&2; return 1;
             }
-            default_branch="$(git -C "$repo" ls-remote --symref origin HEAD | sed -n 's#^ref: refs/heads/\([^[:space:]]*\)[[:space:]]*HEAD$#\1#p')"
+            default_branch="$(axiom_network_retry 120 git -C "$repo" ls-remote --symref origin HEAD | sed -n 's#^ref: refs/heads/\([^[:space:]]*\)[[:space:]]*HEAD$#\1#p')"
             test -n "$default_branch" || { echo "Cannot resolve $repo default branch" >&2; return 1; }
-            git -C "$repo" fetch --no-tags --unshallow origin "+refs/heads/$default_branch:refs/remotes/origin/$default_branch"
+            axiom_network_retry 900 git -C "$repo" fetch --no-tags --unshallow origin "+refs/heads/$default_branch:refs/remotes/origin/$default_branch"
             git -C "$repo" merge-base --is-ancestor "$expected" "refs/remotes/origin/$default_branch" || {
               echo "$repo SHA $expected is not an ancestor of protected default branch $default_branch" >&2; return 1;
             }
@@ -4407,6 +4494,11 @@ jobs:
       - name: Checkout axiom-compose
         if: ${{ needs.shards.outputs.axiom_compose_ref != '' }}
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        env:
+          # A stalled transfer fails its try instead of hanging; checkout
+          # retries a failed fetch itself.
+          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           repository: TheAxiomFoundation/axiom-compose
           ref: ${{ needs.shards.outputs.axiom_compose_ref }}
@@ -4450,11 +4542,42 @@ jobs:
           AXIOM_COMPOSE_REF: ${{ needs.shards.outputs.axiom_compose_ref }}
         run: |
           set -euo pipefail
+          # network-retry-start
+          # A github.com or package-index stall must not fail a validation leg
+          # (rulespec-us run 50426749573: a fetch hung 300 s on connect). Run
+          # one network command up to four times, 10, 30 and 90 s apart. Each
+          # try is bounded: Git drops a transfer slower than 1 KiB/s for 60 s,
+          # and `timeout` ends a try that runs past the given seconds. A retry
+          # repeats the exact command, so it asks for the same pinned commit or
+          # locked file, and every identity check after it still runs. Only the
+          # successful try's standard output is printed.
+          axiom_network_retry() {
+            local limit="$1" try=1 status output
+            shift
+            local waits=(10 30 90)
+            while :; do
+              status=0
+              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=60 \
+                timeout --kill-after=30 "$limit" "$@")" || status=$?
+              if [ "$status" -eq 0 ]; then
+                if [ -n "$output" ]; then printf '%s\n' "$output"; fi
+                return 0
+              fi
+              if [ "$try" -gt "${#waits[@]}" ]; then
+                echo "::error::Network command $1 failed $try times; last exit status $status." >&2
+                return "$status"
+              fi
+              echo "::warning::Network command $1 failed (try $try, exit status $status); trying again in ${waits[try - 1]} s." >&2
+              sleep "${waits[try - 1]}"
+              try=$((try + 1))
+            done
+          }
+          # network-retry-end
           repo="${AXIOM_DEPENDENCY_ROOT}/axiom-compose"
           test "$(git -C "$repo" rev-parse HEAD)" = "$AXIOM_COMPOSE_REF"
           test -z "$(git -C "$repo" status --porcelain)"
           test "$(git -C "$repo" remote get-url origin)" = "https://github.com/TheAxiomFoundation/axiom-compose"
-          git -C "$repo" fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          axiom_network_retry 900 git -C "$repo" fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
           git -C "$repo" merge-base --is-ancestor "$AXIOM_COMPOSE_REF" refs/remotes/origin/main
 
       - name: Snapshot authenticated dependency sources
@@ -4625,6 +4748,37 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # network-retry-start
+          # A github.com or package-index stall must not fail a validation leg
+          # (rulespec-us run 50426749573: a fetch hung 300 s on connect). Run
+          # one network command up to four times, 10, 30 and 90 s apart. Each
+          # try is bounded: Git drops a transfer slower than 1 KiB/s for 60 s,
+          # and `timeout` ends a try that runs past the given seconds. A retry
+          # repeats the exact command, so it asks for the same pinned commit or
+          # locked file, and every identity check after it still runs. Only the
+          # successful try's standard output is printed.
+          axiom_network_retry() {
+            local limit="$1" try=1 status output
+            shift
+            local waits=(10 30 90)
+            while :; do
+              status=0
+              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=60 \
+                timeout --kill-after=30 "$limit" "$@")" || status=$?
+              if [ "$status" -eq 0 ]; then
+                if [ -n "$output" ]; then printf '%s\n' "$output"; fi
+                return 0
+              fi
+              if [ "$try" -gt "${#waits[@]}" ]; then
+                echo "::error::Network command $1 failed $try times; last exit status $status." >&2
+                return "$status"
+              fi
+              echo "::warning::Network command $1 failed (try $try, exit status $status); trying again in ${waits[try - 1]} s." >&2
+              sleep "${waits[try - 1]}"
+              try=$((try + 1))
+            done
+          }
+          # network-retry-end
           cd "$RUNNER_TEMP"
           unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
           export UV_NO_CONFIG=1
@@ -4653,7 +4807,7 @@ jobs:
           site_packages="$RUNNER_TEMP/axiom-verification-site-packages"
           locked="$RUNNER_TEMP/axiom-verification-locked-requirements.txt"
           rm -rf "$reference" "$site_packages"
-          UV_PROJECT_ENVIRONMENT="$reference" uv sync --project "$encoder" \
+          UV_PROJECT_ENVIRONMENT="$reference" axiom_network_retry 900 uv sync --project "$encoder" \
             --locked --no-dev --python "$python_bin"
           uv export --project "$encoder" --locked --no-dev --no-emit-project \
             --no-emit-package axiom-oracles --format requirements-txt \
@@ -4661,15 +4815,15 @@ jobs:
           oracles="$(uv export --project "$encoder" --locked --no-dev --no-emit-project \
             --no-hashes --no-annotate --no-header --format requirements-txt \
             | grep -xE 'axiom-oracles @ git\+https://github\.com/TheAxiomFoundation/axiom-oracles@[0-9a-f]{40}')"
-          uv pip install --python "$python_bin" --target "$site_packages" \
+          axiom_network_retry 900 uv pip install --python "$python_bin" --target "$site_packages" \
             --require-hashes --no-deps -r "$locked"
-          uv pip install --python "$python_bin" --target "$site_packages" \
+          axiom_network_retry 900 uv pip install --python "$python_bin" --target "$site_packages" \
             --no-deps "$oracles"
-          uv pip install --python "$python_bin" --target "$site_packages" \
+          axiom_network_retry 900 uv pip install --python "$python_bin" --target "$site_packages" \
             --no-deps "$encoder"
-          uv pip install --python "$python_bin" --require-hashes --no-deps -r "$locked"
-          uv pip install --python "$python_bin" --no-deps "$oracles"
-          uv pip install --python "$python_bin" --no-deps "$encoder"
+          axiom_network_retry 900 uv pip install --python "$python_bin" --require-hashes --no-deps -r "$locked"
+          axiom_network_retry 900 uv pip install --python "$python_bin" --no-deps "$oracles"
+          axiom_network_retry 900 uv pip install --python "$python_bin" --no-deps "$encoder"
           # Differential check: the staged tree and the interpreter must equal
           # the locked environment. pip is left out of the interpreter's side
           # of the check on both ends: the toolcache bundles one, and the lock
@@ -4694,7 +4848,7 @@ jobs:
             --no-emit-package axiom-oracles --format requirements-txt \
             --output-file "$tests_locked"
           pytest_pin="$(grep -oE '^pytest==[^ ]+' "$tests_locked")"
-          uv pip install --python "$python_bin" --require-hashes \
+          axiom_network_retry 900 uv pip install --python "$python_bin" --require-hashes \
             --constraints "$tests_locked" "$pytest_pin"
           rm -rf "$reference" "$uv_cache"
           python -I /opt/axiom-dependency-integrity/check.py verify
@@ -5028,6 +5182,37 @@ jobs:
           AXIOM_CORPUS_SHA: ${{ needs.shards.outputs.axiom_corpus_ref }}
         run: |
           set -euo pipefail
+          # network-retry-start
+          # A github.com or package-index stall must not fail a validation leg
+          # (rulespec-us run 50426749573: a fetch hung 300 s on connect). Run
+          # one network command up to four times, 10, 30 and 90 s apart. Each
+          # try is bounded: Git drops a transfer slower than 1 KiB/s for 60 s,
+          # and `timeout` ends a try that runs past the given seconds. A retry
+          # repeats the exact command, so it asks for the same pinned commit or
+          # locked file, and every identity check after it still runs. Only the
+          # successful try's standard output is printed.
+          axiom_network_retry() {
+            local limit="$1" try=1 status output
+            shift
+            local waits=(10 30 90)
+            while :; do
+              status=0
+              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=60 \
+                timeout --kill-after=30 "$limit" "$@")" || status=$?
+              if [ "$status" -eq 0 ]; then
+                if [ -n "$output" ]; then printf '%s\n' "$output"; fi
+                return 0
+              fi
+              if [ "$try" -gt "${#waits[@]}" ]; then
+                echo "::error::Network command $1 failed $try times; last exit status $status." >&2
+                return "$status"
+              fi
+              echo "::warning::Network command $1 failed (try $try, exit status $status); trying again in ${waits[try - 1]} s." >&2
+              sleep "${waits[try - 1]}"
+              try=$((try + 1))
+            done
+          }
+          # network-retry-end
           cd "$RUNNER_TEMP"
           unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
           python -I /opt/axiom-dependency-integrity/check.py verify
@@ -5042,8 +5227,8 @@ jobs:
             echo "Signed release provenance is not a full lowercase commit SHA" >&2
             exit 1
           fi
-          default_branch="$(git -C "${AXIOM_DEPENDENCY_ROOT}/axiom-corpus" ls-remote --symref origin HEAD | sed -n 's#^ref: refs/heads/\([^[:space:]]*\)[[:space:]]*HEAD$#\1#p')"
-          git -C "${AXIOM_DEPENDENCY_ROOT}/axiom-corpus" fetch --no-tags origin \
+          default_branch="$(axiom_network_retry 120 git -C "${AXIOM_DEPENDENCY_ROOT}/axiom-corpus" ls-remote --symref origin HEAD | sed -n 's#^ref: refs/heads/\([^[:space:]]*\)[[:space:]]*HEAD$#\1#p')"
+          axiom_network_retry 900 git -C "${AXIOM_DEPENDENCY_ROOT}/axiom-corpus" fetch --no-tags origin \
             "+refs/heads/$default_branch:refs/remotes/origin/$default_branch"
           git -C "${AXIOM_DEPENDENCY_ROOT}/axiom-corpus" merge-base --is-ancestor \
             "$release_commit" "refs/remotes/origin/$default_branch" || {
@@ -5365,12 +5550,43 @@ jobs:
           AXIOM_COMPOSE_REF: ${{ needs.shards.outputs.axiom_compose_ref }}
         run: |
           set -euo pipefail
+          # network-retry-start
+          # A github.com or package-index stall must not fail a validation leg
+          # (rulespec-us run 50426749573: a fetch hung 300 s on connect). Run
+          # one network command up to four times, 10, 30 and 90 s apart. Each
+          # try is bounded: Git drops a transfer slower than 1 KiB/s for 60 s,
+          # and `timeout` ends a try that runs past the given seconds. A retry
+          # repeats the exact command, so it asks for the same pinned commit or
+          # locked file, and every identity check after it still runs. Only the
+          # successful try's standard output is printed.
+          axiom_network_retry() {
+            local limit="$1" try=1 status output
+            shift
+            local waits=(10 30 90)
+            while :; do
+              status=0
+              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=60 \
+                timeout --kill-after=30 "$limit" "$@")" || status=$?
+              if [ "$status" -eq 0 ]; then
+                if [ -n "$output" ]; then printf '%s\n' "$output"; fi
+                return 0
+              fi
+              if [ "$try" -gt "${#waits[@]}" ]; then
+                echo "::error::Network command $1 failed $try times; last exit status $status." >&2
+                return "$status"
+              fi
+              echo "::warning::Network command $1 failed (try $try, exit status $status); trying again in ${waits[try - 1]} s." >&2
+              sleep "${waits[try - 1]}"
+              try=$((try + 1))
+            done
+          }
+          # network-retry-end
           cd "$RUNNER_TEMP"
           unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
           export UV_NO_CONFIG=1
           export UV_NO_CACHE=1
           python -I /opt/axiom-dependency-integrity/check.py verify
-          uv python install 3.14
+          axiom_network_retry 900 uv python install 3.14
           uv venv --python 3.14 "$RUNNER_TEMP/axiom-compose-build"
           # The composer runtime is likewise exactly its uv.lock set: hashed and
           # unresolved, then checked against a `uv sync --locked` environment.
@@ -5379,7 +5595,7 @@ jobs:
           # with unpinned build backends.
           compose_reference="$RUNNER_TEMP/axiom-compose-locked-environment"
           rm -rf "$compose_reference" "$RUNNER_TEMP/axiom-compose-site-packages"
-          UV_PROJECT_ENVIRONMENT="$compose_reference" uv sync \
+          UV_PROJECT_ENVIRONMENT="$compose_reference" axiom_network_retry 900 uv sync \
             --project "${AXIOM_DEPENDENCY_ROOT}/axiom-compose" \
             --locked \
             --no-dev \
@@ -5393,7 +5609,7 @@ jobs:
             --no-emit-project \
             --format requirements.txt \
             --output-file "$RUNNER_TEMP/axiom-compose-requirements.txt"
-          uv pip install \
+          axiom_network_retry 900 uv pip install \
             --python "$RUNNER_TEMP/axiom-compose-build/bin/python" \
             --target "$RUNNER_TEMP/axiom-compose-site-packages" \
             --require-hashes \
@@ -6701,6 +6917,37 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_CORPUS_READ_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
+          # network-retry-start
+          # A github.com or package-index stall must not fail a validation leg
+          # (rulespec-us run 50426749573: a fetch hung 300 s on connect). Run
+          # one network command up to four times, 10, 30 and 90 s apart. Each
+          # try is bounded: Git drops a transfer slower than 1 KiB/s for 60 s,
+          # and `timeout` ends a try that runs past the given seconds. A retry
+          # repeats the exact command, so it asks for the same pinned commit or
+          # locked file, and every identity check after it still runs. Only the
+          # successful try's standard output is printed.
+          axiom_network_retry() {
+            local limit="$1" try=1 status output
+            shift
+            local waits=(10 30 90)
+            while :; do
+              status=0
+              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=60 \
+                timeout --kill-after=30 "$limit" "$@")" || status=$?
+              if [ "$status" -eq 0 ]; then
+                if [ -n "$output" ]; then printf '%s\n' "$output"; fi
+                return 0
+              fi
+              if [ "$try" -gt "${#waits[@]}" ]; then
+                echo "::error::Network command $1 failed $try times; last exit status $status." >&2
+                return "$status"
+              fi
+              echo "::warning::Network command $1 failed (try $try, exit status $status); trying again in ${waits[try - 1]} s." >&2
+              sleep "${waits[try - 1]}"
+              try=$((try + 1))
+            done
+          }
+          # network-retry-end
           unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
           base_r2_access_key="${R2_ACCESS_KEY_ID:-}"
           base_r2_secret_key="${R2_SECRET_ACCESS_KEY:-}"
@@ -6716,7 +6963,7 @@ jobs:
           for entry in "axiom-encode:$BASE_ENCODER_REF" "axiom-corpus:$BASE_CORPUS_REF"; do
             name="${entry%%:*}" pin="${entry#*:}"
             source="$AXIOM_DEPENDENCY_ROOT/$name"
-            default_branch="$(git -C "$source" ls-remote --symref origin HEAD | sed -n 's#^ref: refs/heads/\([^[:space:]]*\)[[:space:]]*HEAD$#\1#p')"
+            default_branch="$(axiom_network_retry 120 git -C "$source" ls-remote --symref origin HEAD | sed -n 's#^ref: refs/heads/\([^[:space:]]*\)[[:space:]]*HEAD$#\1#p')"
             test -n "$default_branch"
             git -C "$source" merge-base --is-ancestor "$pin" "refs/remotes/origin/$default_branch"
             git -c core.hooksPath=/dev/null clone --shared --no-checkout "$source" "$base_dependencies/$name"
@@ -6865,7 +7112,7 @@ jobs:
           site_packages="$audit_root/site-packages"
           locked="$audit_root/locked-requirements.txt"
           cp -a "$base_dependencies/axiom-encode" "$encoder"
-          UV_PROJECT_ENVIRONMENT="$reference" uv sync --project "$encoder" \
+          UV_PROJECT_ENVIRONMENT="$reference" axiom_network_retry 900 uv sync --project "$encoder" \
             --locked --no-dev --python "$python_bin"
           uv export --project "$encoder" --locked --no-dev --no-emit-project \
             --no-emit-package axiom-oracles --format requirements-txt \
@@ -6873,11 +7120,11 @@ jobs:
           oracles="$(uv export --project "$encoder" --locked --no-dev --no-emit-project \
             --no-hashes --no-annotate --no-header --format requirements-txt \
             | grep -xE 'axiom-oracles @ git\+https://github\.com/TheAxiomFoundation/axiom-oracles@[0-9a-f]{40}')"
-          uv pip install --python "$python_bin" --target "$site_packages" \
+          axiom_network_retry 900 uv pip install --python "$python_bin" --target "$site_packages" \
             --require-hashes --no-deps -r "$locked"
-          uv pip install --python "$python_bin" --target "$site_packages" \
+          axiom_network_retry 900 uv pip install --python "$python_bin" --target "$site_packages" \
             --no-deps "$oracles"
-          uv pip install --python "$python_bin" --target "$site_packages" \
+          axiom_network_retry 900 uv pip install --python "$python_bin" --target "$site_packages" \
             --no-deps "$encoder"
           uv pip freeze --python "$reference/bin/python" --exclude-editable \
             > "$audit_root/locked.freeze"
@@ -9016,6 +9263,11 @@ jobs:
       - name: Checkout changed-file oracle coverage classifier
         if: ${{ github.event_name == 'pull_request' && steps.validation_targets.outputs.mode != 'full-toolchain-bump' && steps.validation_targets.outputs.mode != 'full-caller-inputs' }}
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        env:
+          # A stalled transfer fails its try instead of hanging; checkout
+          # retries a failed fetch itself.
+          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           repository: TheAxiomFoundation/axiom-encode
           ref: ${{ needs.shards.outputs.verifier_encode_ref }}
@@ -9053,6 +9305,37 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # network-retry-start
+          # A github.com or package-index stall must not fail a validation leg
+          # (rulespec-us run 50426749573: a fetch hung 300 s on connect). Run
+          # one network command up to four times, 10, 30 and 90 s apart. Each
+          # try is bounded: Git drops a transfer slower than 1 KiB/s for 60 s,
+          # and `timeout` ends a try that runs past the given seconds. A retry
+          # repeats the exact command, so it asks for the same pinned commit or
+          # locked file, and every identity check after it still runs. Only the
+          # successful try's standard output is printed.
+          axiom_network_retry() {
+            local limit="$1" try=1 status output
+            shift
+            local waits=(10 30 90)
+            while :; do
+              status=0
+              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=60 \
+                timeout --kill-after=30 "$limit" "$@")" || status=$?
+              if [ "$status" -eq 0 ]; then
+                if [ -n "$output" ]; then printf '%s\n' "$output"; fi
+                return 0
+              fi
+              if [ "$try" -gt "${#waits[@]}" ]; then
+                echo "::error::Network command $1 failed $try times; last exit status $status." >&2
+                return "$status"
+              fi
+              echo "::warning::Network command $1 failed (try $try, exit status $status); trying again in ${waits[try - 1]} s." >&2
+              sleep "${waits[try - 1]}"
+              try=$((try + 1))
+            done
+          }
+          # network-retry-end
           cd "$RUNNER_TEMP"
           unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
           python -I /opt/axiom-dependency-integrity/check.py verify
@@ -9064,14 +9347,6 @@ jobs:
             oracle-coverage "$classifier" repository
           rm -rf "$RUNNER_TEMP/axiom-encode-oracle-coverage-install"
           cp -a "$classifier" "$RUNNER_TEMP/axiom-encode-oracle-coverage-install"
-          python -I -m pip --isolated install "$RUNNER_TEMP/axiom-encode-oracle-coverage-install"
-          # The changed-file classifier checkout may pin an axiom-oracles commit
-          # step installed. axiom-oracles is a git dependency whose version string
-          # does not change per commit, so pip treats the pinned SHA as "already
-          # satisfied" and keeps the stale copy — the classifier then reports
-          # freshly-added not_comparable mappings as unmapped. Force-reinstall the
-          # axiom-oracles pin declared by this checkout so the classifier reads its
-          # bridge mappings, not the toolchain-pinned ones.
           oracles_spec="$(
             python -I - <<'PY'
           import pathlib
@@ -9085,8 +9360,41 @@ jobs:
           print(match.group(1) if match else "")
           PY
           )"
+          # oracles-mirror-start
+          # pip clones a git dependency as a partial clone (--filter=blob:none)
+          # and fetches file contents lazily at checkout, with no retry: run
+          # 50426749573 failed there ("could not fetch ... from promisor
+          # remote"). For the exact commit-pinned form, fetch that commit in
+          # full first, with retries, and point Git at the local copy for this
+          # URL only. pip still asks for the same URL and checks out the same
+          # pinned commit; a missing or different commit still fails.
+          oracles_pin='^axiom-oracles @ git\+(https://github\.com/TheAxiomFoundation/axiom-oracles(\.git)?)@([0-9a-f]{40})$'
+          if [[ "$oracles_spec" =~ $oracles_pin ]]; then
+            oracles_url="${BASH_REMATCH[1]}"
+            oracles_commit="${BASH_REMATCH[3]}"
+            oracles_mirror="$(mktemp -d "$RUNNER_TEMP/axiom-oracles-mirror.XXXXXXXX")"
+            git init --quiet --bare "$oracles_mirror"
+            axiom_network_retry 900 git -C "$oracles_mirror" fetch --no-tags "$oracles_url" "$oracles_commit"
+            test "$(git -C "$oracles_mirror" rev-parse --verify 'FETCH_HEAD^{commit}')" = "$oracles_commit"
+            git -C "$oracles_mirror" update-ref refs/heads/main "$oracles_commit"
+            git -C "$oracles_mirror" symbolic-ref HEAD refs/heads/main
+            # Serve every object: the clone pip makes is then complete.
+            git -C "$oracles_mirror" config uploadpack.allowFilter false
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="url.file://$oracles_mirror.insteadOf"
+            export GIT_CONFIG_VALUE_0="$oracles_url"
+          fi
+          # oracles-mirror-end
+          axiom_network_retry 900 python -I -m pip --isolated install "$RUNNER_TEMP/axiom-encode-oracle-coverage-install"
+          # The changed-file classifier checkout may pin an axiom-oracles commit
+          # step installed. axiom-oracles is a git dependency whose version string
+          # does not change per commit, so pip treats the pinned SHA as "already
+          # satisfied" and keeps the stale copy — the classifier then reports
+          # freshly-added not_comparable mappings as unmapped. Force-reinstall the
+          # axiom-oracles pin declared by this checkout so the classifier reads its
+          # bridge mappings, not the toolchain-pinned ones.
           if [ -n "$oracles_spec" ]; then
-            python -I -m pip --isolated install --force-reinstall --no-deps "$oracles_spec"
+            axiom_network_retry 900 python -I -m pip --isolated install --force-reinstall --no-deps "$oracles_spec"
           fi
           python -I - <<'PY'
           import importlib.metadata
