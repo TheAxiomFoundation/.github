@@ -59,7 +59,10 @@ def repository(root, shards, extra=(), base_files=None):
 def write(root, path, content):
     target = root / path
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content)
+    if isinstance(content, bytes):
+        target.write_bytes(content)
+    else:
+        target.write_text(content)
 
 
 def commit(root, index=None):
@@ -823,11 +826,23 @@ class OraclePendingList(unittest.TestCase):
             'no ceiling': good.replace('ceiling: 3\n', ''),
             'two ceilings': good.replace('ceiling: 3\n', 'ceiling: 3\nceiling: 4\n'),
             'an indented record': good.replace('- legal_id: us-il', '  - legal_id: us-il'),
-            'not text': 'oracle\xff'.encode('latin-1').decode('latin-1'),
+            'not text': good.encode() + b'\xff\n',
+            'trailing content after a record id': good.replace('us-il:statutes/b#z', 'us-il:statutes/b#z x'),
+            'a comment after a source': good.replace('  source: bulk\n  since: \'2026-12-19\'', '  source: bulk # c\n  since: \'2026-12-19\''),
+            'an unknown source word': good.replace('  source: bulk\n  since: \'2026-12-19\'', '  source: Bulk\n  since: \'2026-12-19\''),
+            'a lone trailing record line': good + '- legal_id: us-il:statutes/c#q\n',
+            'a comment after the ceiling': good.replace('ceiling: 3\n', 'ceiling: 3 # x\n'),
+            'CRLF line ends': good.replace('\n', '\r\n'),
+            'an added byte order mark': '\ufeff' + good,
+            'an empty list': PENDING_HEADER + 'ceiling: 0\nentries: []\n',
         }
         for name, content in broken.items():
             with self.subTest(name=name):
                 self.assertNotApplied(self.run_change(content, units=('us-il',)), 'the oracle pending list')
+
+    def test_a_duplicated_record_counts_as_added(self):
+        duplicated = pending(*BASE_RECORDS, BASE_RECORDS[0], ceiling=3)
+        self.assertLegs(['us-ak', 'us-il'], self.run_change(duplicated, units=('us-il',)))
 
     def test_a_list_in_an_unknown_form_on_the_base(self):
         added = pending(*BASE_RECORDS, ('us-il:statutes/b#z', 'bulk', '2026-12-19'), ceiling=3)

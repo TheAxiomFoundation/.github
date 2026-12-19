@@ -104,9 +104,11 @@ on:
           default branch, whose diff holds only regular files of jurisdiction
           directories, encoding manifests whose applied files all lie in the
           manifest folder's jurisdiction, the derived index, and an edit of
-          the oracle pending list whose added and removed records all name
-          known jurisdictions (only its ceiling may change besides them;
-          those jurisdictions' legs then run too), runs only the legs of
+          the oracle pending list in the exact form its sync tool writes
+          that changes at least one record, where every added and removed
+          record names a known jurisdiction (only its ceiling may change
+          besides them; those jurisdictions' legs are added, although no
+          pull-request leg checks the list itself), runs only the legs of
           those jurisdictions. Each leg does what it does in a full run, and
           the first selected leg carries the repository-wide gates. Every
           other pull request (a workflow, toolchain, ledger, any other
@@ -2750,8 +2752,10 @@ jobs:
                       # only when every record it adds or removes names a
                       # known jurisdiction, and those jurisdictions' legs
                       # then run. A list that the change adds or removes, or
-                      # any other change of it, runs every leg. The whole
-                      # list is checked again by the merge group.
+                      # any other change of it, runs every leg. No leg of a
+                      # pull-request run checks the list itself; the merge
+                      # group's oracle coverage step parses it and fails on
+                      # an unmapped output that it does not declare.
                       jurisdictions = pending_list_jurisdictions(
                           record[2].decode("ascii"), record[3].decode("ascii"),
                       )
