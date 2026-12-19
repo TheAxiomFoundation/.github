@@ -103,11 +103,16 @@ on:
           a pull request from a branch of the same repository against the
           default branch, whose diff holds only regular files of jurisdiction
           directories, encoding manifests whose applied files all lie in the
-          manifest folder's jurisdiction, and the derived index, runs only
-          the legs of those jurisdictions. Each leg does what it does in a
-          full run, and the first selected leg carries the repository-wide
-          gates. Every other pull request (a workflow, toolchain, ledger,
-          oracle list, tools, tests, programs or other shared or unknown
+          manifest folder's jurisdiction, the derived index, and an edit of
+          the oracle pending list in the exact form its sync tool writes
+          that changes at least one record, where every added and removed
+          record names a known jurisdiction (only its ceiling may change
+          besides them; those jurisdictions' legs are added, although no
+          pull-request leg checks the list itself), runs only the legs of
+          those jurisdictions. Each leg does what it does in a full run, and
+          the first selected leg carries the repository-wide gates. Every
+          other pull request (a workflow, toolchain, ledger, any other
+          oracle list change, tools, tests, programs or other shared or unknown
           path, a symbolic link or submodule, a removed or unreadable
           manifest, a fork, another base branch, a changed caller input or
           dependency pin, more than ten jurisdictions, or any error while
@@ -2607,6 +2612,70 @@ jobs:
               raise SystemExit(0)
 
 
+          # The oracle pending list, as its sync tool writes it: a fixed
+          # header (comments, version, issue, ceiling), the line "entries:",
+          # then one three-line record per pending output. A merge train
+          # adds the records of the outputs it lands and moves the ceiling.
+          PENDING_LIST = "oracle-coverage-pending.yaml"
+          PENDING_CEILING = re.compile(r"ceiling: [0-9]+")
+          PENDING_RECORD = (
+              re.compile(r"- legal_id: (?P<jurisdiction>[a-z][a-z0-9-]*):[^\s#]+#[^\s#]+"),
+              re.compile(r"  source: [a-z_]+"),
+              re.compile(r"  since: '[0-9]{4}-[0-9]{2}-[0-9]{2}'"),
+          )
+
+
+          def pending_list(blob):
+              # (header lines with the ceiling taken out, records). Any other
+              # form runs every leg.
+              read = subprocess.run(["git", "cat-file", "blob", blob], capture_output=True)
+              if read.returncode != 0:
+                  full("the oracle pending list cannot be read")
+              try:
+                  lines = read.stdout.decode("utf-8").split("\n")
+              except UnicodeDecodeError:
+                  full("the oracle pending list is not UTF-8")
+              if lines and lines[-1] == "":
+                  lines.pop()
+              if lines.count("entries:") != 1:
+                  full("the oracle pending list has an unknown form")
+              split = lines.index("entries:")
+              header, body = lines[:split], lines[split + 1:]
+              ceilings = [line for line in header if PENDING_CEILING.fullmatch(line)]
+              if len(ceilings) != 1:
+                  full("the oracle pending list has an unknown form")
+              if len(body) % 3:
+                  full("the oracle pending list has an unknown form")
+              records = []
+              for start in range(0, len(body), 3):
+                  record = tuple(body[start:start + 3])
+                  if not all(shape.fullmatch(line) for shape, line in zip(PENDING_RECORD, record)):
+                      full("the oracle pending list has an unknown form")
+                  records.append(record)
+              return [line for line in header if line not in ceilings], records
+
+
+          def pending_list_jurisdictions(old_blob, new_blob):
+              # The jurisdictions of the records that the change adds or
+              # removes. Only the ceiling may change in the header; a record
+              # that changes counts as one removed and one added.
+              old_header, old_records = pending_list(old_blob)
+              new_header, new_records = pending_list(new_blob)
+              if old_header != new_header:
+                  full("the oracle pending list header changed beyond its ceiling")
+              remaining = list(old_records)
+              changed = []
+              for record in new_records:
+                  if record in remaining:
+                      remaining.remove(record)
+                  else:
+                      changed.append(record)
+              changed.extend(remaining)
+              if not changed:
+                  full("the oracle pending list changed no record")
+              return {PENDING_RECORD[0].fullmatch(record[0]).group("jurisdiction") for record in changed}
+
+
           def changed_legs():
               shards = os.environ["ALL_SHARDS"].split()
               known = set(shards)
@@ -2710,8 +2779,24 @@ jobs:
                   elif len(parts) >= 3 and parts[:2] == [".axiom", "index"]:
                       # Derived index, as in the usual selection below.
                       continue
+                  elif path == PENDING_LIST and record[4] == b"M":
+                      # The oracle pending list (one shared file): narrowed
+                      # only when every record it adds or removes names a
+                      # known jurisdiction, and those jurisdictions' legs
+                      # then run. A list that the change adds or removes, or
+                      # any other change of it, runs every leg. No leg of a
+                      # pull-request run checks the list itself; the merge
+                      # group's oracle coverage step parses it and fails on
+                      # an unmapped output that it does not declare.
+                      jurisdictions = pending_list_jurisdictions(
+                          record[2].decode("ascii"), record[3].decode("ascii"),
+                      )
+                      unknown = sorted(jurisdictions - known)
+                      if unknown:
+                          full(f"the oracle pending list names an unknown jurisdiction {unknown[0]!r}")
+                      legs.update(jurisdictions)
                   else:
-                      # A workflow, toolchain, ledger, oracle list, tool, test,
+                      # A workflow, toolchain, ledger, other oracle list change, tool, test,
                       # program, source, root file, a jurisdiction directory
                       # that the head no longer holds, or anything unknown.
                       full(f"shared or unknown path {path!r}")
