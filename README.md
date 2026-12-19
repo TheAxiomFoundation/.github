@@ -412,6 +412,37 @@ behavior: `axiom_encode_ref` verifies every pull request. With `main`
 `--encoder-producer-floor` (axiom-encode#2101) and per-file waiver bindings
 (axiom-encode#2097).
 
+### Incremental waiver shadow on a merge group
+
+The report-only shadow of the incremental waiver audit runs on pull requests.
+The `waiver-shadow-on-merge-group` input defaults to `false`. With `true`, a
+merge group runs the shadow too. The shadow's selection runs inside the audit
+step that gates the merge group, so turn the input on only after the selection
+time on pull requests is known: the collector's `WAIVER_SHADOW_TALLY` line has
+`selection_seconds_max`, and `scripts/waiver_shadow_tally.py` reports the
+largest value over a date range. The shadow never changes the audit's result.
+
+A complete shadow run in which the full audit flagged no record agrees with
+every selection by construction, so it shows nothing about misses. The tally
+line has `full_flagged` (records that the full audit flagged, over all legs),
+and `scripts/waiver_shadow_tally.py` reports
+`complete_runs_with_a_flagged_record`. The step summary states the number too.
+
+Exit criterion for an incremental audit, **decided 2026-12-18**: "14 days,
+at least 10 merge-group and 100 pull-request runs, of which at least 3 had a
+flagged record, zero missed". Runs are complete runs;
+"zero missed" is zero `incremental_missed`. Runs without a flagged record count
+toward the 10 and the 100 (they show that the shadow works and what it costs);
+only the runs with a flagged record can show a miss. The minimum of 3 comes
+from two measured rates. Of the last 60 landings on `rulespec-us` main, 8
+(13%) changed the audit result of at least one waiver record (the ledger entry
+differs between base and head), so a run of those pull requests without the
+ledger change flags a record. That is an upper bound for a run: the last run
+of such a pull request carries the ledger change and flags nothing. Of the
+last 60 push runs on main, 1 (1.7%) failed in the waiver ratchet step. At 13%,
+110 runs give about 14 runs with a flagged record; at 1.7%, about 2, and the
+window then stays open until the third one.
+
 ### Changed-jurisdiction legs on a pull request
 
 The `changed-legs-on-pull-request` input defaults to `false`. It is for a

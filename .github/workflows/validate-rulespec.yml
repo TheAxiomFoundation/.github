@@ -96,6 +96,15 @@ on:
         required: false
         type: string
         default: ""
+      waiver-shadow-on-merge-group:
+        description: >-
+          Also run the report-only incremental waiver shadow on merge groups.
+          Off by default: the shadow runs inside the gating audit step, and a
+          merge-group leg must not get slower or less reliable before the
+          shadow's cost is measured on pull requests. The shadow never gates.
+        required: false
+        type: boolean
+        default: false
       changed-legs-on-pull-request:
         description: >-
           Opt in to a lighter pull-request run for a monorepo that validates
@@ -5922,6 +5931,87 @@ jobs:
           PYSHADOW
           printf '%s' "$reason"
           SHADOWPREP
+          # The base revision's tree for the shadow's selector (axiom-encode
+          # `--protected-base-tree`): every blob of the comparison base,
+          # byte for byte, read by object id. No checkout runs, so no
+          # attribute, filter or line-ending rule of the tree changes a
+          # byte or hides a path. A symbolic link stays a link and a
+          # submodule becomes an empty directory: the verifier refuses both
+          # where it reads them, which is the full selection.
+          cat > "$RUNNER_TEMP/waiver-shadow-base-tree.py" <<'PYBASETREE'
+          import os
+          import stat
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          commit, target = sys.argv[1], Path(sys.argv[2])
+          if len(commit) != 40 or any(c not in "0123456789abcdef" for c in commit):
+              raise SystemExit("base commit is not an exact commit id")
+          if target.exists() or target.is_symlink():
+              raise SystemExit("base tree directory exists already")
+          listing = subprocess.run(
+              ["git", "ls-tree", "-r", "-z", "--full-tree", commit],
+              check=True, capture_output=True,
+          ).stdout
+          entries = []
+          for raw in listing.split(b"\0"):
+              if not raw:
+                  continue
+              meta, separator, name = raw.partition(b"\t")
+              mode, kind, oid = meta.split(b" ")
+              parts = os.fsdecode(name).split("/")
+              if not separator or any(part in ("", ".", "..") for part in parts):
+                  raise SystemExit("base tree holds an unusable path")
+              entries.append((mode, kind, oid, parts))
+          target.mkdir(parents=True)
+          reader = subprocess.Popen(
+              ["git", "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+          )
+          def directory(path):
+              # Every directory of the tree is made here and must be a real
+              # directory. A link of the same name (a tree with a link and a
+              # directory that one filesystem name covers) is never followed.
+              current = target
+              for part in path.relative_to(target).parts:
+                  current = current / part
+                  try:
+                      os.mkdir(current)
+                  except FileExistsError:
+                      pass
+                  if not stat.S_ISDIR(os.lstat(current).st_mode):
+                      raise SystemExit("base tree holds a link and a directory of one name")
+
+          for mode, kind, oid, parts in entries:
+              path = target.joinpath(*parts)
+              directory(path.parent)
+              if kind != b"blob":
+                  directory(path)
+                  continue
+              reader.stdin.write(oid + b"\n")
+              reader.stdin.flush()
+              header = reader.stdout.readline().split()
+              if len(header) != 3 or header[0] != oid or header[1] != b"blob":
+                  raise SystemExit("git cat-file wrote unexpected output")
+              data = reader.stdout.read(int(header[2]))
+              if len(data) != int(header[2]) or reader.stdout.read(1) != b"\n":
+                  raise SystemExit("git cat-file wrote a short object")
+              if mode == b"120000":
+                  # Fails when the name exists: nothing is replaced.
+                  os.symlink(data, os.fsencode(path))
+              else:
+                  # A new file only, and never through a link.
+                  descriptor = os.open(
+                      path,
+                      os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                      0o755 if mode == b"100755" else 0o644,
+                  )
+                  with os.fdopen(descriptor, "wb") as handle:
+                      handle.write(data)
+          reader.stdin.close()
+          if reader.wait() != 0:
+              raise SystemExit("git cat-file failed")
+          PYBASETREE
 
       - name: Stage the verifier restate check
         shell: bash
@@ -6309,6 +6399,7 @@ jobs:
           AXIOM_ENCODE_WAIVER_AUDIT_WORKERS: ${{ github.repository == 'TheAxiomFoundation/rulespec-us' && '4' || '1' }}
           BOOTSTRAP_SHA256: ${{ inputs.validation-waiver-bootstrap-sha256 }}
           EVENT_NAME: ${{ github.event_name }}
+          SHADOW_ON_MERGE_GROUP: ${{ inputs.waiver-shadow-on-merge-group && '1' || '' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -6776,12 +6867,16 @@ jobs:
           fi
           # waiver-shadow-start
           # Report-only shadow of the incremental waiver audit (axiom-encode
-          # #2329), pull requests only; see "Stage the waiver shadow
-          # preparation". The full audit, its output and its exit code do not
-          # change: a failed preparation only leaves a marker for the
-          # "waiver shadow" job and the audit runs as before.
+          # #2329), on pull requests, and on merge groups when the caller
+          # sets waiver-shadow-on-merge-group (default off); see "Stage the
+          # waiver shadow preparation". The full audit, its output and its
+          # exit code do not change: a failed preparation only leaves a
+          # marker for the "waiver shadow" job and the audit runs as before.
+          # A merge group runs every leg with the complete partition key
+          # list, so its records cover the whole ledger.
           shadow_args=()
-          if [ "${EVENT_NAME:-}" = "pull_request" ]; then
+          if [ "${EVENT_NAME:-}" = "pull_request" ] \
+            || { [ "${EVENT_NAME:-}" = "merge_group" ] && [ "${SHADOW_ON_MERGE_GROUP:-}" = "1" ]; }; then
             shadow_reason="$(bash "$RUNNER_TEMP/waiver-shadow-prepare.sh" "$audit_help" \
               "${#partition_args[@]}" "$comparison_base" "$base_ref" "$protected_base" \
               "$audit_changed_paths" "${SHADOW_SHARD:-}")" || shadow_reason="prepare-failed"
@@ -6790,6 +6885,34 @@ jobs:
                 --incremental-shadow-report "$RUNNER_TEMP/waiver-shadow/record.json"
                 --incremental-shadow-summary "$GITHUB_STEP_SUMMARY"
               )
+              # The base revision's tree, when the verifier takes it: with it
+              # the shadow's selector can narrow for a changed path that
+              # existed at the base. Only the selector reads it. Without it,
+              # or when it cannot be written, the shadow still runs and its
+              # selection is wider.
+              # The verifier computes the Git tree id of the directory and
+              # refuses another one, so the tree is bound to this commit.
+              if grep -qE -- '(^|[[:space:],])--protected-base-tree-id([[:space:]=,]|$)' "$audit_help"; then
+                shadow_base_tree="$RUNNER_TEMP/waiver-shadow-base-tree"
+                shadow_base_tree_id=""
+                if rm -rf "$shadow_base_tree" 2>/dev/null \
+                  && shadow_base_tree_id="$(git rev-parse --verify --quiet "${comparison_base}^{tree}")" \
+                  && [[ "$shadow_base_tree_id" =~ ^[0-9a-f]{40}$ ]] \
+                  && python -I "$RUNNER_TEMP/waiver-shadow-base-tree.py" "$comparison_base" "$shadow_base_tree" \
+                  && cmp -s "$shadow_base_tree/known-validation-gaps.yaml" "$protected_base"; then
+                  shadow_args+=(
+                    --protected-base-tree "$shadow_base_tree"
+                    --protected-base-tree-id "$shadow_base_tree_id"
+                  )
+                else
+                  # A tree that cannot be removed stays unused: the flags
+                  # are not passed. Removal must never stop the audit.
+                  if ! rm -rf "$shadow_base_tree" 2>/dev/null; then
+                    echo "The base tree directory of the incremental waiver shadow could not be removed."
+                  fi
+                  echo "Incremental waiver shadow runs without the base tree on this leg."
+                fi
+              fi
             else
               if [ "$shadow_reason" = "prepare-failed" ]; then
                 mkdir -p "$RUNNER_TEMP/waiver-shadow" 2>/dev/null || true
@@ -6846,8 +6969,11 @@ jobs:
         # continue-on-error: an artifact-service failure or a name clash on a
         # re-run must never turn the required leg red; the collector reports
         # that leg as missing instead.
-        if: ${{ always() && github.event_name == 'pull_request' }}
+        # timeout-minutes: a stalled artifact service must never hold a
+        # merge-group leg until the job limit.
+        if: ${{ always() && (github.event_name == 'pull_request' || (github.event_name == 'merge_group' && inputs.waiver-shadow-on-merge-group)) }}
         continue-on-error: true
+        timeout-minutes: 2
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: waiver-shadow-${{ matrix.shard }}
@@ -9603,7 +9729,7 @@ jobs:
     # scripts/waiver_shadow_tally.py.
     name: waiver shadow
     needs: [shards, validate]
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.shards.result == 'success' }}
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || (github.event_name == 'merge_group' && inputs.waiver-shadow-on-merge-group)) && needs.shards.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -9623,6 +9749,7 @@ jobs:
           # changed-legs-on-pull-request: the audit's complete key list.
           SHADOW_PARTITION_KEYS: ${{ needs.shards.outputs.audit-partition-keys }}
           SHADOW_HEAD: ${{ github.sha }}
+          SHADOW_EVENT: ${{ github.event_name }}
           SHADOW_VALIDATE_RESULT: ${{ needs.validate.result }}
           SHADOW_WORKFLOWS_CHANGED: ${{ needs.shards.outputs.caller_workflows_changed }}
         run: |
@@ -9661,6 +9788,13 @@ jobs:
           unsafe = []
           missing = []
           rows = []
+          # Time of the shadow's own selection on each leg, from its record.
+          # It is the measured cost that the shadow adds to an audit step.
+          selection_seconds = []
+          # Records that the full audit flagged, over all legs. A run with
+          # none agrees with any selection by construction: it shows no miss
+          # and proves nothing about misses.
+          full_flagged = 0
           verdicts = {}
           unavailable = {}
 
@@ -9807,6 +9941,17 @@ jobs:
               known = verdict if verdict in ("agree", "incremental_extra", "incremental_missed", "inconclusive") else "other"
               verdicts[known] = verdicts.get(known, 0) + 1
               incremental = record.get("incremental") if isinstance(record.get("incremental"), dict) else {}
+              full = record.get("full") if isinstance(record.get("full"), dict) else {}
+              flagged = full.get("flagged")
+              if isinstance(flagged, int) and not isinstance(flagged, bool) and flagged > 0:
+                  full_flagged += flagged
+              seconds = record.get("selection_seconds")
+              if (
+                  isinstance(seconds, (int, float))
+                  and not isinstance(seconds, bool)
+                  and 0 <= seconds < 1e6
+              ):
+                  selection_seconds.append(float(seconds))
               rows.append(safe(
                   f"| {shard} | {verdict} | {incremental.get('scope', '-')} | "
                   f"{incremental.get('fallback_reason', '-')} | {binding['encoder_version']} |"
@@ -9852,6 +9997,14 @@ jobs:
           failing_missing = [item for item in missing if ": missing " in item]
           tally = {
               "matrix": len(matrix),
+              # The audit's complete key list, and whether this run audited
+              # only a part of it (a pull request narrowed to its legs).
+              "partition_keys": key_count,
+              "narrowed": key_count != len(matrix),
+              "event": os.environ.get("SHADOW_EVENT", ""),
+              "full_flagged": full_flagged,
+              "selection_seconds_max": max(selection_seconds) if selection_seconds else None,
+              "selection_seconds_sum": round(sum(selection_seconds), 3) if selection_seconds else None,
               "records": len(rows),
               "verdicts": verdicts,
               "unavailable": len(unavailable),
@@ -9892,6 +10045,13 @@ jobs:
                   lines += [f"- {problem}" for problem in incomplete]
               if not unsafe and not missing:
                   lines.append(f"All {len(matrix)} partitions agree.")
+              if rows:
+                  lines.append(
+                      f"The full audit flagged {full_flagged} records."
+                      if full_flagged
+                      else "The full audit flagged no record: every selection agrees by "
+                      "construction, and this run cannot show a miss."
+                  )
           text = "\n".join(lines) + "\n"
           print(text)
           if summary_path:
