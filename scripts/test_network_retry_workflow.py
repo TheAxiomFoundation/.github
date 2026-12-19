@@ -45,19 +45,23 @@ RETRY_STEPS = {
     ("shards", "Resolve the encoder-main verifier and its scope"),
     ("validate", "Authenticate dependency commits"),
     ("validate", "Authenticate composer commit"),
-    ("validate", "Install Python dependencies"),
     ("validate", "Authenticate signed corpus provenance commit"),
-    ("validate", "Build protected axiom-compose runtime"),
     ("validate", "Prepare protected-base manifest audit"),
     ("validate", "Install changed-file oracle coverage classifier"),
 }
-# A network command anywhere on a shell line. Local clones and reads do not
-# match; a match must come after the retry call on the same line.
-NETWORK = re.compile(
-    r"\bgit(?: -C \S+)? (?:fetch|ls-remote)\b"
-    r"|\buv (?:sync|pip install|python install)\b"
-    r"|\bpip --isolated install\b"
+# A Git network command anywhere on a shell line, with any global options.
+# Local clones and reads do not match; a match must come after the retry call
+# on the same line. The locked uv and pip installs keep their exact command
+# lines, which test_locked_site_packages_workflow.py holds to an allowlist;
+# INSTALL_STEPS bounds their Git transfers with the step environment.
+NETWORK = re.compile(r"\bgit(?:\s+(?:-[Cc]\s+\S+|--\S+))*\s+(?:fetch|ls-remote|pull|clone\s+\S*https?:)")
+INSTALL_STEPS = (
+    "Install Python dependencies",
+    "Build protected axiom-compose runtime",
+    "Prepare protected-base manifest audit",
 )
+# Tests never read the user's or the system's Git configuration.
+GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
 
 
 def step(job: str, name: str) -> dict:
@@ -79,7 +83,7 @@ def git(*args: str, cwd: Path | None = None) -> str:
     return subprocess.run(
         ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
          "-c", "init.defaultBranch=main", *args],
-        cwd=cwd, check=True, capture_output=True, text=True,
+        cwd=cwd, check=True, capture_output=True, text=True, env={**os.environ, **GIT_ENV},
     ).stdout.strip()
 
 
@@ -103,7 +107,7 @@ class RetryFunctionTests(unittest.TestCase):
             shell = (SLEEP_STUB + retry_function(step("validate", "Authenticate dependency commits")["run"])
                      + f'axiom_network_retry {limit} "{fake}"\n')
             result = subprocess.run(["bash", "-c", "set -euo pipefail\n" + shell],
-                                    env={**os.environ, "SLEEP_LOG": str(log)},
+                                    env={**os.environ, **GIT_ENV, "SLEEP_LOG": str(log)},
                                     capture_output=True, text=True, timeout=120)
             return result, int(counter.read_text()), log.read_text().split()
 
@@ -130,6 +134,18 @@ class RetryFunctionTests(unittest.TestCase):
         self.assertIn("exit status 124", result.stderr)
 
 
+    def test_a_try_that_ignores_the_end_signal_is_killed(self):
+        result, tries, waits = self.run_retry(
+            '[ "$n" -gt FAIL_FIRST ] || { trap "" TERM; /bin/sleep 60; }', limit="1", fail_first=1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((tries, waits), (2, ["10"]))
+
+    def test_a_failed_try_output_goes_to_the_log(self):
+        result, _, _ = self.run_retry('[ "$n" -gt FAIL_FIRST ] || exit 1', fail_first=1)
+        self.assertEqual(result.stdout, "try 2 output\n")
+        self.assertIn("try 1 output", result.stderr)
+
+
 class DependencyStepTests(unittest.TestCase):
     """Run the real "Authenticate dependency commits" step on local remotes."""
 
@@ -140,7 +156,7 @@ class DependencyStepTests(unittest.TestCase):
             root = Path(directory)
             dependencies = root / "dependencies"
             dependencies.mkdir()
-            env = {**os.environ, "ENCODER_VERIFIER": "pinned", "PRODUCER_FLOOR": "",
+            env = {**os.environ, **GIT_ENV, "ENCODER_VERIFIER": "pinned", "PRODUCER_FLOOR": "",
                    "AXIOM_DEPENDENCY_ROOT": str(dependencies), "SLEEP_LOG": str(root / "sleeps")}
             keys = ("AXIOM_ENCODE_SHA", "AXIOM_RULES_ENGINE_SHA", "AXIOM_CORPUS_SHA", "RULESPEC_US_SHA")
             for name, key in zip(self.NAMES, keys):
@@ -198,6 +214,13 @@ class DependencyStepTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("did not check out expected SHA", result.stderr)
         self.assertEqual(fetches, 0)
+
+    def test_a_retry_does_not_hide_a_later_checkout_at_another_commit(self):
+        result, fetches, waits, _ = self.run_step(fail_fetches=1, wrong="RULESPEC_US_SHA")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("did not check out expected SHA", result.stderr)
+        # Three fetches pass after one retry; the fourth checkout is refused before its fetch.
+        self.assertEqual((fetches, waits), (4, ["10"]))
 
     def test_an_unreachable_remote_still_fails_after_the_bound(self):
         result, fetches, waits, _ = self.run_step(fail_fetches=99)
@@ -263,7 +286,7 @@ class OraclesMirrorTests(unittest.TestCase):
                  + f'"{real_git}" clone --quiet --filter=blob:none '
                  + f'"https://github.com/TheAxiomFoundation/axiom-oracles{url_suffix}" "{probe}"\n'
                  + f'"{real_git}" -C "{probe}" checkout --quiet "{pin or commit}"\n')
-        env = {**os.environ, "RUNNER_TEMP": str(runner_temp), "SLEEP_LOG": str(root / "sleeps"),
+        env = {**os.environ, **GIT_ENV, "RUNNER_TEMP": str(runner_temp), "SLEEP_LOG": str(root / "sleeps"),
                "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}", "GIT_ALLOW_PROTOCOL": "file"}
         result = subprocess.run(["bash", "-c", "set -euo pipefail\n" + shell], env=env,
                                 capture_output=True, text=True, timeout=300)
@@ -332,16 +355,24 @@ class CoverageTests(unittest.TestCase):
                 for line in item.get("run", "").splitlines():
                     if line.lstrip().startswith("#") or not NETWORK.search(line):
                         continue
-                    if "pip --isolated install" in line and (
-                            job_name == "shards" or item.get("continue-on-error") is True):
-                        # Hash-pinned PyPI wheels with pip's own retries: once
-                        # per run, or in a step whose failure does not fail the leg.
-                        continue
                     match = NETWORK.search(line)
                     self.assertIn("axiom_network_retry ", line[:match.start()], (item["name"], line))
                     self.assertIn((job_name, item["name"]), RETRY_STEPS, line)
                     wrapped += 1
-        self.assertGreaterEqual(wrapped, 25)
+        self.assertEqual(wrapped, 8)
+        # The detector sees Git network commands in the forms a future step may use.
+        for line in ('git -c protocol.version=2 fetch origin', 'git --no-pager -C "$x" ls-remote origin',
+                     'out="$(git -C "$repo" fetch --depth 1 origin)"'):
+            self.assertTrue(NETWORK.search(line), line)
+        for line in ('git -c core.hooksPath=/dev/null clone --shared --no-checkout "$a" "$b"',
+                     'git -C "$repo" merge-base --is-ancestor "$a" "$b"'):
+            self.assertFalse(NETWORK.search(line), line)
+
+    def test_every_locked_install_step_bounds_a_stalled_git_transfer(self):
+        for name in INSTALL_STEPS:
+            env = step("validate", name).get("env", {})
+            self.assertEqual(env.get("GIT_HTTP_LOW_SPEED_LIMIT"), "1024", name)
+            self.assertEqual(env.get("GIT_HTTP_LOW_SPEED_TIME"), "60", name)
 
     def test_every_leg_checkout_has_a_low_speed_bound(self):
         checkouts = [s for s in JOBS["validate"]["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
