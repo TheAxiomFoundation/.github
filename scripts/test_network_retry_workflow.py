@@ -26,6 +26,7 @@ import re
 import subprocess
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -135,10 +136,14 @@ class RetryFunctionTests(unittest.TestCase):
 
 
     def test_a_try_that_ignores_the_end_signal_is_killed(self):
+        started = time.monotonic()
         result, tries, waits = self.run_retry(
-            '[ "$n" -gt FAIL_FIRST ] || { trap "" TERM; /bin/sleep 60; }', limit="1", fail_first=1)
+            '[ "$n" -gt FAIL_FIRST ] || { trap "" TERM; /bin/sleep 90; }', limit="1", fail_first=1)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((tries, waits), (2, ["10"]))
+        # Killed 30 s after the bound (exit 137), not left to finish its 90 s.
+        self.assertIn("exit status 137", result.stderr)
+        self.assertLess(time.monotonic() - started, 60)
 
     def test_a_failed_try_output_goes_to_the_log(self):
         result, _, _ = self.run_retry('[ "$n" -gt FAIL_FIRST ] || exit 1', fail_first=1)

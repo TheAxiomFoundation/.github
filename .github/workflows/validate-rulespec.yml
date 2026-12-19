@@ -9349,7 +9349,7 @@ jobs:
             oracles_commit="${BASH_REMATCH[3]}"
             oracles_mirror="$(mktemp -d "$RUNNER_TEMP/axiom-oracles-mirror.XXXXXXXX")"
             git init --quiet --bare "$oracles_mirror"
-            axiom_network_retry 180 git -C "$oracles_mirror" fetch --no-tags "$oracles_url" "$oracles_commit"
+            axiom_network_retry 600 git -C "$oracles_mirror" fetch --no-tags "$oracles_url" "$oracles_commit"
             test "$(git -C "$oracles_mirror" rev-parse --verify 'FETCH_HEAD^{commit}')" = "$oracles_commit"
             git -C "$oracles_mirror" update-ref refs/heads/main "$oracles_commit"
             git -C "$oracles_mirror" symbolic-ref HEAD refs/heads/main
