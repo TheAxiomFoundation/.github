@@ -70,15 +70,11 @@ on:
         default: 1
       lean-leg-setup:
         description: >-
-          Shorten each validation leg's setup without removing a check. The
-          runner disk cleanup runs in the background instead of holding the
-          leg for about two minutes (the runner starts with about 86 GB free;
-          the cleanup only frees more), and the axiom-corpus history that
-          proves the corpus pin is on the protected default branch is fetched
-          without file contents (commits and trees only), which that
-          ancestry proof needs; the checkout itself keeps every file. Other
-          dependency histories are fetched in full as before, because later
-          steps check out older encoder commits from them.
+          Shorten each validation leg's setup without removing a check: the
+          runner disk cleanup (the same paths) runs in the background instead
+          of holding the leg for about two minutes. The runner starts with
+          about 86 GB free; the cleanup only frees more. Its log and the free
+          space are printed before the waiver audit.
         required: false
         type: boolean
         default: false
@@ -4070,8 +4066,8 @@ jobs:
             # The same cleanup, detached: it frees the space while the next
             # steps run, instead of holding the leg (about 2 minutes).
             nohup sudo bash -c 'rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
-              /usr/local/.ghcup /opt/hostedtoolcache/CodeQL; docker image prune --all --force' \
-              > /dev/null 2>&1 < /dev/null &
+              /usr/local/.ghcup /opt/hostedtoolcache/CodeQL; docker image prune --all --force; echo "cleanup finished"' \
+              > "$RUNNER_TEMP/background-disk-cleanup.log" 2>&1 < /dev/null &
             echo "Disk cleanup continues in the background."
             exit 0
           fi
@@ -4521,7 +4517,6 @@ jobs:
           RULESPEC_US_SHA: ${{ needs.shards.outputs.rulespec_us_ref }}
           ENCODER_VERIFIER: ${{ needs.shards.outputs.encoder_verifier }}
           PRODUCER_FLOOR: ${{ needs.shards.outputs.axiom_encode_ref }}
-          LEAN_LEG_SETUP: ${{ inputs.lean-leg-setup }}
         run: |
           set -euo pipefail
           # network-retry-start
@@ -4565,13 +4560,7 @@ jobs:
           }
           # network-retry-end
           verify_ancestor() {
-            local repo="$1" expected="$2" history_filter=()
-            # lean-leg-setup: the ancestry proof reads commits only. Fetch the
-            # axiom-corpus history (about 3 minutes in full) without file
-            # contents; its checkout already holds every file of the pin.
-            if [ "${LEAN_LEG_SETUP:-false}" = true ] && [ "${3:-}" = commits-only ]; then
-              history_filter=(--filter=blob:none)
-            fi
+            local repo="$1" expected="$2"
             test "$(git -C "$repo" rev-parse HEAD)" = "$expected" || {
               echo "$repo did not check out expected SHA $expected" >&2; return 1;
             }
@@ -4580,7 +4569,7 @@ jobs:
             # The full depth, as --unshallow fetches, but a retry after a try
             # that already completed the history does not fail; the check
             # below keeps --unshallow's guarantee of a complete history.
-            axiom_network_retry 600 git -C "$repo" fetch --no-tags --depth=2147483647 "${history_filter[@]}" origin "+refs/heads/$default_branch:refs/remotes/origin/$default_branch"
+            axiom_network_retry 600 git -C "$repo" fetch --no-tags --depth=2147483647 origin "+refs/heads/$default_branch:refs/remotes/origin/$default_branch"
             test "$(git -C "$repo" rev-parse --is-shallow-repository)" = false || {
               echo "$repo history is still shallow after the fetch" >&2; return 1;
             }
@@ -4590,7 +4579,7 @@ jobs:
           }
           verify_ancestor "${AXIOM_DEPENDENCY_ROOT}/axiom-encode" "$AXIOM_ENCODE_SHA"
           verify_ancestor "${AXIOM_DEPENDENCY_ROOT}/axiom-rules-engine" "$AXIOM_RULES_ENGINE_SHA"
-          verify_ancestor "${AXIOM_DEPENDENCY_ROOT}/axiom-corpus" "$AXIOM_CORPUS_SHA" commits-only
+          verify_ancestor "${AXIOM_DEPENDENCY_ROOT}/axiom-corpus" "$AXIOM_CORPUS_SHA"
           verify_ancestor "${AXIOM_DEPENDENCY_ROOT}/rulespec-us" "$RULESPEC_US_SHA"
           # encoder-main-verifier-authentication-start
           # In encoder-main mode the verifier (the main tip or the protected
@@ -5774,6 +5763,14 @@ jobs:
           if [ "$(basename "$GITHUB_WORKSPACE")" != "rulespec-us" ]; then
             ln -sfn "${AXIOM_DEPENDENCY_ROOT}/rulespec-us" "$GITHUB_WORKSPACE/../rulespec-us"
           fi
+
+      - name: Report the background disk cleanup
+        if: ${{ inputs.lean-leg-setup }}
+        shell: bash
+        run: |
+          # Report only: a full disk fails the step that hits it either way.
+          tail -n 20 "$RUNNER_TEMP/background-disk-cleanup.log" || true
+          df -h /
 
       - name: Reject obsolete generated files
         if: ${{ matrix.shard == needs.shards.outputs.first }}
