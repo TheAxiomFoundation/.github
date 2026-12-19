@@ -128,7 +128,7 @@ class RetryFunctionTests(unittest.TestCase):
         self.assertIn("::error::Network command", result.stderr)
 
     def test_a_hung_try_is_ended_by_its_bound_and_retried(self):
-        result, tries, waits = self.run_retry('[ "$n" -gt FAIL_FIRST ] || /bin/sleep 30',
+        result, tries, waits = self.run_retry('[ "$n" -gt FAIL_FIRST ] || exec /bin/sleep 30',
                                               limit="1", fail_first=2)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((tries, waits), (3, ["10", "30"]))
@@ -138,7 +138,7 @@ class RetryFunctionTests(unittest.TestCase):
     def test_a_try_that_ignores_the_end_signal_is_killed(self):
         started = time.monotonic()
         result, tries, waits = self.run_retry(
-            '[ "$n" -gt FAIL_FIRST ] || { trap "" TERM; /bin/sleep 90; }', limit="1", fail_first=1)
+            '[ "$n" -gt FAIL_FIRST ] || { trap "" TERM; exec /bin/sleep 90; }', limit="1", fail_first=1)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((tries, waits), (2, ["10"]))
         # Killed 30 s after the bound, not left to finish its 90 s. The status
@@ -146,6 +146,17 @@ class RetryFunctionTests(unittest.TestCase):
         # the timeout itself; the elapsed time is what proves the kill.
         self.assertRegex(result.stderr, r"exit status (124|137)\b")
         self.assertLess(time.monotonic() - started, 60)
+
+    def test_a_process_left_behind_by_a_try_does_not_hold_it_open(self):
+        # A failed try leaves a child that keeps the try's standard output for
+        # 90 s (as a killed command's grandchild can). With a pipe the retry
+        # would wait for it; the try's output goes to a file instead.
+        started = time.monotonic()
+        result, tries, waits = self.run_retry(
+            '[ "$n" -gt FAIL_FIRST ] || { /bin/sleep 90 2>/dev/null & exit 1; }', fail_first=1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((tries, waits), (2, ["10"]))
+        self.assertLess(time.monotonic() - started, 30)
 
     def test_a_failed_try_output_goes_to_the_log(self):
         result, _, _ = self.run_retry('[ "$n" -gt FAIL_FIRST ] || exit 1', fail_first=1)

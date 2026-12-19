@@ -1399,17 +1399,22 @@ jobs:
             local limit="$1" try=1 status output
             shift
             local waits=(10 30 90)
+            output="$(mktemp)"
             while :; do
               status=0
-              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=120 \
-                timeout --kill-after=30 "$limit" "$@")" || status=$?
+              # Standard output goes to a file, not a pipe: a process that the
+              # bound leaves behind cannot hold the try open.
+              GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=120 \
+                timeout --kill-after=30 "$limit" "$@" > "$output" || status=$?
               if [ "$status" -eq 0 ]; then
-                if [ -n "$output" ]; then printf '%s\n' "$output"; fi
+                cat "$output"
+                rm -f "$output"
                 return 0
               fi
               # A failed try's output goes to the log, not to the caller.
-              if [ -n "$output" ]; then printf '%s\n' "$output" >&2; fi
+              cat "$output" >&2
               if [ "$try" -gt "${#waits[@]}" ]; then
+                rm -f "$output"
                 echo "::error::Network command '${*:1:4}' failed $try times; last exit status $status." >&2
                 return "$status"
               fi
@@ -4423,17 +4428,22 @@ jobs:
             local limit="$1" try=1 status output
             shift
             local waits=(10 30 90)
+            output="$(mktemp)"
             while :; do
               status=0
-              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=120 \
-                timeout --kill-after=30 "$limit" "$@")" || status=$?
+              # Standard output goes to a file, not a pipe: a process that the
+              # bound leaves behind cannot hold the try open.
+              GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=120 \
+                timeout --kill-after=30 "$limit" "$@" > "$output" || status=$?
               if [ "$status" -eq 0 ]; then
-                if [ -n "$output" ]; then printf '%s\n' "$output"; fi
+                cat "$output"
+                rm -f "$output"
                 return 0
               fi
               # A failed try's output goes to the log, not to the caller.
-              if [ -n "$output" ]; then printf '%s\n' "$output" >&2; fi
+              cat "$output" >&2
               if [ "$try" -gt "${#waits[@]}" ]; then
+                rm -f "$output"
                 echo "::error::Network command '${*:1:4}' failed $try times; last exit status $status." >&2
                 return "$status"
               fi
@@ -4571,17 +4581,22 @@ jobs:
             local limit="$1" try=1 status output
             shift
             local waits=(10 30 90)
+            output="$(mktemp)"
             while :; do
               status=0
-              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=120 \
-                timeout --kill-after=30 "$limit" "$@")" || status=$?
+              # Standard output goes to a file, not a pipe: a process that the
+              # bound leaves behind cannot hold the try open.
+              GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=120 \
+                timeout --kill-after=30 "$limit" "$@" > "$output" || status=$?
               if [ "$status" -eq 0 ]; then
-                if [ -n "$output" ]; then printf '%s\n' "$output"; fi
+                cat "$output"
+                rm -f "$output"
                 return 0
               fi
               # A failed try's output goes to the log, not to the caller.
-              if [ -n "$output" ]; then printf '%s\n' "$output" >&2; fi
+              cat "$output" >&2
               if [ "$try" -gt "${#waits[@]}" ]; then
+                rm -f "$output"
                 echo "::error::Network command '${*:1:4}' failed $try times; last exit status $status." >&2
                 return "$status"
               fi
@@ -5187,17 +5202,22 @@ jobs:
             local limit="$1" try=1 status output
             shift
             local waits=(10 30 90)
+            output="$(mktemp)"
             while :; do
               status=0
-              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=120 \
-                timeout --kill-after=30 "$limit" "$@")" || status=$?
+              # Standard output goes to a file, not a pipe: a process that the
+              # bound leaves behind cannot hold the try open.
+              GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=120 \
+                timeout --kill-after=30 "$limit" "$@" > "$output" || status=$?
               if [ "$status" -eq 0 ]; then
-                if [ -n "$output" ]; then printf '%s\n' "$output"; fi
+                cat "$output"
+                rm -f "$output"
                 return 0
               fi
               # A failed try's output goes to the log, not to the caller.
-              if [ -n "$output" ]; then printf '%s\n' "$output" >&2; fi
+              cat "$output" >&2
               if [ "$try" -gt "${#waits[@]}" ]; then
+                rm -f "$output"
                 echo "::error::Network command '${*:1:4}' failed $try times; last exit status $status." >&2
                 return "$status"
               fi
@@ -6899,17 +6919,22 @@ jobs:
             local limit="$1" try=1 status output
             shift
             local waits=(10 30 90)
+            output="$(mktemp)"
             while :; do
               status=0
-              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=120 \
-                timeout --kill-after=30 "$limit" "$@")" || status=$?
+              # Standard output goes to a file, not a pipe: a process that the
+              # bound leaves behind cannot hold the try open.
+              GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=120 \
+                timeout --kill-after=30 "$limit" "$@" > "$output" || status=$?
               if [ "$status" -eq 0 ]; then
-                if [ -n "$output" ]; then printf '%s\n' "$output"; fi
+                cat "$output"
+                rm -f "$output"
                 return 0
               fi
               # A failed try's output goes to the log, not to the caller.
-              if [ -n "$output" ]; then printf '%s\n' "$output" >&2; fi
+              cat "$output" >&2
               if [ "$try" -gt "${#waits[@]}" ]; then
+                rm -f "$output"
                 echo "::error::Network command '${*:1:4}' failed $try times; last exit status $status." >&2
                 return "$status"
               fi
@@ -9291,17 +9316,22 @@ jobs:
             local limit="$1" try=1 status output
             shift
             local waits=(10 30 90)
+            output="$(mktemp)"
             while :; do
               status=0
-              output="$(GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=120 \
-                timeout --kill-after=30 "$limit" "$@")" || status=$?
+              # Standard output goes to a file, not a pipe: a process that the
+              # bound leaves behind cannot hold the try open.
+              GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=120 \
+                timeout --kill-after=30 "$limit" "$@" > "$output" || status=$?
               if [ "$status" -eq 0 ]; then
-                if [ -n "$output" ]; then printf '%s\n' "$output"; fi
+                cat "$output"
+                rm -f "$output"
                 return 0
               fi
               # A failed try's output goes to the log, not to the caller.
-              if [ -n "$output" ]; then printf '%s\n' "$output" >&2; fi
+              cat "$output" >&2
               if [ "$try" -gt "${#waits[@]}" ]; then
+                rm -f "$output"
                 echo "::error::Network command '${*:1:4}' failed $try times; last exit status $status." >&2
                 return "$status"
               fi
