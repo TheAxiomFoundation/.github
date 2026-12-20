@@ -121,7 +121,10 @@ on:
           coverage step, which every leg runs alike, runs in chunk 1 only.
           Each chunk leg is a waiver audit partition key of its own, so the
           ledger is dealt over every leg of the run and each record is
-          audited once. An unknown jurisdiction, a count that is not an
+          audited once. A waiver audit cost table
+          (.axiom/validation-waiver-audit-costs.json) has no baseline for a
+          new chunk leg and keeps the unsplit baseline of the jurisdiction
+          leg: refresh its baselines after a change to split-legs. An unknown jurisdiction, a count that is not an
           integer from 1 to 8, a repeated jurisdiction, a value that is not a
           JSON object, more than 256 legs, or explicit validation roots fail
           the shards job before any leg starts; it never falls back to the
