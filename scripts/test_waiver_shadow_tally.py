@@ -120,7 +120,8 @@ def test_store_totals_give_the_reuse_rate_and_the_reuse_misses() -> None:
         {"state": "unsafe", "tally": parsed(store=store_block(would_reuse=10, reused_but_live_differs=2))},
         {"state": "complete", "tally": parsed(store=store_block(records=0, unselected=0, would_reuse=0))},
         {"state": "complete", "tally": parsed()},  # an older collector
-        {"state": "complete", "tally": parsed(store=store_block(unselected="9", refused=True, undecided=1))},
+        {"state": "complete", "tally": parsed(store=store_block(unselected="9", undecided=1))},
+        {"state": "complete", "tally": parsed(store=store_block(refused=True))},
         {"state": "untrusted", "tally": parsed(store=store_block(unselected=1000))},
         {"state": "not-run", "tally": None},
     ]
