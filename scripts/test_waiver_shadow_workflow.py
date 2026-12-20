@@ -958,7 +958,7 @@ def test_collector_fails_on_a_reused_result_that_the_full_audit_contradicts() ->
     [
         "text",
         store(unselected=-1),
-        store(unselected=True),
+        store(unselected=True, would_reuse=0, audited_live={"count": 1}),
         store(would_reuse=35),
         store(would_reuse="30"),
         store(audited_live=4),

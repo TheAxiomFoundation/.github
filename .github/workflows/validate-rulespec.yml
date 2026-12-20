@@ -8864,7 +8864,6 @@ jobs:
               error = store.get("error")
               if (
                   not all(count(store.get(name)) for name in STORE_COUNTS)
-                  or store["would_reuse"] > store["unselected"]
                   or not isinstance(live, dict)
                   or not count(live.get("count"))
                   or store["would_reuse"] + live["count"] > store["unselected"]
