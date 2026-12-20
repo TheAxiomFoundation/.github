@@ -108,7 +108,9 @@ on:
           (chunks), with validate-roots "auto". The value is a JSON object
           that maps a jurisdiction (shard) to its number of legs, for example
           {"us-co": 3, "us": 3}: an integer from 1 to 8 for each, and at most
-          256 legs in the matrix. The jurisdiction's leg keeps its name and
+          256 legs when every jurisdiction runs (also checked on a
+          pull request that runs fewer legs, because its waiver audit keys
+          are that complete list). The jurisdiction's leg keeps its name and
           is chunk 1 (validate (us-co)); its chunk legs follow it in the
           matrix as us-co.2 and us-co.3, and leg-start-order can name them.
           Each chunk leg validates the jurisdiction's root and keeps the
