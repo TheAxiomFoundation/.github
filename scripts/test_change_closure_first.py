@@ -265,7 +265,8 @@ class Wiring(unittest.TestCase):
                            NAMES.index('Build axiom-rules-engine'))
         self.assertEqual(
             STEP['if'],
-            "${{ inputs.change-closure-first && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}",
+            "${{ inputs.change-closure-first && (github.event_name == 'pull_request' || github.event_name == 'merge_group')"
+            " && needs.shards.outputs.pending-waiver-light != 'true' }}",
         )
         self.assertIn('github.event.merge_group.base_sha', STEP['env']['CLOSURE_BASE_SHA'])
         self.assertIn('github.event.pull_request.base.sha', STEP['env']['CLOSURE_BASE_SHA'])
@@ -289,7 +290,8 @@ class Wiring(unittest.TestCase):
         self.assertIn('python -I /opt/axiom-dependency-integrity/check.py verify', STEP['run'])
 
     def test_the_full_step_is_unchanged_and_still_runs(self):
-        self.assertNotIn('if', FULL)
+        # Only a pending-waiver light run (pending-waiver-light-run) skips it.
+        self.assertEqual(FULL.get('if'), "${{ needs.shards.outputs.pending-waiver-light != 'true' }}")
         self.assertIn('mapfile -t rulespec_files < "$RULESPEC_FILE_LIST"', FULL['run'])
 
     def test_fail_fast_only_for_opted_in_merge_groups(self):

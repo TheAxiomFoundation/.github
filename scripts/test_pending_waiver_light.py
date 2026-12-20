@@ -18,6 +18,7 @@ PENDING_WAIVER_CHECK_PYTHON to one, or those cases are skipped.
 """
 import datetime
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -544,12 +545,9 @@ class Wiring(unittest.TestCase):
         value = INPUTS['pending-waiver-light-run']
         self.assertEqual((value['type'], value['default'], value['required']), ('boolean', False, False))
 
-    def test_classifier_runs_only_when_opted_in_for_pull_requests_and_merge_groups(self):
-        self.assertEqual(
-            STEP['if'],
-            "${{ inputs.pending-waiver-light-run && (github.event_name == 'pull_request' "
-            "|| github.event_name == 'merge_group') }}",
-        )
+    def test_classifier_runs_only_when_opted_in(self):
+        # The program refuses other events itself (test_push_event).
+        self.assertEqual(STEP['if'], '${{ inputs.pending-waiver-light-run }}')
         self.assertEqual(STEP['env']['HEAD_SHA'], '${{ github.sha }}')
         self.assertEqual(STEP['env']['MERGE_GROUP_BASE_SHA'], "${{ github.event.merge_group.base_sha || '' }}")
         self.assertEqual(STEP['env']['PR_BASE_SHA'], "${{ github.event.pull_request.base.sha || '' }}")
@@ -617,64 +615,169 @@ class Wiring(unittest.TestCase):
                       .split('# pending-waiver-light-check-end')[0])
 
 
-def light_leg(case, *, bootstrap='', rewound=False, changed='known-validation-gaps.yaml\n',
-              head_entries=None, base_entries_=None, interpreter=None, event='pull_request',
-              without_transition_rules=False):
-    """Run the light leg's check block on a checkout. Returns the process."""
+# A minimal axiom_encode.validation_waivers for CI, which has no axiom-encode:
+# it lets the light check's record-by-record logic run on every pull request.
+# The real verifier runs too when PENDING_WAIVER_CHECK_PYTHON names one.
+STUB_VALIDATION_WAIVERS = """
+import datetime
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+DEFAULT_WAIVER_PATH = "known-validation-gaps.yaml"
+
+
+class ValidationWaiverError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class WaiverEntry:
+    path: str
+    active: tuple = None
+    pending: tuple = None
+
+
+@dataclass(frozen=True)
+class ValidationWaiverSet:
+    entries: dict
+
+
+def load_validation_waivers(path, *, repo_root=None, allow_expired=False, require_paths=True):
+    document = yaml.safe_load(Path(path).read_text())
+    entries = {}
+    for module, states in document["validate_failures"].items():
+        if repo_root is not None and require_paths and not (Path(repo_root) / module).is_file():
+            raise ValidationWaiverError(f"validate_failures path does not exist: {module}")
+        for record in states.values():
+            if not allow_expired and datetime.date.fromisoformat(record["expires"]) <= datetime.date.today():
+                raise ValidationWaiverError(f"{module} expired")
+        def freeze(record):
+            return None if record is None else tuple(sorted(record.items()))
+        entries[module] = WaiverEntry(module, freeze(states.get("active")), freeze(states.get("pending")))
+    return ValidationWaiverSet(entries)
+
+
+def protected_base_transition_issues(base, head, *, changed_paths, **options):
+    return ()
+"""
+
+FAKE_SUPERVISOR = """
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_LOG"], "a") as log:
+    log.write(json.dumps(args) + "\\n")
+modules = args[args.index("--axiom-rules-engine-path") + 2:]
+mode = os.environ.get("FAKE_FINGERPRINT", "pass")
+rows = [{"path": module, "passed": not (mode == "fail" and module.endswith("/b.yaml")),
+         "fingerprint": "sha256:" + "0" * 64} for module in modules]
+if mode == "drop":
+    rows = rows[1:]
+print(json.dumps({"success": mode != "unsuccessful", "root": ".", "modules": rows}))
+"""
+
+CHECK_PYTHON = os.environ.get('PENDING_WAIVER_CHECK_PYTHON', '')
+BASH_MAJOR = int(subprocess.run(['bash', '-c', 'printf %s "${BASH_VERSINFO[0]}"'],
+                                capture_output=True, text=True, check=True).stdout)
+BASH3_MAPFILE = '''mapfile() {
+  [ "$1" = -t ] || return 2
+  eval "$2=()"
+  while IFS= read -r line || [ -n "$line" ]; do eval "$2+=(\\"\\$line\\")"; done
+}
+'''
+
+
+def verifiers():
+    """(label, interpreter, prelude): the stand-in always, the real one if set."""
+    found = [('stand-in', sys.executable, 'import sys; sys.path.insert(0, STUB_DIRECTORY)')]
+    if CHECK_PYTHON:
+        found.append(('axiom-encode', CHECK_PYTHON, ''))
+    return found
+
+
+WITHOUT_TRANSITION_RULES = ('from axiom_encode import validation_waivers as w; '
+                            'w.protected_base_transition_issues = lambda *a, **k: ()')
+
+
+def light_leg(*, bootstrap='', rewound=False, changed='known-validation-gaps.yaml\n',
+              head_entries=None, base_entries_=None, verifier=None, prelude='', event='pull_request',
+              fingerprint='pass'):
+    """Run the light leg's check block on a checkout.
+
+    Returns (process, supervisor calls)."""
     with tempfile.TemporaryDirectory() as directory:
-        root = Path(directory)
+        root = Path(directory) / 'rulespec-us'
         for module in MODULES:
             write(root, module, 'format: rulespec/v1\n')
         base_ledger = render(base_entries() if base_entries_ is None else base_entries_)
         head_ledger = render(with_new(('us/statutes/b.yaml', 'pending', record('b')))
                              if head_entries is None else head_entries)
         write(root, LEDGER, head_ledger)
-        temp = root / '.runner'
-        temp.mkdir()
+        temp = Path(directory) / 'runner'
+        tools = temp / 'bin'
+        stub = temp / 'stub' / 'axiom_encode'
+        stub.mkdir(parents=True)
+        (stub / '__init__.py').write_text('')
+        (stub / 'validation_waivers.py').write_text(STUB_VALIDATION_WAIVERS)
+        tools.mkdir()
+        (tools / 'python').symlink_to(sys.executable)
         (temp / 'base.yaml').write_text(base_ledger)
         (temp / 'changed.txt').write_text(changed)
-        script = LIGHT_CHECK.replace('python -I /opt/axiom-dependency-integrity/check.py verify', 'true')
-        script = script.replace('"/opt/axiom-verification/python/bin/python${PYTHON_VERSION}"',
-                                '"$CHECK_PYTHON"')
-        script = textwrap.dedent(script) + 'echo REACHED-AUDIT\n'
-        if without_transition_rules:
-            # Test the record-by-record check alone: the verifier's transition
-            # rules answer nothing.
-            wrapper = temp / 'python'
+        supervisor = tools / 'supervisor'
+        supervisor.write_text(f'#!{sys.executable}\n' + FAKE_SUPERVISOR)
+        supervisor.chmod(0o755)
+        interpreter = 'false'
+        if verifier is not None:
+            wrapper = tools / 'check-python'
             wrapper.write_text(
-                '#!/bin/sh\nshift 3\nexec "$REAL_PYTHON" -I -B -c "import sys; '
-                'from axiom_encode import validation_waivers as w; '
-                'w.protected_base_transition_issues = lambda *a, **k: (); '
+                '#!/bin/sh\nshift 3\nexec "$REAL_PYTHON" -I -B -c "$PRELUDE\nimport sys\n'
                 'exec(compile(sys.stdin.read(), \'<check>\', \'exec\'))" "$@"\n')
             wrapper.chmod(0o755)
-            real, interpreter = interpreter, str(wrapper)
-        else:
-            real = ''
+            interpreter = str(wrapper)
+            prelude = '\n'.join(part for part in (
+                verifier[2].replace('STUB_DIRECTORY', repr(str(stub.parent))), prelude) if part)
+        script = LIGHT_CHECK.replace('python -I /opt/axiom-dependency-integrity/check.py verify', 'true')
+        script = script.replace('"/opt/axiom-verification/python/bin/python${PYTHON_VERSION}"', '"$CHECK_PYTHON"')
+        script = script.replace('/opt/axiom-verification/axiom-encode-signing-supervisor', '"$FAKE_SUPERVISOR"')
+        script = textwrap.dedent(script) + 'echo REACHED-AUDIT\n'
+        if BASH_MAJOR < 5:
+            # The workflow runs Bash 5. Older local Bash has no mapfile and
+            # calls an empty array unbound under set -u.
+            script = BASH3_MAPFILE + script.replace(
+                '"${light_composer_args[@]}" "${light_dependency_args[@]}"',
+                '${light_composer_args[@]+"${light_composer_args[@]}"} '
+                '${light_dependency_args[@]+"${light_dependency_args[@]}"}')
+        log = temp / 'supervisor.log'
+        log.write_text('')
         env = dict(
             os.environ, PENDING_WAIVER_LIGHT='true', EVENT_NAME=event, BOOTSTRAP_SHA256=bootstrap,
-            CHECK_PYTHON=interpreter or 'false', GITHUB_WORKSPACE=str(root), REAL_PYTHON=real,
+            CHECK_PYTHON=interpreter, REAL_PYTHON=verifier[1] if verifier else '', PRELUDE=prelude,
+            GITHUB_WORKSPACE=str(root), RUNNER_TEMP=str(temp), FAKE_SUPERVISOR=str(supervisor),
+            FAKE_LOG=str(log), FAKE_FINGERPRINT=fingerprint, AXIOM_COMPOSE_REF='',
+            AXIOM_DEPENDENCY_ROOT=str(temp / 'dependencies'), PYTHON_VERSION='3.13',
+            PATH=f'{tools}{os.pathsep}{os.environ["PATH"]}',
         )
         prefix = (f'set -euo pipefail\nbase_ref={"a" * 40}\ncomparison_base={("b" if rewound else "a") * 40}\n'
                   f'protected_base="{temp}/base.yaml"\naudit_changed_paths="{temp}/changed.txt"\n')
-        return run_bash(prefix + script, root, env)
-
-
-CHECK_PYTHON = os.environ.get('PENDING_WAIVER_CHECK_PYTHON', '')
+        result = run_bash(prefix + script, root, env)
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        return result, calls
 
 
 class LightLeg(unittest.TestCase):
     def test_bootstrap_fails_the_leg(self):
-        result = light_leg(self, bootstrap='a' * 64)
+        result, _ = light_leg(bootstrap='a' * 64)
         self.assertEqual(result.returncode, 1)
         self.assertIn('PendingWaiverLight: a bootstrap or a rewound comparison base', result.stderr)
 
     def test_rewound_base_fails_the_leg(self):
-        result = light_leg(self, rewound=True)
+        result, _ = light_leg(rewound=True)
         self.assertEqual(result.returncode, 1)
         self.assertIn('a rewound comparison base', result.stderr)
 
     def test_other_event_fails_the_leg(self):
-        result = light_leg(self, event='push')
+        result, _ = light_leg(event='push')
         self.assertEqual(result.returncode, 1)
         self.assertIn('only for pull requests and merge groups', result.stderr)
 
@@ -682,30 +785,57 @@ class LightLeg(unittest.TestCase):
         for changed in ('known-validation-gaps.yaml\n.axiom/toolchain.toml\n', 'known-validation-gaps.yaml',
                         'README.md\n', ''):
             with self.subTest(changed=changed):
-                result = light_leg(self, changed=changed)
+                result, _ = light_leg(changed=changed)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn('the ratchet did not find exactly the ledger', result.stderr)
 
     def test_failed_interpreter_fails_the_leg(self):
-        result = light_leg(self, interpreter='false')
+        result, calls = light_leg()
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn('REACHED-AUDIT', result.stdout)
+        self.assertEqual(calls, [])
 
-    @unittest.skipUnless(CHECK_PYTHON, 'set PENDING_WAIVER_CHECK_PYTHON to an interpreter with axiom_encode')
-    def test_verifier_accepts_new_pending_records(self):
-        for head in (with_new(('us/statutes/b.yaml', 'pending', record('b'))),
-                     with_new(('us/statutes/a.yaml', 'pending', record('b')),
-                              ('us/statutes/e.yaml', 'pending', record('e')))):
-            result = light_leg(self, head_entries=head, interpreter=CHECK_PYTHON)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn('Pending-waiver light run:', result.stdout)
-            self.assertNotIn('REACHED-AUDIT', result.stdout)
+    def test_new_pending_only_modules_must_pass_the_audits_check(self):
+        head = with_new(('us/statutes/b.yaml', 'pending', record('b')),
+                        ('us/statutes/a.yaml', 'pending', record('1')),
+                        ('us/statutes/e.yaml', 'pending', record('e')))
+        for verifier in verifiers():
+            with self.subTest(verifier[0]):
+                result, calls = light_leg(head_entries=head, verifier=verifier)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('3 new pending record(s), 2 of them in new pending-only entries', result.stdout)
+                self.assertIn('the 2 module(s) of new pending-only entries pass', result.stdout)
+                self.assertNotIn('REACHED-AUDIT', result.stdout)
+                # One call of the audit's own command, for exactly those modules.
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][calls[0].index('--') + 1:calls[0].index('--') + 5], [
+                    '/opt/axiom-verification/axiom-encode', 'validation-waivers', 'fingerprint', '--json'])
+                self.assertEqual(calls[0][-2:], ['us/statutes/b.yaml', 'us/statutes/e.yaml'])
+                for mode, message in (('fail', 'requires the current module to pass: us/statutes/b.yaml'),
+                                      ('drop', 'does not cover exactly the new pending-only modules'),
+                                      ('unsuccessful', 'does not cover exactly the new pending-only modules')):
+                    result, _ = light_leg(head_entries=head, verifier=verifier, fingerprint=mode)
+                    self.assertEqual(result.returncode, 1, (mode, result.stdout))
+                    self.assertIn('PendingWaiverLight: ' , result.stderr)
+                    self.assertIn(message, result.stderr)
+                    self.assertNotIn('REACHED-AUDIT', result.stdout)
 
-    @unittest.skipUnless(CHECK_PYTHON, 'set PENDING_WAIVER_CHECK_PYTHON to an interpreter with axiom_encode')
+    def test_a_pending_record_beside_an_active_one_needs_no_execution(self):
+        # The audit keeps checking the active fingerprint there, as on the base.
+        for verifier in verifiers():
+            with self.subTest(verifier[0]):
+                result, calls = light_leg(head_entries=with_new(('us/statutes/a.yaml', 'pending', record('b'))),
+                                          verifier=verifier)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('1 new pending record(s), 0 of them in new pending-only entries', result.stdout)
+                self.assertEqual(calls, [])
+
     def test_verifier_refuses_every_other_ledger_change(self):
         activate = with_new(('us/statutes/b.yaml', 'pending', record('b')))
         activate['us-ak/statutes/c.yaml'] = {'active': record('c')}
         new_active = with_new(('us/statutes/b.yaml', 'active', record('b')))
+        new_active_and_pending = with_new(('us/statutes/b.yaml', 'active', record('b')),
+                                          ('us/statutes/b.yaml', 'pending', record('e')))
         removed = with_new(('us/statutes/b.yaml', 'pending', record('b')))
         del removed['us/statutes/a.yaml']
         expiry = with_new(('us/statutes/b.yaml', 'pending', record('b')))
@@ -713,43 +843,80 @@ class LightLeg(unittest.TestCase):
         pending_edit = with_new(('us/statutes/b.yaml', 'pending', record('b')))
         pending_edit['us-ny/regulations/d.yaml']['pending'] = record('8')
         missing = with_new(('us/statutes/zz.yaml', 'pending', record('b')))
-        for name, head, message in (
-            ('activation', activate, ''),
-            ('new active', new_active, ''),
+        cases = (
+            ('activation', activate, 'removed or its active record changed'),
+            ('new active', new_active, 'a new entry must hold only a pending record'),
+            ('new active and pending', new_active_and_pending, 'a new entry must hold only a pending record'),
             ('removal', removed, 'removed or its active record changed'),
             ('expiry', expiry, 'removed or its active record changed'),
             ('pending edit', pending_edit, 'the protected-base pending record changed'),
             ('no addition', base_entries(), 'the change adds no pending record'),
             ('missing module', missing, 'the ledger does not parse'),
-        ):
-            for alone in (False, True):
-                with self.subTest(name, record_check_alone=alone):
-                    result = light_leg(self, head_entries=head, interpreter=CHECK_PYTHON,
-                                       without_transition_rules=alone)
-                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                    self.assertIn('PendingWaiverLight', result.stderr)
-                    self.assertIn(message, result.stderr)
-                    self.assertNotIn('REACHED-AUDIT', result.stdout)
+        )
+        for verifier in verifiers():
+            # The real verifier twice: with its transition rules, and without
+            # them, so that the record-by-record check alone is tested too.
+            preludes = ('', WITHOUT_TRANSITION_RULES) if verifier[0] == 'axiom-encode' else ('',)
+            for prelude in preludes:
+                for name, head, message in cases:
+                    with self.subTest(name, verifier=verifier[0], record_check_alone=bool(prelude)):
+                        result, calls = light_leg(head_entries=head, verifier=verifier, prelude=prelude)
+                        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                        self.assertIn('PendingWaiverLight', result.stderr)
+                        if prelude or verifier[0] == 'stand-in' or name in ('removal', 'expiry', 'pending edit',
+                                                                            'no addition', 'missing module'):
+                            self.assertIn(message, result.stderr)
+                        self.assertNotIn('REACHED-AUDIT', result.stdout)
+                        self.assertEqual(calls, [])
 
-    @unittest.skipUnless(CHECK_PYTHON, 'set PENDING_WAIVER_CHECK_PYTHON to an interpreter with axiom_encode')
-    def test_record_check_alone_refuses_a_new_entry_with_an_active_record(self):
-        head = with_new(('us/statutes/b.yaml', 'active', record('b')),
-                        ('us/statutes/b.yaml', 'pending', record('e')))
-        for alone in (False, True):
-            with self.subTest(record_check_alone=alone):
-                result = light_leg(self, head_entries=head, interpreter=CHECK_PYTHON,
-                                   without_transition_rules=alone)
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn('PendingWaiverLight', result.stderr)
-                if alone:
-                    self.assertIn('a new entry must hold only a pending record', result.stderr)
-                self.assertNotIn('REACHED-AUDIT', result.stdout)
 
-    @unittest.skipUnless(CHECK_PYTHON, 'set PENDING_WAIVER_CHECK_PYTHON to an interpreter with axiom_encode')
-    def test_record_check_alone_accepts_new_pending_records(self):
-        result = light_leg(self, interpreter=CHECK_PYTHON, without_transition_rules=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('Pending-waiver light run: 1 new pending record(s)', result.stdout)
+RATCHET_PROGRAM = re.search(
+    r"^# waiver-ratchet-python-start\n.*?<<'PY'\n(.*?)^PY\n# waiver-ratchet-python-end$",
+    RATCHET['run'], re.S | re.M,
+).group(1)
+
+
+class RatchetToLightCheck(unittest.TestCase):
+    """The ratchet program writes the audit change list that the light check
+    requires: exactly the ledger, for an applied change."""
+
+    def ratchet(self, head_entries, *, toolchain_extra=''):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base_ledger = render(base_entries()).encode()
+            head_ledger = render(head_entries).encode()
+            files = {
+                'base.yaml': base_ledger, 'head.yaml': head_ledger,
+                'base.toml': toolchain(base_ledger).encode(),
+                'head.toml': toolchain(head_ledger, toolchain_extra).encode(),
+                'changed.txt': b'.axiom/toolchain.toml\nknown-validation-gaps.yaml\n',
+            }
+            for name, content in files.items():
+                (root / name).write_bytes(content)
+            env = {key: value for key, value in os.environ.items() if key != 'BASE_WORKFLOW_TOOLCHAIN'}
+            result = subprocess.run(
+                [sys.executable, '-I', '-', *(str(root / name) for name in (
+                    'base.yaml', 'head.yaml', 'base.toml', 'head.toml', 'changed.txt', 'audit.txt'))],
+                input=RATCHET_PROGRAM, cwd=root, env=env, capture_output=True, text=True,
+            )
+            audit = (root / 'audit.txt').read_text() if (root / 'audit.txt').exists() else None
+            return result, audit
+
+    def test_applied_change_gives_exactly_the_ledger(self):
+        for head in (with_new(('us/statutes/b.yaml', 'pending', record('b'))),
+                     with_new(('us/statutes/a.yaml', 'pending', record('b')),
+                              ('us/statutes/e.yaml', 'pending', record('e')))):
+            result, audit = self.ratchet(head)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(audit, 'known-validation-gaps.yaml\n')
+            applied, stderr, _ = classify(head)
+            self.assertTrue(applied, stderr)
+
+    def test_other_growth_fails_the_ratchet(self):
+        result, audit = self.ratchet(with_new(('us/statutes/b.yaml', 'active', record('b'))))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('ValidationWaiverRatchetGrowth', result.stderr)
+        self.assertIsNone(audit)
 
 
 if __name__ == '__main__':

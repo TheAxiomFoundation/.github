@@ -7935,14 +7935,18 @@ def test_merge_group_runs_the_full_gate_and_reports_the_required_check() -> None
     assert "run" not in report_upload
     # One more exception: the opt-in early closure validation. It only adds a
     # check that runs before the audit, on pull requests AND merge groups;
-    # the complete "Validate RuleSpec YAML" step has no condition and still
-    # runs in every event, so skipping the early step can skip no gate.
+    # the complete "Validate RuleSpec YAML" step still runs in every event,
+    # so skipping the early step can skip no gate. The only condition on
+    # either is the opt-in pending-waiver light run (pending-waiver-light-run),
+    # which no event decides: the shards job classifies the change itself,
+    # the same way for a pull request and its merge group.
+    light_gate = "needs.shards.outputs.pending-waiver-light != 'true'"
     closure_if = (
         "${{ inputs.change-closure-first && (github.event_name == 'pull_request' "
-        "|| github.event_name == 'merge_group') }}"
+        "|| github.event_name == 'merge_group') && " + light_gate + " }}"
     )
     assert steps["Validate the change closure first"]["if"] == closure_if
-    assert "if" not in steps["Validate RuleSpec YAML"]
+    assert steps["Validate RuleSpec YAML"]["if"] == "${{ " + light_gate + " }}"
     event_conditions = {
         strict_if: None,
         changed_if: None,
@@ -7975,7 +7979,7 @@ def test_merge_group_runs_the_full_gate_and_reports_the_required_check() -> None
     assert collector["name"] == "waiver shadow"
     assert collector["if"] == (
         "${{ !cancelled() && github.event_name == 'pull_request' "
-        "&& needs.shards.result == 'success' }}"
+        "&& needs.shards.result == 'success' && " + light_gate + " }}"
     )
     for name, job in jobs.items():
         needs = job.get("needs", [])

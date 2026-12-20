@@ -193,11 +193,13 @@ on:
           setup, the repository-wide first-leg gates (layout, generated
           guard, repository tests, money atoms), the oracle coverage step
           where it runs today, the toolchain digest check and the waiver
-          ratchet, and then checks the
-          ledgers again with the verifier's own parser and protected-base
-          transition rules. It skips the waiver audit, the change closure,
-          RuleSpec validation, companion tests and proof validation of the
-          unchanged modules, and the report-only waiver shadow job. The
+          ratchet. It then checks the ledgers again with the verifier's own
+          parser and protected-base transition rules, and runs the audit's
+          own check for each new entry that holds only a pending record (its
+          module must pass validation and companion tests). It skips the
+          whole-tree waiver audit, the change closure, RuleSpec validation,
+          companion tests and proof validation of the other modules, and
+          the report-only waiver shadow job. The
           `validate / validate` check is reported as usual. Pushes,
           schedules and manual runs never use it.
         required: false
@@ -2453,9 +2455,10 @@ jobs:
         # "pending-waiver-light" only for a change that adds pending waiver
         # records and does nothing else; every other change, every doubt
         # and every error answers nothing, and the run stays as before. The
-        # step "Compute validation shards" reads the answer.
+        # step "Compute validation shards" reads the answer. The program
+        # refuses every event but pull_request and merge_group itself.
         id: pending_waiver
-        if: ${{ inputs.pending-waiver-light-run && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
+        if: ${{ inputs.pending-waiver-light-run }}
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -2657,7 +2660,8 @@ jobs:
               # Two dots: everything that differs between the base and the
               # head. No rename detection, every kind of change, raw output
               # for the file modes.
-              fields = git("diff", "--raw", "--abbrev=40", "-z", "--no-renames", base, head).split(b"\0")
+              fields = git("-c", "diff.ignoreSubmodules=none", "diff", "--raw", "--abbrev=40", "-z",
+                           "--no-renames", "--ignore-submodules=none", base, head).split(b"\0")
               if fields and fields[-1] == b"":
                   fields.pop()
               if len(fields) % 2:
@@ -7497,9 +7501,15 @@ jobs:
           # (strict schema, unexpired records of existing modules on the
           # head) and its protected-base transition rules, then confirm that
           # the change only adds pending records. A pending record waives no
-          # failure and no module changed, so no audit result can change:
-          # the leg ends here without the waiver audit. Any disagreement
-          # fails the leg; it never falls back to a partial audit.
+          # failure and no module changed, so the audit's verdict on every
+          # existing record is unchanged. One audit check is new: the audit
+          # requires a module whose entry holds only a pending record to pass
+          # (validation and companion tests, with no skip list), and no
+          # earlier run made that check for a new pending-only entry. Run
+          # exactly that check for those modules, with the audit's own
+          # fingerprint command. Then the leg ends without the whole-tree
+          # audit. Any disagreement fails the leg; it never falls back to a
+          # partial audit.
           if [ "${PENDING_WAIVER_LIGHT:-}" = "true" ]; then
             if [ "$EVENT_NAME" != "pull_request" ] && [ "$EVENT_NAME" != "merge_group" ]; then
               echo "::error::PendingWaiverLight: a light run is only for pull requests and merge groups." >&2
@@ -7515,13 +7525,14 @@ jobs:
             fi
             python -I /opt/axiom-dependency-integrity/check.py verify
             "/opt/axiom-verification/python/bin/python${PYTHON_VERSION}" -I -B - \
-              "$protected_base" known-validation-gaps.yaml "$GITHUB_WORKSPACE" "$audit_changed_paths" <<'PENDING_WAIVER_CHECK'
+              "$protected_base" known-validation-gaps.yaml "$GITHUB_WORKSPACE" "$audit_changed_paths" \
+              "$RUNNER_TEMP/pending-waiver-light-modules.txt" <<'PENDING_WAIVER_CHECK'
           import sys
           from pathlib import Path
 
           from axiom_encode import validation_waivers as waivers
 
-          base_path, head_path, root, changed_file = sys.argv[1:]
+          base_path, head_path, root, changed_file, modules_file = sys.argv[1:]
           try:
               head = waivers.load_validation_waivers(head_path, repo_root=root)
               base = waivers.load_validation_waivers(
@@ -7553,9 +7564,59 @@ jobs:
               issues.append("the change adds no pending record")
           if issues:
               raise SystemExit("PendingWaiverLight: not a pending-only ledger change: " + "; ".join(issues))
-          print(f"Pending-waiver light run: {len(added)} new pending record(s); no record "
-                "was changed or removed. The waiver audit is not needed.")
+          # The new entries that hold only a pending record: the audit
+          # requires their modules to pass.
+          pending_only = [path for path in added if head.entries[path].active is None]
+          Path(modules_file).write_text("".join(path + "\n" for path in pending_only))
+          print(f"Pending-waiver light run: {len(added)} new pending record(s), "
+                f"{len(pending_only)} of them in new pending-only entries; no record "
+                "was changed or removed.")
           PENDING_WAIVER_CHECK
+            mapfile -t new_pending_only < "$RUNNER_TEMP/pending-waiver-light-modules.txt"
+            if [ "${#new_pending_only[@]}" -gt 0 ]; then
+              light_dependency_args=()
+              if [ -n "$AXIOM_COMPOSE_REF" ] && [ "$(basename "$GITHUB_WORKSPACE")" != "rulespec-us" ]; then
+                light_dependency_args=(--rulespec-dependency-root "$AXIOM_DEPENDENCY_ROOT/rulespec-us")
+              fi
+              light_composer_args=()
+              if [ -n "$AXIOM_COMPOSE_REF" ]; then
+                test -x /opt/axiom-compose-verification/axiom-compose
+                light_composer_args=(--axiom-compose-path /opt/axiom-compose-verification/axiom-compose)
+              fi
+              light_fingerprints="$RUNNER_TEMP/pending-waiver-light-fingerprints.json"
+              python -I /opt/axiom-dependency-integrity/check.py verify
+              /opt/axiom-verification/axiom-encode-signing-supervisor \
+                --trusted-signing-roots /opt/axiom-verification/signing-trust-roots.json \
+                --trusted-python-runtime-root /opt/axiom-verification/python \
+                --trusted-python-import-root "/opt/axiom-verification/python/lib/python${PYTHON_VERSION}/site-packages" \
+                --trusted-python-package-root "/opt/axiom-verification/python/lib/python${PYTHON_VERSION}/site-packages/axiom_encode" \
+                -- /opt/axiom-verification/axiom-encode validation-waivers fingerprint --json \
+                --root "$GITHUB_WORKSPACE" \
+                --corpus-path "${AXIOM_DEPENDENCY_ROOT}/axiom-corpus" \
+                --axiom-rules-engine-path "${AXIOM_DEPENDENCY_ROOT}/axiom-rules-engine" \
+                "${light_composer_args[@]}" "${light_dependency_args[@]}" \
+                "${new_pending_only[@]}" > "$light_fingerprints"
+              python -I - "$light_fingerprints" "$RUNNER_TEMP/pending-waiver-light-modules.txt" <<'PENDING_WAIVER_PASS'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as handle:
+              report = json.load(handle)
+          with open(sys.argv[2], encoding="utf-8") as handle:
+              expected = handle.read().split()
+          rows = report.get("modules") if isinstance(report, dict) and report.get("success") is True else None
+          if (not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows)
+                  or sorted(row.get("path") for row in rows) != sorted(expected)):
+              raise SystemExit("PendingWaiverLight: the fingerprint report does not cover exactly "
+                               "the new pending-only modules")
+          failing = sorted(row["path"] for row in rows if row.get("passed") is not True)
+          if failing:
+              raise SystemExit("PendingWaiverLight: a pending waiver requires the current module "
+                               "to pass: " + ", ".join(failing))
+          print(f"Pending-waiver light run: the {len(rows)} module(s) of new pending-only "
+                "entries pass. The whole-tree waiver audit is not needed.")
+          PENDING_WAIVER_PASS
+            fi
             exit 0
           fi
           # pending-waiver-light-check-end
