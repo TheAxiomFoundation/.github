@@ -33,6 +33,8 @@ jobs:
         run: python scripts/test_lean_leg_setup.py
       - name: Test the changed-jurisdiction legs of a pull request
         run: python scripts/test_changed_legs.py
+      - name: Test the pending-waiver light run
+        run: python scripts/test_pending_waiver_light.py
       - name: Test the change closure validated first
         run: python scripts/test_change_closure_first.py
       - name: Test the encoder-main verifier mode
