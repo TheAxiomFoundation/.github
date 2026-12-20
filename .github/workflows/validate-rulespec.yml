@@ -217,6 +217,40 @@ on:
         required: false
         type: boolean
         default: false
+      pending-waiver-light-run:
+        description: >-
+          Opt in to a light run for a pull request or a merge group that
+          only adds pending records to the validation waiver ledger
+          (known-validation-gaps.yaml). A pending record waives no failure,
+          so no validation or waiver audit result can change. The shards job
+          parses the base ledger (the pull request base, or the merge
+          group's merge_group.base_sha) and the head ledger strictly and
+          compares them record by record. The light run applies only when
+          the diff holds exactly the ledger and its digest pin
+          (.axiom/toolchain.toml, where only validation_waiver_set_sha256
+          changes, to the head ledger's SHA-256), both ledgers parse, every
+          base record is unchanged in the head, and every other head record
+          is a new pending record of an existing module. Anything else (an
+          activation, a restate, a removal, an expiry or fingerprint change,
+          an edit of a pending record, any other file, an unparseable ledger,
+          a duplicate key, a changed dependency pin or caller input, a
+          bootstrap, a disabled generated guard, any doubt or error) runs as
+          before. A light run has one leg (the first shard). It runs the
+          setup, the repository-wide first-leg gates (layout, generated
+          guard, repository tests, money atoms), the oracle coverage step
+          where it runs today, the toolchain digest check and the waiver
+          ratchet. It then checks the ledgers again with the verifier's own
+          parser and protected-base transition rules, and runs the audit's
+          own check for each new entry that holds only a pending record (its
+          module must pass validation and companion tests). It skips the
+          whole-tree waiver audit, the change closure, RuleSpec validation,
+          companion tests and proof validation of the other modules, and
+          the report-only waiver shadow job. The
+          `validate / validate` check is reported as usual. Pushes,
+          schedules and manual runs never use it.
+        required: false
+        type: boolean
+        default: false
       import-aware-selection:
         description: >-
           Opt in to PR jurisdiction selection using base and head module
@@ -745,6 +779,7 @@ jobs:
       revalidate-shards: ${{ steps.compute.outputs.revalidate-shards }}
       full-targets: ${{ steps.compute.outputs.full-targets }}
       drift-targets-valid: ${{ steps.compute.outputs.drift-targets-valid }}
+      pending-waiver-light: ${{ steps.compute.outputs.pending-waiver-light }}
       axiom_encode_ref: ${{ steps.dependency_inputs.outputs.axiom_encode_ref }}
       axiom_rules_engine_ref: ${{ steps.dependency_inputs.outputs.axiom_rules_engine_ref }}
       axiom_corpus_ref: ${{ steps.dependency_inputs.outputs.axiom_corpus_ref }}
@@ -2479,6 +2514,290 @@ jobs:
           )
           PY
 
+      - name: Classify a pending-waiver-only change
+        # Opt-in (pending-waiver-light-run). The program below answers
+        # "pending-waiver-light" only for a change that adds pending waiver
+        # records and does nothing else; every other change, every doubt
+        # and every error answers nothing, and the run stays as before. The
+        # step "Compute validation shards" reads the answer. The program
+        # refuses every event but pull_request and merge_group itself.
+        id: pending_waiver
+        if: ${{ inputs.pending-waiver-light-run }}
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha || '' }}
+          HEAD_SHA: ${{ github.sha }}
+          DEPENDENCY_PINS_CHANGED: ${{ steps.dependency_inputs.outputs.dependency_pins_changed }}
+          CALLER_INPUTS_CHANGED: ${{ steps.dependency_inputs.outputs.caller_inputs_changed }}
+          RUN_GENERATED_GUARD: ${{ inputs.run-generated-guard }}
+          BOOTSTRAP_SHA256: ${{ inputs.validation-waiver-bootstrap-sha256 }}
+        run: |
+          set -euo pipefail
+          decision_file="$(mktemp)"
+          python -I > "$decision_file" <<'PENDING_WAIVER_LIGHT' || : > "$decision_file"
+          # pending-waiver-light-program-start
+          import datetime
+          import hashlib
+          import os
+          import re
+          import subprocess
+          import sys
+          import unicodedata
+
+          import yaml
+
+          # The schema of axiom_encode.validation_waivers, read strictly:
+          # the same limits, keys, value forms and path rules. The light leg
+          # parses both ledgers again with the verifier's own parser.
+          LEDGER = "known-validation-gaps.yaml"
+          TOOLCHAIN = ".axiom/toolchain.toml"
+          SECTION = "validate_failures"
+          STATES = frozenset({"active", "pending"})
+          METADATA_KEYS = frozenset({"fingerprint", "owner", "issue", "expires"})
+          ROOTS = frozenset({"legislation", "policies", "regulations", "statutes"})
+          MAX_BYTES = 2_000_000
+          MAX_ENTRIES = 10_000
+          MAX_EVENTS = 250_000
+          MAX_DEPTH = 32
+          MAX_SCALAR = 65_536
+          MAX_DAYS = 90
+          SHA = re.compile(r"[0-9a-f]{40}")
+          FINGERPRINT = re.compile(r"sha256:[0-9a-f]{64}")
+          OWNER = re.compile(r"@[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
+          ISSUE = re.compile(r"https://github\.com/TheAxiomFoundation/[A-Za-z0-9_.-]+/issues/[1-9][0-9]*")
+          EXPIRY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+          JURISDICTION = re.compile(r"[a-z]{2}(?:-[a-z0-9]+)*")
+          DIGEST = re.compile(rb'(?m)^validation_waiver_set_sha256 = "(?P<digest>[0-9a-f]{64})"$')
+          TODAY = datetime.datetime.now(datetime.timezone.utc).date()
+
+
+          def full(reason):
+              print(f"pending-waiver-light: not applied ({reason})", file=sys.stderr)
+              raise SystemExit(0)
+
+
+          class UniqueKeyLoader(yaml.SafeLoader):
+              def construct_mapping(self, node, deep=False):
+                  if not isinstance(node, yaml.MappingNode):
+                      full("the ledger holds an unknown node")
+                  mapping = {}
+                  for key_node, value_node in node.value:
+                      if isinstance(key_node, yaml.ScalarNode) and key_node.value == "<<":
+                          full("the ledger holds a YAML merge key")
+                      key = self.construct_object(key_node, deep=True)
+                      if not isinstance(key, str):
+                          full("the ledger holds a key that is not a string")
+                      if key in mapping:
+                          full(f"the ledger repeats the key {key!r}")
+                      mapping[key] = self.construct_object(value_node, deep=True)
+                  return mapping
+
+
+          UniqueKeyLoader.add_constructor(
+              yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+              UniqueKeyLoader.construct_mapping,
+          )
+
+
+          def git(*args):
+              result = subprocess.run(["git", *args], capture_output=True)
+              if result.returncode != 0:
+                  full("a Git object cannot be read")
+              return result.stdout
+
+
+          def module_path(raw):
+              if not isinstance(raw, str) or not raw:
+                  full("a ledger path is not a string")
+              parts = raw.split("/")
+              if (raw != raw.strip() or "\\" in raw or raw.startswith("/")
+                      or any(unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for char in raw)
+                      or any(part in ("", ".", "..") for part in parts) or len(parts) < 3
+                      or JURISDICTION.fullmatch(parts[0]) is None or parts[1] not in ROOTS
+                      or not raw.endswith(".yaml") or parts[-1].rfind(".") <= 0
+                      or raw.endswith(".test.yaml")):
+                  full(f"unsafe ledger path {raw!r}")
+              return raw
+
+
+          def metadata(raw, *, allow_expired):
+              if not isinstance(raw, dict) or set(raw) != METADATA_KEYS:
+                  full("a ledger record does not hold exactly fingerprint, owner, issue and expires")
+              values = [raw[key] for key in ("fingerprint", "owner", "issue", "expires")]
+              if not all(isinstance(value, str) for value in values):
+                  full("a ledger record value is not a string")
+              fingerprint, owner, issue, expires = values
+              if (FINGERPRINT.fullmatch(fingerprint) is None or OWNER.fullmatch(owner) is None
+                      or ISSUE.fullmatch(issue) is None or EXPIRY.fullmatch(expires) is None):
+                  full("a ledger record value has an unknown form")
+              try:
+                  expiry = datetime.date.fromisoformat(expires)
+              except ValueError:
+                  full("a ledger record expiry is not a date")
+              if expiry > TODAY + datetime.timedelta(days=MAX_DAYS):
+                  full(f"a ledger record expires more than {MAX_DAYS} days ahead")
+              if not allow_expired and expiry <= TODAY:
+                  full("a head ledger record has expired")
+              return dict(raw)
+
+
+          def ledger(blob, *, allow_expired):
+              # {(module path, state): record}. Any other form runs as before.
+              raw = git("cat-file", "blob", blob)
+              if len(raw) > MAX_BYTES:
+                  full("the ledger is too large")
+              try:
+                  text = raw.decode("utf-8")
+              except UnicodeDecodeError:
+                  full("the ledger is not UTF-8")
+              depth = events = 0
+              try:
+                  for event in yaml.parse(text, Loader=yaml.SafeLoader):
+                      events += 1
+                      if events > MAX_EVENTS:
+                          full("the ledger has too many YAML events")
+                      if isinstance(event, yaml.AliasEvent) or (
+                              isinstance(event, yaml.NodeEvent) and event.anchor is not None):
+                          full("the ledger holds a YAML alias or anchor")
+                      if isinstance(event, yaml.ScalarEvent) and len(event.value) > MAX_SCALAR:
+                          full("the ledger holds a too long scalar")
+                      if isinstance(event, yaml.CollectionStartEvent):
+                          depth += 1
+                          if depth > MAX_DEPTH:
+                              full("the ledger nests too deeply")
+                      elif isinstance(event, yaml.CollectionEndEvent):
+                          depth -= 1
+                  document = yaml.load(text, Loader=UniqueKeyLoader)
+              except yaml.YAMLError:
+                  full("the ledger does not parse")
+              if not isinstance(document, dict) or set(document) != {SECTION}:
+                  full(f"the ledger root does not hold exactly {SECTION}")
+              entries = document[SECTION]
+              if not isinstance(entries, dict) or len(entries) > MAX_ENTRIES:
+                  full(f"{SECTION} is not a mapping of at most {MAX_ENTRIES} entries")
+              records = {}
+              for raw_path, entry in entries.items():
+                  path = module_path(raw_path)
+                  if not isinstance(entry, dict) or not entry or not set(entry) <= STATES:
+                      full("a ledger entry does not hold only active and/or pending states")
+                  for state, record in entry.items():
+                      records[(path, state)] = metadata(record, allow_expired=allow_expired)
+              return records
+
+
+          def regular_file(head, path):
+              # The module of a new record: one regular file in the head tree.
+              listing = git("ls-tree", "-z", "--full-tree", head, "--", path).split(b"\0")
+              entries = [item for item in listing if item]
+              if len(entries) != 1:
+                  full(f"the module of a new record is not in the head {path!r}")
+              meta, _, name = entries[0].partition(b"\t")
+              if name.decode("utf-8", "replace") != path or meta.split(b" ")[:2] not in (
+                      [b"100644", b"blob"], [b"100755", b"blob"]):
+                  full(f"the module of a new record is not a regular file {path!r}")
+
+
+          def pending_waiver_light():
+              event = os.environ.get("EVENT_NAME", "")
+              if event == "pull_request":
+                  base = os.environ.get("PR_BASE_SHA", "")
+              elif event == "merge_group":
+                  base = os.environ.get("MERGE_GROUP_BASE_SHA", "")
+              else:
+                  full("the event is not pull_request or merge_group")
+              head = os.environ.get("HEAD_SHA", "")
+              if SHA.fullmatch(base) is None or SHA.fullmatch(head) is None:
+                  full("the base and the head are not exact commits")
+              for revision in (base, head):
+                  if git("cat-file", "-t", revision).strip() != b"commit":
+                      full("the base or the head is not a commit")
+              # A head that restores the tree of one of the base's 20
+              # first-parent ancestors has the shape of a protected-main
+              # rollback (the rollback proof's window). For a change this
+              # program admits, the proof refuses to rewind today (an added
+              # record without a module change in the window), so this check
+              # is defense in depth: this job does not run the proof, and the
+              # light leg fails red on a rewound comparison base. It only
+              # sends a re-add of a recently removed record to the full run.
+              head_tree = git("rev-parse", "--verify", head + "^{tree}").strip()
+              earlier = git("log", "--first-parent", "--max-count=21", "--format=%T", base).split()[1:]
+              if head_tree in earlier:
+                  full("the head restores an earlier protected-base tree (a rollback shape)")
+              if os.environ.get("BOOTSTRAP_SHA256", "") != "":
+                  full("a waiver bootstrap is set")
+              if os.environ.get("DEPENDENCY_PINS_CHANGED", "") != "false":
+                  full("a dependency pin changed, or its state is unknown")
+              if os.environ.get("CALLER_INPUTS_CHANGED", "") != "false":
+                  full("a caller input changed, or its state is unknown")
+              if os.environ.get("RUN_GENERATED_GUARD", "") != "true":
+                  full("the generated guard is off")
+              # Two dots: everything that differs between the base and the
+              # head. No rename detection, every kind of change, raw output
+              # for the file modes.
+              fields = git("-c", "diff.ignoreSubmodules=none", "diff", "--raw", "--abbrev=40", "-z",
+                           "--no-renames", "--ignore-submodules=none", base, head).split(b"\0")
+              if fields and fields[-1] == b"":
+                  fields.pop()
+              if len(fields) % 2:
+                  full("the diff has an unknown form")
+              changes = {}
+              for meta, raw in zip(fields[0::2], fields[1::2]):
+                  record = meta.split(b" ")
+                  if len(record) != 5 or record[0] != b":100644" or record[1] != b"100644" or record[4] != b"M":
+                      full("a change is not an edit of a regular file")
+                  changes[raw] = (record[2].decode("ascii"), record[3].decode("ascii"))
+              if set(changes) != {LEDGER.encode(), TOOLCHAIN.encode()} or len(fields) != 4:
+                  full("the change holds other files than the ledger and its digest pin")
+              base_blob, head_blob = changes[LEDGER.encode()]
+              base_ledger, head_ledger = git("cat-file", "blob", base_blob), git("cat-file", "blob", head_blob)
+              # The digest pin: the base pin names the base ledger, and the
+              # head toolchain is the base toolchain with only that pin moved
+              # to the head ledger's digest (as the waiver ratchet requires).
+              base_toolchain, head_toolchain = (git("cat-file", "blob", blob) for blob in changes[TOOLCHAIN.encode()])
+              base_pins = list(DIGEST.finditer(base_toolchain))
+              if (len(base_pins) != 1
+                      or base_pins[0].group("digest") != hashlib.sha256(base_ledger).hexdigest().encode()):
+                  full("the base digest pin does not name the base ledger")
+              expected = (base_toolchain[:base_pins[0].start("digest")]
+                          + hashlib.sha256(head_ledger).hexdigest().encode()
+                          + base_toolchain[base_pins[0].end("digest"):])
+              if head_toolchain != expected:
+                  full("the toolchain change is not exactly the ledger digest pin")
+              base_records = ledger(base_blob, allow_expired=True)
+              head_records = ledger(head_blob, allow_expired=False)
+              for key, record in base_records.items():
+                  if head_records.get(key) != record:
+                      full(f"the record {key[1]} of {key[0]} changed or was removed")
+              added = sorted(key for key in head_records if key not in base_records)
+              if not added:
+                  full("no record was added")
+              for path, state in added:
+                  if state != "pending":
+                      full(f"the new record of {path} is {state}, not pending")
+                  regular_file(head, path)
+              return added
+
+
+          try:
+              added = pending_waiver_light()
+          except SystemExit:
+              raise
+          except BaseException as error:  # fail to the full run, never to a lighter one
+              print(f"pending-waiver-light: not applied (error: {error!r})", file=sys.stderr)
+              raise SystemExit(0)
+          print(f"pending-waiver-light: applied ({len(added)} new pending record(s))", file=sys.stderr)
+          print("pending-waiver-light")
+          # pending-waiver-light-program-end
+          PENDING_WAIVER_LIGHT
+          if [ "$(cat "$decision_file")" = "pending-waiver-light" ]; then
+            echo "mode=pending-waiver-light" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=full" >> "$GITHUB_OUTPUT"
+          fi
+          rm -f "$decision_file"
+
       - name: Compute validation shards
         id: compute
         shell: bash
@@ -2654,6 +2973,7 @@ jobs:
           VERIFIER_SCOPE_DROP: ${{ steps.verifier_scope.outputs.scope_drop }}
           VERIFIER_SCOPE_ADD: ${{ steps.verifier_scope.outputs.scope_add }}
           DRIFT_TARGETS: ${{ inputs.drift-targets }}
+          PENDING_WAIVER_MODE: ${{ steps.pending_waiver.outputs.mode }}
         run: |
           set -euo pipefail
           # Safe defaults also cover callers using explicit validation roots.
@@ -4259,6 +4579,17 @@ jobs:
             fi
             # split-legs-end
             shards=("${selected_shards[@]}")
+            # Opt-in light run (pending-waiver-light-run): the step "Classify
+            # a pending-waiver-only change" found that the change only adds
+            # pending waiver records. One leg, the first shard, runs the
+            # repository-wide gates, the ratchet and the ledger check; it
+            # validates no module and runs no waiver audit. Without the
+            # input the step does not run and this does nothing.
+            if [ "${PENDING_WAIVER_MODE:-}" = "pending-waiver-light" ]; then
+              shards=("${all_shards[0]}")
+              echo "pending-waiver-light=true" >> "$GITHUB_OUTPUT"
+              echo "pending-waiver-light: 1 of ${#all_shards[@]} legs runs (${shards[0]}); it validates no module and runs no waiver audit." >&2
+            fi
             # A leg selected by changed-legs-on-pull-request audits the share
             # of the waiver ledger that it audits in a full run, not the
             # whole ledger: the audit deals the records over these keys, so
@@ -6314,7 +6645,9 @@ jobs:
         # an earlier check: the leg still runs the audit and validates its
         # complete selection in "Validate RuleSpec YAML" below, with the
         # same validator, roots, corpus and skip list.
-        if: ${{ inputs.change-closure-first && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
+        # A pending-waiver light run (pending-waiver-light-run) validates no
+        # module, so it does not run this step either.
+        if: ${{ inputs.change-closure-first && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.shards.outputs.pending-waiver-light != 'true' }}
         shell: bash
         # At most 200 modules and 2 MB (see the program): at the measured
         # 10-20 s per module and worker, at most about 17 minutes on 4 workers.
@@ -7101,6 +7434,7 @@ jobs:
           MIGRATION_CANDIDATE: ${{ steps.migration_authorization.outputs.candidate }}
           EFFECTIVE_BASE: ${{ (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && steps.rollback_rewind.outputs.effective_base || '' }}
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha || '' }}
+          PENDING_WAIVER_LIGHT: ${{ needs.shards.outputs.pending-waiver-light }}
         run: |
           set -euo pipefail
           unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
@@ -7486,6 +7820,133 @@ jobs:
           )
           PY
           # waiver-ratchet-python-end
+          # pending-waiver-light-check-start
+          # A pending-waiver light run (pending-waiver-light-run) has only
+          # this leg. The ratchet above has passed, and it admits new pending
+          # records only for a change of exactly the ledger and its digest
+          # pin. Check both ledgers again with the verifier's own parser
+          # (strict schema, unexpired records of existing modules on the
+          # head) and its protected-base transition rules, then confirm that
+          # the change only adds pending records. A pending record waives no
+          # failure and no module changed, so the audit's verdict on every
+          # existing record is unchanged. One audit check is new: the audit
+          # requires a module whose entry holds only a pending record to pass
+          # (validation and companion tests, with no skip list), and no
+          # earlier run made that check for a new pending-only entry. Run
+          # exactly that check for those modules, with the audit's own
+          # fingerprint command. Then the leg ends without the whole-tree
+          # audit. Any disagreement fails the leg; it never falls back to a
+          # partial audit.
+          if [ "${PENDING_WAIVER_LIGHT:-}" = "true" ]; then
+            if [ "$EVENT_NAME" != "pull_request" ] && [ "$EVENT_NAME" != "merge_group" ]; then
+              echo "::error::PendingWaiverLight: a light run is only for pull requests and merge groups." >&2
+              exit 1
+            fi
+            if [ -n "$BOOTSTRAP_SHA256" ] || [ "$comparison_base" != "$base_ref" ]; then
+              echo "::error::PendingWaiverLight: a bootstrap or a rewound comparison base needs the full run; turn pending-waiver-light-run off for it." >&2
+              exit 1
+            fi
+            if ! printf 'known-validation-gaps.yaml\n' | cmp -s - "$audit_changed_paths"; then
+              echo "::error::PendingWaiverLight: the ratchet did not find exactly the ledger and its digest pin." >&2
+              exit 1
+            fi
+            python -I /opt/axiom-dependency-integrity/check.py verify
+            "/opt/axiom-verification/python/bin/python${PYTHON_VERSION}" -I -B - \
+              "$protected_base" known-validation-gaps.yaml "$GITHUB_WORKSPACE" "$audit_changed_paths" \
+              "$RUNNER_TEMP/pending-waiver-light-modules.txt" <<'PENDING_WAIVER_CHECK'
+          import sys
+          from pathlib import Path
+
+          from axiom_encode import validation_waivers as waivers
+
+          base_path, head_path, root, changed_file, modules_file = sys.argv[1:]
+          try:
+              head = waivers.load_validation_waivers(head_path, repo_root=root)
+              base = waivers.load_validation_waivers(
+                  base_path, repo_root=root, allow_expired=True, require_paths=False,
+              )
+          except waivers.ValidationWaiverError as error:
+              raise SystemExit(f"PendingWaiverLight: the ledger does not parse: {error}")
+          # The audit's own transition rules, on the change list the audit
+          # would get (the ratchet wrote it, and it is exactly the ledger).
+          issues = list(waivers.protected_base_transition_issues(
+              base, head, changed_paths=frozenset(Path(changed_file).read_text().splitlines()),
+          ))
+          added = []
+          for path in sorted(set(base.entries) | set(head.entries)):
+              before, after = base.entries.get(path), head.entries.get(path)
+              if before is None:
+                  if after.active is not None or after.pending is None:
+                      issues.append(f"{path}: a new entry must hold only a pending record")
+                  else:
+                      added.append(path)
+              elif after is None or after.active != before.active:
+                  issues.append(f"{path}: the protected-base entry was removed or its active record changed")
+              elif before.pending is not None:
+                  if after.pending != before.pending:
+                      issues.append(f"{path}: the protected-base pending record changed")
+              elif after.pending is not None:
+                  added.append(path)
+          if not added:
+              issues.append("the change adds no pending record")
+          if issues:
+              raise SystemExit("PendingWaiverLight: not a pending-only ledger change: " + "; ".join(issues))
+          # The new entries that hold only a pending record: the audit
+          # requires their modules to pass.
+          pending_only = [path for path in added if head.entries[path].active is None]
+          Path(modules_file).write_text("".join(path + "\n" for path in pending_only))
+          print(f"Pending-waiver light run: {len(added)} new pending record(s), "
+                f"{len(pending_only)} of them in new pending-only entries; no record "
+                "was changed or removed.")
+          PENDING_WAIVER_CHECK
+            mapfile -t new_pending_only < "$RUNNER_TEMP/pending-waiver-light-modules.txt"
+            if [ "${#new_pending_only[@]}" -gt 0 ]; then
+              light_dependency_args=()
+              if [ -n "$AXIOM_COMPOSE_REF" ] && [ "$(basename "$GITHUB_WORKSPACE")" != "rulespec-us" ]; then
+                light_dependency_args=(--rulespec-dependency-root "$AXIOM_DEPENDENCY_ROOT/rulespec-us")
+              fi
+              light_composer_args=()
+              if [ -n "$AXIOM_COMPOSE_REF" ]; then
+                test -x /opt/axiom-compose-verification/axiom-compose
+                light_composer_args=(--axiom-compose-path /opt/axiom-compose-verification/axiom-compose)
+              fi
+              light_fingerprints="$RUNNER_TEMP/pending-waiver-light-fingerprints.json"
+              python -I /opt/axiom-dependency-integrity/check.py verify
+              /opt/axiom-verification/axiom-encode-signing-supervisor \
+                --trusted-signing-roots /opt/axiom-verification/signing-trust-roots.json \
+                --trusted-python-runtime-root /opt/axiom-verification/python \
+                --trusted-python-import-root "/opt/axiom-verification/python/lib/python${PYTHON_VERSION}/site-packages" \
+                --trusted-python-package-root "/opt/axiom-verification/python/lib/python${PYTHON_VERSION}/site-packages/axiom_encode" \
+                -- /opt/axiom-verification/axiom-encode validation-waivers fingerprint --json \
+                --root "$GITHUB_WORKSPACE" \
+                --corpus-path "${AXIOM_DEPENDENCY_ROOT}/axiom-corpus" \
+                --axiom-rules-engine-path "${AXIOM_DEPENDENCY_ROOT}/axiom-rules-engine" \
+                "${light_composer_args[@]}" "${light_dependency_args[@]}" \
+                "${new_pending_only[@]}" > "$light_fingerprints"
+              python -I - "$light_fingerprints" "$RUNNER_TEMP/pending-waiver-light-modules.txt" <<'PENDING_WAIVER_PASS'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as handle:
+              report = json.load(handle)
+          with open(sys.argv[2], encoding="utf-8") as handle:
+              expected = handle.read().split()
+          rows = report.get("modules") if isinstance(report, dict) and report.get("success") is True else None
+          if (not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows)
+                  or sorted(row.get("path") for row in rows) != sorted(expected)):
+              raise SystemExit("PendingWaiverLight: the fingerprint report does not cover exactly "
+                               "the new pending-only modules")
+          failing = sorted(row["path"] for row in rows if row.get("passed") is not True)
+          if failing:
+              raise SystemExit("PendingWaiverLight: a pending waiver requires the current module "
+                               "to pass: " + ", ".join(failing))
+          print(f"Pending-waiver light run: the {len(rows)} module(s) of new pending-only "
+                "entries pass. The whole-tree waiver audit is not needed.")
+          PENDING_WAIVER_PASS
+            fi
+            exit 0
+          fi
+          # pending-waiver-light-check-end
           # Protected runtimes discard ambient root variables. Route the
           # authenticated canonical checkout explicitly for foreign callers.
           dependency_args=()
@@ -9483,6 +9944,10 @@ jobs:
           PYRATCHET
 
       - name: Validate RuleSpec YAML
+        # Skipped only in a pending-waiver light run (pending-waiver-light-run):
+        # the change adds pending waiver records, which waive no failure, and
+        # changes no module, so no module's result can change.
+        if: ${{ needs.shards.outputs.pending-waiver-light != 'true' }}
         shell: bash
         # Green rulespec-us legs, September 2026: at most 85 minutes.
         timeout-minutes: 120
@@ -9636,6 +10101,8 @@ jobs:
           exit "$status"
 
       - name: Execute RuleSpec companion tests
+        # Skipped only in a pending-waiver light run, as above.
+        if: ${{ needs.shards.outputs.pending-waiver-light != 'true' }}
         shell: bash
         # Green rulespec-us legs, September 2026: at most 33 minutes.
         timeout-minutes: 60
@@ -9876,6 +10343,8 @@ jobs:
           done
 
       - name: Validate RuleSpec proofs and claims
+        # Skipped only in a pending-waiver light run, as above.
+        if: ${{ needs.shards.outputs.pending-waiver-light != 'true' }}
         shell: bash
         env:
           VALIDATE_ROOTS: ${{ steps.resolve_roots.outputs.roots }}
@@ -10412,7 +10881,8 @@ jobs:
     # scripts/waiver_shadow_tally.py.
     name: waiver shadow
     needs: [shards, validate]
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.shards.result == 'success' }}
+    # A pending-waiver light run has no waiver audit, so no shadow record.
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.shards.result == 'success' && needs.shards.outputs.pending-waiver-light != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
