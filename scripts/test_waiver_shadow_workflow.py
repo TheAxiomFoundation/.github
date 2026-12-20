@@ -18,6 +18,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -849,6 +850,10 @@ def test_collector_tally_counts_verdicts() -> None:
         "selection_seconds_sum": None, "unavailable": 0,
         "unsafe": 0, "untrusted": False, "validate_result": "success",
         "verdicts": {"agree": 2, "incremental_extra": 1},
+        "store": {
+            "records": 0, "unselected": 0, "would_reuse": 0, "audited_live": 0,
+            "refused": 0, "undecided": 0, "reused_but_live_differs": 0,
+        },
     }
     assert validate_step_env("SHADOW_EVENT") == "${{ github.event_name }}"
 
@@ -881,6 +886,92 @@ def test_collector_tally_carries_the_selection_time() -> None:
     # A value that is not a number is not counted.
     assert found["selection_seconds_max"] == 41.5
     assert found["selection_seconds_sum"] == 41.75
+
+
+def store(**changes) -> dict:
+    value = {
+        "unselected": 34,
+        "would_reuse": 30,
+        "audited_live": {"count": 4, "reasons": {"key differs from the stored key": 4}},
+        "store_refusal": None,
+        "reused_but_live_differs": [],
+    }
+    value.update(changes)
+    return value
+
+
+def with_stores(*blocks: dict, verdicts: tuple[str, ...] = ()) -> dict:
+    files = complete()
+    for index, (shard, block) in enumerate(zip(SHARDS, blocks)):
+        verdict = verdicts[index] if index < len(verdicts) else "agree"
+        files[f"waiver-shadow-{shard}"]["record.json"] = record(shard, verdict, store=block)
+    return files
+
+
+def test_collector_tally_sums_the_result_store_blocks() -> None:
+    refused = store(
+        would_reuse=0,
+        audited_live={"count": 34, "reasons": {"refused": 34}},
+        store_refusal="result store was not written by a permitted writer",
+    )
+    undecided = store(would_reuse=0, audited_live={"count": 0, "reasons": {}}, error="deadline")
+    result, summary = run_collector(with_stores(store(), refused, undecided))
+    assert result.returncode == 0, result.stdout
+    assert tally(result)["store"] == {
+        "records": 3, "unselected": 102, "would_reuse": 30, "audited_live": 38,
+        "refused": 1, "undecided": 1, "reused_but_live_differs": 0,
+    }
+    assert (
+        "Result store: would reuse 30 of 102 unselected waivers on 3 legs; 1 legs refused "
+        "the store, 1 did not decide, 0 reused results differ from the full audit."
+    ) in summary
+
+
+def test_collector_counts_a_record_without_a_store_block_as_none() -> None:
+    result, summary = run_collector(with_stores(store()))
+    assert result.returncode == 0
+    assert tally(result)["store"]["records"] == 1
+    assert tally(result)["store"]["unselected"] == 34
+    result, summary = run_collector(complete())
+    assert tally(result)["store"]["records"] == 0
+    assert "Result store:" not in summary
+
+
+def test_collector_fails_on_a_reused_result_that_the_full_audit_contradicts() -> None:
+    differs = [{"path": "us/statutes/r.yaml", "why": "fingerprint differs"}]
+    files = with_stores(store(reused_but_live_differs=differs), verdicts=("incremental_missed",))
+    files[f"waiver-shadow-{SHARDS[0]}"]["record.json"]["missed"] = []
+    assert_unsafe(
+        files, f"{SHARDS[0]}: incremental_missed (unsafe): reused but live differs: us/statutes/r.yaml"
+    )
+    result, _ = run_collector(files)
+    assert tally(result)["store"]["reused_but_live_differs"] == 1
+    # A record that lists a reuse miss but claims to agree is unsafe too.
+    assert_unsafe(
+        with_stores(store(reused_but_live_differs=differs)),
+        f"{SHARDS[0]}: result store reused but live differs under verdict agree: us/statutes/r.yaml",
+    )
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        "text",
+        store(unselected=-1),
+        store(unselected=True),
+        store(would_reuse=35),
+        store(would_reuse="30"),
+        store(audited_live=4),
+        store(audited_live={"count": 5}),
+        store(audited_live={"count": None}),
+        store(reused_but_live_differs="x"),
+        store(would_reuse=0, audited_live={"count": 0}, reused_but_live_differs=["x"]),
+        store(store_refusal=3),
+        store(error=["deadline"]),
+    ],
+)
+def test_collector_fails_on_a_malformed_store_block(block) -> None:
+    assert_unsafe(with_stores(block), f"{SHARDS[0]}: malformed result store block")
 
 
 def test_collector_tally_marks_a_run_narrowed_to_some_legs() -> None:
