@@ -8882,6 +8882,8 @@ jobs:
                   return None
               if (refusal is not None or error is not None) and (store["would_reuse"] or differs):
                   return None
+              if error is not None and (live["count"] or refusal is not None):
+                  return None
               paths = [
                   str(item.get("path")) if isinstance(item, dict) else str(item)
                   for item in differs
@@ -8930,7 +8932,9 @@ jobs:
                   return None, "not a regular file"
               try:
                   value = json.loads(path.read_text(encoding="utf-8"))
-              except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+              # A forged integer of more digits than Python converts raises a
+              # plain ValueError, and deep nesting a RecursionError.
+              except (OSError, UnicodeError, ValueError, RecursionError) as exc:
                   return None, f"unreadable ({exc.__class__.__name__})"
               if not isinstance(value, dict):
                   return None, "not a JSON object"
@@ -9056,7 +9060,9 @@ jobs:
                   else:
                       store, live_count, differ_paths, refusal, error = parsed
                       store_totals["records"] += 1
-                      store_totals["unselected"] += store["unselected"]
+                      # An undecided leg says nothing about reuse: its
+                      # unselected waivers stay out of the rate.
+                      store_totals["unselected"] += store["unselected"] if error is None else 0
                       store_totals["would_reuse"] += store["would_reuse"]
                       store_totals["audited_live"] += live_count
                       store_totals["refused"] += refusal is not None

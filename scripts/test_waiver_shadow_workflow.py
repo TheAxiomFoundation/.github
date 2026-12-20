@@ -918,11 +918,11 @@ def test_collector_tally_sums_the_result_store_blocks() -> None:
     result, summary = run_collector(with_stores(store(), refused, undecided))
     assert result.returncode == 0, result.stdout
     assert tally(result)["store"] == {
-        "records": 3, "unselected": 102, "would_reuse": 30, "audited_live": 38,
+        "records": 3, "unselected": 68, "would_reuse": 30, "audited_live": 38,
         "refused": 1, "undecided": 1, "reused_but_live_differs": 0,
     }
     assert (
-        "Result store: would reuse 30 of 102 unselected waivers on 3 legs; 1 legs refused "
+        "Result store: would reuse 30 of 68 unselected waivers on 3 legs; 1 legs refused "
         "the store, 1 did not decide, 0 reused results differ from the full audit."
     ) in summary
 
@@ -973,10 +973,29 @@ def test_collector_fails_on_a_reused_result_that_the_full_audit_contradicts() ->
         store(store_refusal="refused"),
         store(error="deadline", would_reuse=0, audited_live={"count": 0},
               reused_but_live_differs=[{"path": "x"}]),
+        store(error="deadline", would_reuse=0, audited_live={"count": 10**7}),
+        store(error="deadline", store_refusal="refused", would_reuse=0, audited_live={"count": 0}),
     ],
 )
+
 def test_collector_fails_on_a_malformed_store_block(block) -> None:
     assert_unsafe(with_stores(block), f"{SHARDS[0]}: malformed result store block")
+
+
+def test_collector_refuses_a_record_with_an_unconvertible_integer() -> None:
+    # The collector's Python refuses an integer of more than 4300 digits with
+    # a plain ValueError; the record is unsafe and the tally line is printed.
+    files = complete()
+    files[f"waiver-shadow-{SHARDS[0]}"]["record.json"] = record(SHARDS[0], store=store(unselected=10**5000))
+    limit = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(0)
+    try:
+        result, summary = run_collector(files)
+    finally:
+        sys.set_int_max_str_digits(limit)
+    assert result.returncode == 1
+    assert f"{SHARDS[0]}: record unreadable (ValueError)" in summary
+    assert tally(result)["unsafe"] == 1
 
 
 def test_collector_tally_marks_a_run_narrowed_to_some_legs() -> None:
