@@ -39,15 +39,6 @@ def run_guard(value):
     )
 
 
-def resolve(caller_with):
-    """Resolve a caller's `with:` mapping the way GitHub does for this input:
-    the caller's value when it passes one, otherwise the declared default."""
-    declared = INPUTS["matrix-max-parallel"]
-    if "matrix-max-parallel" in caller_with:
-        return caller_with["matrix-max-parallel"]
-    return declared["default"]
-
-
 class Declaration(unittest.TestCase):
     def test_input_is_an_optional_number(self):
         declared = INPUTS["matrix-max-parallel"]
@@ -60,9 +51,16 @@ class Declaration(unittest.TestCase):
         self.assertEqual(default, 20)
 
     def test_missing_input_gives_20(self):
-        self.assertEqual(resolve({}), 20)
-        self.assertEqual(resolve({"lean-leg-setup": True}), 20)
-        self.assertEqual(resolve({"matrix-max-parallel": 52}), 52)
+        # A caller that does not pass the input gets the declared default
+        # (GitHub's rule for an optional workflow_call input). The matrix
+        # reads the input alone, with no fallback that could replace it, and
+        # the guard reads the same input, so both see 20.
+        self.assertEqual(INPUTS["matrix-max-parallel"]["default"], 20)
+        self.assertEqual(JOBS["validate"]["strategy"]["max-parallel"], EXPRESSION)
+        self.assertEqual(guard()["env"]["MATRIX_MAX_PARALLEL"], EXPRESSION)
+        result = run_guard("20")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("max-parallel: 20", result.stdout)
 
     def test_the_default_passes_the_guard(self):
         result = run_guard(str(INPUTS["matrix-max-parallel"]["default"]))
@@ -96,11 +94,15 @@ class Guard(unittest.TestCase):
         self.assertEqual(step.get("shell"), "bash")
 
     def test_guard_runs_before_the_matrix_is_computed(self):
-        # First step of the shards job: a refused value fails the job before
-        # checkout, and the validation matrix needs the shards job.
-        self.assertEqual(SHARD_NAMES[0], GUARD_NAME)
+        # The guard follows the dependency-input protection step (which must
+        # stay the fourth step) and comes before the matrix is computed; the
+        # validation matrix needs the shards job, so a refused value fails
+        # the run before any leg starts.
+        protection = SHARD_NAMES.index("Validate immutable dependency inputs")
+        self.assertEqual(SHARD_NAMES.index(GUARD_NAME), protection + 1)
         self.assertLess(SHARD_NAMES.index(GUARD_NAME), SHARD_NAMES.index("Compute validation shards"))
         self.assertIn("shards", JOBS["validate"]["needs"])
+        self.assertNotIn("if", JOBS["validate"])
 
     def test_values_from_1_to_64_pass(self):
         for value in ("1", "2", "20", "40", "52", "60", "63", "64"):
@@ -120,11 +122,11 @@ class Guard(unittest.TestCase):
 
     def test_bound_leaves_two_full_runs_well_inside_the_org_pool(self):
         # Enterprise plan: 500 concurrent hosted jobs. Two runs of one
-        # repository at the upper bound use about a quarter of the pool.
+        # repository at the upper bound use 128, about a quarter of the pool.
         org_concurrent_jobs = 500
         upper = 64
         self.assertIn(f"-gt {upper}", guard()["run"])
-        self.assertLess(4 * upper, org_concurrent_jobs)
+        self.assertLessEqual(2 * upper, org_concurrent_jobs // 3)
 
 
 if __name__ == "__main__":

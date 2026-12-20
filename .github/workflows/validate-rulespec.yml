@@ -725,21 +725,6 @@ jobs:
       verifier_scope_drop: ${{ steps.verifier_scope.outputs.scope_drop }}
       verifier_scope_add: ${{ steps.verifier_scope.outputs.scope_add }}
     steps:
-      # The validation matrix reads matrix-max-parallel directly and needs
-      # this job, so a refused value stops the run before any leg starts.
-      - name: Validate the matrix max-parallel input
-        shell: bash
-        env:
-          MATRIX_MAX_PARALLEL: ${{ inputs.matrix-max-parallel }}
-        run: |
-          set -euo pipefail
-          value="$MATRIX_MAX_PARALLEL"
-          if [[ ! "$value" =~ ^[1-9][0-9]?$ ]] || [ "$value" -gt 64 ]; then
-            echo "matrix-max-parallel must be an integer from 1 to 64: '$value'" >&2
-            exit 1
-          fi
-          echo "Validation matrix max-parallel: $value"
-
       - name: Checkout rules repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -1443,6 +1428,21 @@ jobs:
               output.write(f"caller_workflows_changed={str(caller_workflows_changed).lower()}\n")
           print("Effective dependency inputs match the protected workflow configuration.")
           PYPINS
+
+      # The validation matrix reads matrix-max-parallel directly and needs
+      # this job, so a refused value stops the run before any leg starts.
+      - name: Validate the matrix max-parallel input
+        shell: bash
+        env:
+          MATRIX_MAX_PARALLEL: ${{ inputs.matrix-max-parallel }}
+        run: |
+          set -euo pipefail
+          value="$MATRIX_MAX_PARALLEL"
+          if [[ ! "$value" =~ ^[1-9][0-9]?$ ]] || [ "$value" -gt 64 ]; then
+            echo "matrix-max-parallel must be an integer from 1 to 64: '$value'" >&2
+            exit 1
+          fi
+          echo "Validation matrix max-parallel: $value"
 
       - name: Resolve the encoder-main verifier and its scope
         id: verifier_scope
