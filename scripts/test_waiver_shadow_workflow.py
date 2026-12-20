@@ -977,7 +977,6 @@ def test_collector_fails_on_a_reused_result_that_the_full_audit_contradicts() ->
         store(error="deadline", store_refusal="refused", would_reuse=0, audited_live={"count": 0}),
     ],
 )
-
 def test_collector_fails_on_a_malformed_store_block(block) -> None:
     assert_unsafe(with_stores(block), f"{SHARDS[0]}: malformed result store block")
 
