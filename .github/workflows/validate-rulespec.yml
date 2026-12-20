@@ -2649,6 +2649,15 @@ jobs:
               for revision in (base, head):
                   if git("cat-file", "-t", revision).strip() != b"commit":
                       full("the base or the head is not a commit")
+              # A head that restores the tree of one of the base's 20
+              # first-parent ancestors has the shape of a protected-main
+              # rollback. The rollback proof may then rewind the waiver
+              # comparison base, and the light leg refuses a rewound base. This
+              # job does not run that proof, so it refuses the shape itself.
+              head_tree = git("rev-parse", "--verify", head + "^{tree}").strip()
+              earlier = git("log", "--first-parent", "--max-count=21", "--format=%T", base).split()[1:]
+              if head_tree in earlier:
+                  full("the head restores an earlier protected-base tree (a rollback shape)")
               if os.environ.get("BOOTSTRAP_SHA256", "") != "":
                   full("a waiver bootstrap is set")
               if os.environ.get("DEPENDENCY_PINS_CHANGED", "") != "false":

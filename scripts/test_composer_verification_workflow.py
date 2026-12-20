@@ -92,13 +92,34 @@ class ComposerWorkflowTests(unittest.TestCase):
                                         env={**os.environ, 'AXIOM_COMPOSE_REF': 'a' * 40}, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.splitlines(), ['--axiom-compose-path', str(binary)])
-        # Four validator invocations: the change closure step (opt-in) runs
-        # the same block as "Validate RuleSpec YAML".
-        self.assertEqual(text.count('composer_args=()'), 4)
-        self.assertEqual(text.count('test -x /opt/axiom-compose-verification/axiom-compose'), 4)
+        # The pending-waiver light run (opt-in) forwards the same way to its
+        # pass check of new pending-only modules.
+        light = '              light_composer_args=()'
+        block = textwrap.dedent(light + text.split(light, 1)[1].split('              fi', 1)[0] + '              fi\n')
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / 'composer'
+            binary.write_text('#!/bin/sh\nexit 0\n')
+            binary.chmod(0o755)
+            for ref, expected in (('a' * 40, ['--axiom-compose-path', str(binary)]), ('', [])):
+                result = subprocess.run(
+                    ['bash', '-c', 'set -eu\n' + block.replace('/opt/axiom-compose-verification/axiom-compose', str(binary))
+                     + '\nprintf "%s\\n" ${light_composer_args[@]+"${light_composer_args[@]}"}'],
+                    env={**os.environ, 'AXIOM_COMPOSE_REF': ref}, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([line for line in result.stdout.splitlines() if line], expected)
+            result = subprocess.run(['bash', '-c', 'set -eu\n' + block.replace(
+                '/opt/axiom-compose-verification/axiom-compose', directory + '/missing')],
+                env={**os.environ, 'AXIOM_COMPOSE_REF': 'a' * 40}, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+        # Five validator invocations: the change closure step (opt-in) runs
+        # the same block as "Validate RuleSpec YAML", and the light run's pass
+        # check is the fifth.
+        self.assertEqual(text.count('composer_args=()'), 5)
+        self.assertEqual(text.count('test -x /opt/axiom-compose-verification/axiom-compose'), 5)
         for command in ['validation-waivers audit "${composer_args[@]}"',
                         '--skip-reviewers "${composer_args[@]}"',
-                        'axiom-encode test "${composer_args[@]}"']:
+                        'axiom-encode test "${composer_args[@]}"',
+                        '"${light_composer_args[@]}" "${light_dependency_args[@]}"']:
             self.assertIn(command, text)
         self.assertLess(text.index('- name: Build protected axiom-compose runtime'), text.index('# waiver-ratchet-python-end'))
         self.assertIn('sudo chmod -R go-w /opt/axiom-compose-verification', text)

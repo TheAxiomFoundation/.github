@@ -169,13 +169,18 @@ def change(root, entries=None, *, ledger_text=None, pin=True, toolchain_extra=''
     return commit(root)
 
 
-def classify(entries=None, *, env=None, base_ledger=None, merge_group=False, **head):
+def classify(entries=None, *, env=None, base_ledger=None, merge_group=False, earlier=None, **head):
     """Run the workflow's classifier on a real two-commit repository.
 
+    With `earlier`, a first commit holds that ledger and the base follows it.
     Returns (applied, stderr, returncode)."""
     with tempfile.TemporaryDirectory(prefix='pending-waiver-light-') as directory:
         root = Path(directory)
-        base = repository(root, base_ledger)
+        if earlier is None:
+            base = repository(root, base_ledger)
+        else:
+            repository(root, render(earlier))
+            base = change(root, base_entries())
         head_sha = change(root, entries, **head)
         variables = dict(ENV, HEAD_SHA=head_sha)
         if merge_group:
@@ -212,6 +217,20 @@ class Case(unittest.TestCase):
 
 class KnownBad(Case):
     """Required known-bad cases. Each must run the full matrix."""
+
+    def test_a_rollback_shape_runs_in_full(self):
+        # The base removed a pending record; the head restores the earlier
+        # tree. The net change only adds that pending record, but the rollback
+        # proof may rewind the comparison base, which the light leg refuses.
+        restored = with_new(('us/statutes/b.yaml', 'pending', record('b')))
+        for merge_group in (False, True):
+            with self.subTest(merge_group=merge_group):
+                self.assertNotApplied('a rollback shape', restored, earlier=restored, merge_group=merge_group)
+
+    def test_an_earlier_different_tree_is_not_a_rollback_shape(self):
+        self.assertApplied(with_new(('us/statutes/b.yaml', 'pending', record('b'))),
+                           earlier=with_new(('us/statutes/b.yaml', 'pending', record('b')),
+                                            ('us/statutes/e.yaml', 'pending', record('e'))))
 
     def test_adds_a_pending_record_and_activates_another(self):
         entries = with_new(('us/statutes/b.yaml', 'pending', record('b')))
