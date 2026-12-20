@@ -169,10 +169,12 @@ def change(root, entries=None, *, ledger_text=None, pin=True, toolchain_extra=''
     return commit(root)
 
 
-def classify(entries=None, *, env=None, base_ledger=None, merge_group=False, earlier=None, **head):
+def classify(entries=None, *, env=None, base_ledger=None, merge_group=False, earlier=None, depth=1,
+             **head):
     """Run the workflow's classifier on a real two-commit repository.
 
-    With `earlier`, a first commit holds that ledger and the base follows it.
+    With `earlier`, a first commit holds that ledger and the base is its
+    first-parent descendant `depth` commits later.
     Returns (applied, stderr, returncode)."""
     with tempfile.TemporaryDirectory(prefix='pending-waiver-light-') as directory:
         root = Path(directory)
@@ -181,6 +183,8 @@ def classify(entries=None, *, env=None, base_ledger=None, merge_group=False, ear
         else:
             repository(root, render(earlier))
             base = change(root, base_entries())
+            for _ in range(depth - 1):
+                base = commit(root)
         head_sha = change(root, entries, **head)
         variables = dict(ENV, HEAD_SHA=head_sha)
         if merge_group:
@@ -226,6 +230,11 @@ class KnownBad(Case):
         for merge_group in (False, True):
             with self.subTest(merge_group=merge_group):
                 self.assertNotApplied('a rollback shape', restored, earlier=restored, merge_group=merge_group)
+
+    def test_the_rollback_window_is_the_proofs_twenty_ancestors(self):
+        restored = with_new(('us/statutes/b.yaml', 'pending', record('b')))
+        self.assertNotApplied('a rollback shape', restored, earlier=restored, depth=20)
+        self.assertApplied(restored, earlier=restored, depth=21)
 
     def test_an_earlier_different_tree_is_not_a_rollback_shape(self):
         self.assertApplied(with_new(('us/statutes/b.yaml', 'pending', record('b'))),
