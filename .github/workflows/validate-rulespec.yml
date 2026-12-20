@@ -101,23 +101,6 @@ on:
         required: false
         type: number
         default: 20
-      leg-start-order:
-        description: >-
-          Optional space-separated shard names to put first in the validation
-          matrix, in this order. It changes only the order of the matrix list.
-          GitHub Actions has been observed to start matrix legs in list order
-          under max-parallel, so the longest legs then do not wait behind
-          shorter ones; that start order is observed behaviour, not a
-          documented guarantee. If it does not hold, legs start in an
-          arbitrary order as they may today: the same legs run the same
-          checks at the same cost. It never adds or removes a leg: a name
-          that is not a selected shard is ignored (and named in the log), and
-          every other selected shard follows in its usual order. The
-          first-shard steps and the waiver audit partition do not depend on
-          this order.
-        required: false
-        type: string
-        default: ""
       # split-legs-start
       split-legs:
         description: >-
@@ -147,6 +130,23 @@ on:
         type: string
         default: ""
       # split-legs-end
+      leg-start-order:
+        description: >-
+          Optional space-separated shard names to put first in the validation
+          matrix, in this order. It changes only the order of the matrix list.
+          GitHub Actions has been observed to start matrix legs in list order
+          under max-parallel, so the longest legs then do not wait behind
+          shorter ones; that start order is observed behaviour, not a
+          documented guarantee. If it does not hold, legs start in an
+          arbitrary order as they may today: the same legs run the same
+          checks at the same cost. It never adds or removes a leg: a name
+          that is not a selected shard is ignored (and named in the log), and
+          every other selected shard follows in its usual order. The
+          first-shard steps and the waiver audit partition do not depend on
+          this order.
+        required: false
+        type: string
+        default: ""
       changed-legs-on-pull-request:
         description: >-
           Opt in to a lighter pull-request run for a monorepo that validates
