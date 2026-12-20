@@ -9376,9 +9376,18 @@ def test_validation_jobs_are_bounded_in_time_and_parallelism() -> None:
         # shards job refuses values outside 1..64). The legacy workflow keeps 20.
         if path == WORKFLOW:
             assert strategy["max-parallel"] == "${{ inputs.matrix-max-parallel }}", path.name
-            inputs = yaml.safe_load(path.read_text())[True]["workflow_call"]["inputs"]
+            document = yaml.safe_load(path.read_text())
+            inputs = document[True]["workflow_call"]["inputs"]
             assert inputs["matrix-max-parallel"]["default"] == 20, path.name
-            largest = 64
+            # The largest value the shards-job guard admits.
+            guard = next(
+                step for step in jobs["shards"]["steps"]
+                if step.get("name") == "Validate the matrix max-parallel input"
+            )
+            bounds = re.findall(r'\[ "\$value" -gt ([0-9]+) \]', guard["run"])
+            assert len(bounds) == 1, guard["run"]
+            largest = int(bounds[0])
+            assert largest == 64, largest
         else:
             assert strategy["max-parallel"] == 20, path.name
             largest = strategy["max-parallel"]

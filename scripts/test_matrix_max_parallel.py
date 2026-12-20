@@ -83,6 +83,8 @@ class Matrix(unittest.TestCase):
         # (env and messages) and once in the matrix strategy.
         strategy_lines = [line for line in TEXT.splitlines() if line.strip().startswith("max-parallel:")]
         self.assertEqual(strategy_lines, [f"      max-parallel: {EXPRESSION}"])
+        # No other key anywhere (a job-level if, env or limit) reads it.
+        self.assertEqual(TEXT.count("inputs.matrix-max-parallel"), 2)
 
 
 class Guard(unittest.TestCase):
