@@ -240,11 +240,14 @@ def coverage_problems(unsplit: dict, split: dict, plan: dict) -> list[str]:
         problems += [f'{jurisdiction} files: {p}' for p in partition_problems(files, file_shares)]
         problems += [f'{jurisdiction} tests: {p}' for p in partition_problems(tests, test_shares)]
         problems += [f'{jurisdiction}: {p}' for p in pairing_problems(file_shares, test_shares)]
-    if 'matrix' in unsplit and 'matrix' in split and split['matrix'] != expanded(unsplit['matrix'], plan):
+    # The same legs (leg-start-order may reorder them; the order is checked
+    # by the Expansion tests and by prove()'s full-push check).
+    if ('matrix' in unsplit and 'matrix' in split
+            and sorted(split['matrix']) != sorted(expanded(unsplit['matrix'], plan))):
         problems.append(f'the split matrix {split["matrix"]} is not the unsplit matrix with its chunk legs')
     for leg, value in split['targets'].items():
         jurisdiction, _, chunk = leg.partition('.')
-        if chunk and leg not in chunk_legs(plan, jurisdiction).values():
+        if chunk and (jurisdiction not in plan or leg not in chunk_legs(plan, jurisdiction).values()):
             problems.append(f'{leg}: a chunk leg outside the plan')
         if jurisdiction not in plan and value != unsplit['targets'].get(leg):
             problems.append(f'{leg}: an unplanned leg selects other targets than without the plan')
@@ -358,8 +361,10 @@ def prove(tree: Path, plan: dict, every: int) -> list[str]:
                     executed = companion_runs(share_tests, '4')
                     if executed != sorted(share_tests):
                         problems.append(f'companion workers in {share_leg} ran other files than its share')
+            # In order: each leg followed by its chunk legs (coverage_problems
+            # compares the legs without their order).
             if split['matrix'] != expanded(plain['matrix'], plan):
-                problems.append('full-push: the split matrix is not the unsplit matrix with chunk legs')
+                problems.append('full-push: the split matrix is not the unsplit matrix with chunk legs, in order')
             # Changed mode: a local commit that edits, adds and removes modules.
             touch_modules(work, plan, every)
             git(work, 'add', '-A')

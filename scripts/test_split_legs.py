@@ -466,6 +466,11 @@ class Coverage(unittest.TestCase):
         self.assertEqual(coverage.coverage_problems(unsplit, extra, plan), [
             "the split matrix ['us-co', 'us-co.2', 'us-co.3'] is not the unsplit matrix with its chunk legs",
             'us-co.3: a chunk leg outside the plan'])
+        stray = {'matrix': good['matrix'] + ['us.2'], 'targets': {**good['targets'], 'us.2': ('full-push', [], [])}}
+        unsplit_us = {**unsplit, 'matrix': ['us-co', 'us']}
+        self.assertIn('us.2: a chunk leg outside the plan', coverage.coverage_problems(unsplit_us, stray, plan))
+        reordered = {**good, 'matrix': ['us-co.2', 'us-co']}
+        self.assertEqual(coverage.coverage_problems(unsplit, reordered, plan), [])
 
     def mutated(self, old, new):
         assert SOURCE.count(old) == 1, old
