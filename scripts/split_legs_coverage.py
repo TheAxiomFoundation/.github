@@ -376,6 +376,8 @@ def prove(tree: Path, plan: dict, every: int) -> list[str]:
                 split = run_legs(work, event='pull_request', base=base, head=head,
                                  split_legs=split_value, legs=names, **extra)
                 problems += [f'{label}: {p}' for p in coverage_problems(unsplit, split, plan)]
+                if split['matrix'] != expanded(unsplit['matrix'], plan):
+                    problems.append(f'{label}: the split matrix is not the unsplit matrix with chunk legs, in order')
                 keys = split.get('audit-partition-keys')
                 report.append(f'{label}: matrix {split["matrix"]}; audit keys '
                               f'{len(json.loads(keys)) if keys else "= matrix"}')
