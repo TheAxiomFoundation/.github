@@ -22,6 +22,11 @@ only some legs (changed-legs-on-pull-request) is `narrowed`: its records are
 counted by verdict, but the run is not a complete comparison and does not
 count toward the number of complete runs. Totals name their event.
 
+With the result store in the shadow, `store` totals the tally lines' store
+blocks: the reuse rate is `would_reuse / unselected`, and
+`runs_with_a_reuse_miss` (a reused result that the full audit of the same
+leg contradicts) must stay at zero.
+
 A complete run in which the full audit flagged no record agrees with every
 selection by construction. `complete_runs_with_a_flagged_record` counts the
 runs that could have shown a miss (the tally line's `full_flagged`); a tally
@@ -116,6 +121,58 @@ def classify(conclusion: str | None, tally: dict | None, *, assume_complete: boo
     return "incomplete"
 
 
+STORE_FIELDS = (
+    "records",
+    "unselected",
+    "would_reuse",
+    "audited_live",
+    "refused",
+    "undecided",
+    "reused_but_live_differs",
+)
+
+
+def store_totals(rows: Iterable[dict]) -> dict:
+    """Sum the tally lines' result store totals over the counted runs.
+
+    Counted are the runs whose verdicts count (complete, narrowed, unsafe).
+    A tally line without a `store` object (an older collector, or a run
+    without the store) adds nothing, and so does a block with any field
+    that is not a count. The reuse rate is would_reuse / unselected, or None with no
+    unselected waiver. A run with a reused result that the full audit
+    contradicts is a miss and must stay at zero.
+    """
+
+    totals = dict.fromkeys(STORE_FIELDS, 0)
+    runs = 0
+    runs_with_a_miss = 0
+    for row in rows:
+        if row["state"] not in ("complete", "narrowed", "unsafe"):
+            continue
+        block = (row.get("tally") or {}).get("store")
+        if not isinstance(block, dict) or not block.get("records"):
+            continue
+        if not all(
+            isinstance(block.get(name), int) and not isinstance(block.get(name), bool) and block[name] >= 0
+            for name in STORE_FIELDS
+        ):
+            # One bad field skips the whole block, so the rate stays a ratio
+            # of one set of runs.
+            continue
+        runs += 1
+        for name in STORE_FIELDS:
+            totals[name] += block[name]
+        differs = block.get("reused_but_live_differs")
+        if isinstance(differs, int) and not isinstance(differs, bool) and differs > 0:
+            runs_with_a_miss += 1
+    return {
+        **totals,
+        "runs": runs,
+        "runs_with_a_reuse_miss": runs_with_a_miss,
+        "reuse_rate": round(totals["would_reuse"] / totals["unselected"], 4) if totals["unselected"] else None,
+    }
+
+
 def summarize(rows: Iterable[dict], *, event: str = "pull_request") -> dict:
     rows = list(rows)
     states = Counter(row["state"] for row in rows)
@@ -156,6 +213,8 @@ def summarize(rows: Iterable[dict], *, event: str = "pull_request") -> dict:
         "inconclusive": verdicts.get("inconclusive", 0),
         "conclusions": dict(sorted(Counter(str(row.get("conclusion")) for row in rows).items())),
         "untrusted_runs": states.get("untrusted", 0),
+        # Result store reuse measured by the shadow (report only).
+        "store": store_totals(rows),
     }
 
 

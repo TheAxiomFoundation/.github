@@ -106,6 +106,34 @@ def test_only_a_complete_run_with_a_flagged_record_can_show_a_miss() -> None:
     assert totals["complete_runs_with_a_flagged_record"] == 1
 
 
+def store_block(**values) -> dict:
+    block = {"records": 3, "unselected": 100, "would_reuse": 60, "audited_live": 40,
+             "refused": 0, "undecided": 0, "reused_but_live_differs": 0}
+    block.update(values)
+    return block
+
+
+def test_store_totals_give_the_reuse_rate_and_the_reuse_misses() -> None:
+    rows = [
+        {"state": "complete", "tally": parsed(store=store_block())},
+        {"state": "narrowed", "tally": parsed(store=store_block(unselected=50, would_reuse=40, audited_live=10))},
+        {"state": "unsafe", "tally": parsed(store=store_block(would_reuse=10, reused_but_live_differs=2))},
+        {"state": "complete", "tally": parsed(store=store_block(records=0, unselected=0, would_reuse=0))},
+        {"state": "complete", "tally": parsed()},  # an older collector
+        {"state": "complete", "tally": parsed(store=store_block(unselected="9", undecided=1))},
+        {"state": "complete", "tally": parsed(store=store_block(refused=True))},
+        {"state": "untrusted", "tally": parsed(store=store_block(unselected=1000))},
+        {"state": "not-run", "tally": None},
+    ]
+    found = tally.summarize(rows)["store"]
+    assert found == {
+        "records": 9, "unselected": 250, "would_reuse": 110, "audited_live": 90,
+        "refused": 0, "undecided": 0, "reused_but_live_differs": 2,
+        "runs": 3, "runs_with_a_reuse_miss": 1, "reuse_rate": 0.44,
+    }
+    assert tally.summarize([])["store"]["reuse_rate"] is None
+
+
 HEAD = "c" * 40
 TWO = [{"sha": "a" * 40}, {"sha": "b" * 40}]
 

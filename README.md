@@ -369,6 +369,25 @@ last 60 push runs on main, 1 (1.7%) failed in the waiver ratchet step. At 13%,
 110 runs give about 14 runs with a flagged record; at 1.7%, about 2, and the
 window then stays open until the third one.
 
+### Result store reuse in the shadow
+
+An encoder with the result store check (axiom-encode, report only) adds a
+`store` block to each shadow record when the audit step passes
+`--read-result-store` with `--incremental-shadow-report`; without the
+verified `--trusted-run-id` and `--trusted-head-sha` the block records a
+refused store. No input of this workflow passes the store yet. The collector then sums the blocks
+into the `store` object of `WAIVER_SHADOW_TALLY` (`records`, `unselected`,
+`would_reuse`, `audited_live`, `refused`, `undecided`,
+`reused_but_live_differs`) and states them in the step summary. `unselected`
+counts only the legs that decided, so an undecided leg (`error`) stays out of
+the reuse rate. A malformed
+block is unsafe, and so is a reused result that the full audit of the same leg
+contradicts (`reused_but_live_differs` above zero). Over a date range,
+`scripts/waiver_shadow_tally.py` reports the `store` totals of the counted
+runs: the reuse rate (`would_reuse / unselected`) and
+`runs_with_a_reuse_miss`, which must stay at zero. A run without the store
+has a `store` object of zeros and adds nothing.
+
 ### Changed-jurisdiction legs on a pull request
 
 The `changed-legs-on-pull-request` input defaults to `false`. It is for a
