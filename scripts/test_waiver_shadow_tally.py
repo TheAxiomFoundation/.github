@@ -126,9 +126,9 @@ def test_store_totals_give_the_reuse_rate_and_the_reuse_misses() -> None:
     ]
     found = tally.summarize(rows)["store"]
     assert found == {
-        "records": 12, "unselected": 250, "would_reuse": 170, "audited_live": 130,
-        "refused": 0, "undecided": 1, "reused_but_live_differs": 2,
-        "runs": 4, "runs_with_a_reuse_miss": 1, "reuse_rate": 0.68,
+        "records": 9, "unselected": 250, "would_reuse": 110, "audited_live": 90,
+        "refused": 0, "undecided": 0, "reused_but_live_differs": 2,
+        "runs": 3, "runs_with_a_reuse_miss": 1, "reuse_rate": 0.44,
     }
     assert tally.summarize([])["store"]["reuse_rate"] is None
 

@@ -8851,8 +8851,12 @@ jobs:
               "reused_but_live_differs": 0,
           }
 
+          # No real count comes near this; a larger one is forged and would
+          # make the tally line too large to print.
+          COUNT_LIMIT = 10**7
+
           def count(value):
-              return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+              return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= COUNT_LIMIT
 
           def store_block(store):
               # The block of one record, or None when it is malformed.
@@ -8866,12 +8870,17 @@ jobs:
                   not all(count(store.get(name)) for name in STORE_COUNTS)
                   or not isinstance(live, dict)
                   or not count(live.get("count"))
-                  or store["would_reuse"] + live["count"] > store["unselected"]
                   or not isinstance(differs, list)
                   or len(differs) > store["would_reuse"]
                   or not (refusal is None or isinstance(refusal, str))
                   or not (error is None or isinstance(error, str))
               ):
+                  return None
+              # A decided block covers exactly the unselected waivers; a
+              # refused or undecided store reuses nothing.
+              if error is None and store["would_reuse"] + live["count"] != store["unselected"]:
+                  return None
+              if (refusal is not None or error is not None) and (store["would_reuse"] or differs):
                   return None
               paths = [
                   str(item.get("path")) if isinstance(item, dict) else str(item)
@@ -9026,7 +9035,7 @@ jobs:
               incremental = record.get("incremental") if isinstance(record.get("incremental"), dict) else {}
               full = record.get("full") if isinstance(record.get("full"), dict) else {}
               flagged = full.get("flagged")
-              if isinstance(flagged, int) and not isinstance(flagged, bool) and flagged > 0:
+              if count(flagged) and flagged > 0:
                   full_flagged += flagged
               seconds = record.get("selection_seconds")
               if (

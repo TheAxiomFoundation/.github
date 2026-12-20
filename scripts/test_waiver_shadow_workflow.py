@@ -965,9 +965,14 @@ def test_collector_fails_on_a_reused_result_that_the_full_audit_contradicts() ->
         store(audited_live={"count": 5}),
         store(audited_live={"count": None}),
         store(reused_but_live_differs="x"),
-        store(would_reuse=0, audited_live={"count": 0}, reused_but_live_differs=["x"]),
+        store(would_reuse=0, audited_live={"count": 34}, reused_but_live_differs=["x"]),
         store(store_refusal=3),
         store(error=["deadline"]),
+        store(unselected=10**7 + 1, would_reuse=10**7 - 3),
+        store(audited_live={"count": 3}),
+        store(store_refusal="refused"),
+        store(error="deadline", would_reuse=0, audited_live={"count": 0},
+              reused_but_live_differs=[{"path": "x"}]),
     ],
 )
 def test_collector_fails_on_a_malformed_store_block(block) -> None:

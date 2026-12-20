@@ -137,8 +137,8 @@ def store_totals(rows: Iterable[dict]) -> dict:
 
     Counted are the runs whose verdicts count (complete, narrowed, unsafe).
     A tally line without a `store` object (an older collector, or a run
-    without the store) adds nothing; a field that is not a count adds
-    nothing. The reuse rate is would_reuse / unselected, or None with no
+    without the store) adds nothing, and so does a block with any field
+    that is not a count. The reuse rate is would_reuse / unselected, or None with no
     unselected waiver. A run with a reused result that the full audit
     contradicts is a miss and must stay at zero.
     """
@@ -152,11 +152,16 @@ def store_totals(rows: Iterable[dict]) -> dict:
         block = (row.get("tally") or {}).get("store")
         if not isinstance(block, dict) or not block.get("records"):
             continue
+        if not all(
+            isinstance(block.get(name), int) and not isinstance(block.get(name), bool) and block[name] >= 0
+            for name in STORE_FIELDS
+        ):
+            # One bad field skips the whole block, so the rate stays a ratio
+            # of one set of runs.
+            continue
         runs += 1
         for name in STORE_FIELDS:
-            value = block.get(name)
-            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-                totals[name] += value
+            totals[name] += block[name]
         differs = block.get("reused_but_live_differs")
         if isinstance(differs, int) and not isinstance(differs, bool) and differs > 0:
             runs_with_a_miss += 1
