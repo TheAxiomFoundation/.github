@@ -9347,7 +9347,8 @@ def test_validation_jobs_are_bounded_in_time_and_parallelism() -> None:
     import yaml
 
     runner_default_minutes = 360
-    org_concurrent_jobs = 60
+    # Enterprise plan (the limit was 60 when max-parallel 20 was set).
+    org_concurrent_jobs = 500
     # Minutes a leg spends before a long step starts (checkouts, toolchains,
     # engine build).
     setup_allowance_minutes = 20
@@ -9370,10 +9371,20 @@ def test_validation_jobs_are_bounded_in_time_and_parallelism() -> None:
             WORKFLOW: "${{ inputs.fail-fast-merge-group && github.event_name == 'merge_group' }}",
             legacy: False,
         }[path], path.name
-        assert strategy["max-parallel"] == 20, path.name
+        # The current workflow takes max-parallel from the caller input
+        # matrix-max-parallel (default 20, the value before the input; the
+        # shards job refuses values outside 1..64). The legacy workflow keeps 20.
+        if path == WORKFLOW:
+            assert strategy["max-parallel"] == "${{ inputs.matrix-max-parallel }}", path.name
+            inputs = yaml.safe_load(path.read_text())[True]["workflow_call"]["inputs"]
+            assert inputs["matrix-max-parallel"]["default"] == 20, path.name
+            largest = 64
+        else:
+            assert strategy["max-parallel"] == 20, path.name
+            largest = strategy["max-parallel"]
         # Two concurrent runs of one repository must leave hosted runners for
         # every other repository in the org.
-        assert 2 * strategy["max-parallel"] < org_concurrent_jobs, path.name
+        assert 2 * largest < org_concurrent_jobs, path.name
 
         step_limits = {
             step["name"]: step["timeout-minutes"]

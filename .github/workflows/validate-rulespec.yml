@@ -89,6 +89,18 @@ on:
         required: false
         type: number
         default: 1
+      matrix-max-parallel:
+        description: >-
+          Most validation legs of one run that run at the same time (the
+          matrix max-parallel). The default, 20, is the value used before
+          this input existed. A value must be an integer from 1 to 64; the
+          shards job refuses any other value before a leg starts. The org
+          plan runs 500 hosted jobs at once, so two runs at 64 still leave
+          most of the pool to other repositories. A larger value only
+          starts more legs at once: every leg runs the same checks.
+        required: false
+        type: number
+        default: 20
       leg-start-order:
         description: >-
           Optional space-separated shard names to put first in the validation
@@ -713,6 +725,21 @@ jobs:
       verifier_scope_drop: ${{ steps.verifier_scope.outputs.scope_drop }}
       verifier_scope_add: ${{ steps.verifier_scope.outputs.scope_add }}
     steps:
+      # The validation matrix reads matrix-max-parallel directly and needs
+      # this job, so a refused value stops the run before any leg starts.
+      - name: Validate the matrix max-parallel input
+        shell: bash
+        env:
+          MATRIX_MAX_PARALLEL: ${{ inputs.matrix-max-parallel }}
+        run: |
+          set -euo pipefail
+          value="$MATRIX_MAX_PARALLEL"
+          if [[ ! "$value" =~ ^[1-9][0-9]?$ ]] || [ "$value" -gt 64 ]; then
+            echo "matrix-max-parallel must be an integer from 1 to 64: '$value'" >&2
+            exit 1
+          fi
+          echo "Validation matrix max-parallel: $value"
+
       - name: Checkout rules repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -4079,10 +4106,11 @@ jobs:
       # the failure instead of after the slowest leg. Pull requests, pushes
       # and schedules always run every leg to the end.
       fail-fast: ${{ inputs.fail-fast-merge-group && github.event_name == 'merge_group' }}
-      # The org plan runs at most 60 hosted jobs at once, and rulespec-us
-      # fans out 52 legs (rulespec-uk 101). Cap one run at a third of the
-      # pool so two concurrent runs still leave room for every other repo.
-      max-parallel: 20
+      # rulespec-us fans out 52 legs (rulespec-uk 101). The default, 20, was
+      # set when the org plan ran 60 hosted jobs at once (a third of that
+      # pool). The Enterprise plan runs 500, so a caller may raise it with
+      # matrix-max-parallel (1 to 64, checked by the shards job).
+      max-parallel: ${{ inputs.matrix-max-parallel }}
       matrix:
         shard: ${{ fromJSON(needs.shards.outputs.matrix) }}
 
