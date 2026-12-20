@@ -273,6 +273,23 @@ class FailClosed(unittest.TestCase):
             result = program('identity', env={'SPLIT_LEGS_PLAN': plan, 'SHARD': shard})
             self.assertEqual(result.stdout.strip(), expected, result.stderr)
 
+    def test_a_chunk_leg_without_the_plan_fails(self):
+        resolve = BY_NAME['Resolve shard validation roots']
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'output'
+            for shard, code in (('us-co.2', 1), ('us-co', 0)):
+                output.write_text('')
+                env = {**os.environ, 'SHARD': shard, 'VALIDATE_ROOTS_INPUT': 'auto', 'GITHUB_OUTPUT': str(output),
+                       'SPLIT_LEGS_PROGRAM': PROGRAM}
+                env.pop('SPLIT_LEGS_PLAN', None)
+                result = subprocess.run(['bash', '-c', resolve['run']], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                if code:
+                    self.assertIn('::error::split-legs: leg us-co.2 is a chunk leg', result.stderr)
+                    self.assertNotIn('roots=', output.read_text())
+                else:
+                    self.assertIn('roots=us-co\n', output.read_text())
+
     def test_a_stored_plan_is_checked_again(self):
         for plan in ('', '{}', '{"us-co": 9}', '{"us-co": "3"}', '{"US": 2}', '[]', '{"us-co":2,"us-co":3}'):
             with self.subTest(plan=plan):

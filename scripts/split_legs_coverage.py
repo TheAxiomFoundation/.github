@@ -9,8 +9,10 @@ dropped, none in two chunks, and each module with its companion test. The
 change closure (change-closure-first) and the companion-test workers inside a
 chunk leg are checked the same way.
 
-Use it on any rulespec checkout (read-only: changed mode works in a temporary
-worktree with local commits that are never pushed):
+Use it on any rulespec checkout. The checkout's files and branches are not
+changed: changed mode works in a temporary detached worktree (removed at the
+end) with local commits that are never pushed; those commits stay as
+unreferenced objects in the checkout's object store until git prunes them:
 
     python scripts/split_legs_coverage.py --tree ../rulespec-us \\
         --plan '{"us-co": 3, "us": 3}'

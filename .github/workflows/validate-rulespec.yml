@@ -4575,6 +4575,11 @@ jobs:
               echo "split-chunks=$split_legs_chunks"
             } >> "$GITHUB_OUTPUT"
             echo "split-legs: leg $SHARD is chunk $split_legs_chunk of $split_legs_chunks of $split_legs_jurisdiction"
+          elif [[ "$SHARD" == *.* ]]; then
+            # A chunk leg name without the plan (a lost shards-job output):
+            # fail rather than validate a root that does not exist.
+            echo "::error::split-legs: leg $SHARD is a chunk leg, but the run has no split-legs plan" >&2
+            exit 1
           fi
           # split-legs-end
           echo "roots=$roots" >> "$GITHUB_OUTPUT"
