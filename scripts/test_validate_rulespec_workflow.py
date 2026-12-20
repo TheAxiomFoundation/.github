@@ -9788,7 +9788,10 @@ def test_whole_repo_oracle_coverage_fails_on_empty_only_on_opt_in() -> None:
     steps = {step.get("name"): step for step in workflow["jobs"]["validate"]["steps"]}
     step = steps["Validate PolicyEngine oracle coverage classification"]
     assert step["env"] == {
-        "ORACLE_COVERAGE_FAIL_ON_EMPTY": "${{ inputs.oracle-coverage-fail-on-empty }}"
+        "ORACLE_COVERAGE_FAIL_ON_EMPTY": "${{ inputs.oracle-coverage-fail-on-empty }}",
+        # split-legs: the whole-repo check runs in chunk 1 only
+        # (scripts/test_split_legs.py); unset, it runs as before.
+        "SPLIT_LEGS_CHUNK": "${{ steps.resolve_roots.outputs.split-chunk }}",
     }, step["env"]
     assert "${{" not in step["run"]
     bash = shutil.which("bash")

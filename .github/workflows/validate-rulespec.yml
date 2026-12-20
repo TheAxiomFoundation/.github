@@ -101,6 +101,40 @@ on:
         required: false
         type: number
         default: 20
+      # split-legs-start
+      split-legs:
+        description: >-
+          Opt in to run a long jurisdiction's validation leg as several legs
+          (chunks), with validate-roots "auto". The value is a JSON object
+          that maps a jurisdiction (shard) to its number of legs, for example
+          {"us-co": 3, "us": 3}: an integer from 1 to 8 for each, and at most
+          256 legs in the complete expanded list of legs (checked in every
+          run, also in one that runs fewer legs). The jurisdiction's leg
+          keeps its name and
+          is chunk 1 (validate (us-co)); its chunk legs follow it in the
+          matrix as us-co.2 and us-co.3, and leg-start-order can name them.
+          Each chunk leg validates the jurisdiction's root and keeps the
+          share of the jurisdiction's selected modules and companion tests
+          that a hash of the module path deals to it (a module and its test
+          always together), so each selected file is validated, tested and
+          proof-checked in exactly one chunk; the change closure of
+          change-closure-first is dealt the same way. The repository-wide
+          gates stay on the first leg, and the whole-repository oracle
+          coverage step, which every leg runs alike, runs in chunk 1 only.
+          Each chunk leg is a waiver audit partition key of its own, so the
+          ledger is dealt over every leg of the run and each record is
+          audited once. A waiver audit cost table
+          (.axiom/validation-waiver-audit-costs.json) has no baseline for a
+          new chunk leg and keeps the unsplit baseline of the jurisdiction
+          leg: refresh its baselines after a change to split-legs. An unknown jurisdiction, a count that is not an
+          integer from 1 to 8, a repeated jurisdiction, a value that is not a
+          JSON object, more than 256 legs, or explicit validation roots fail
+          the shards job before any leg starts; it never falls back to the
+          unsplit matrix. The default (empty) keeps today's matrix.
+        required: false
+        type: string
+        default: ""
+      # split-legs-end
       leg-start-order:
         description: >-
           Optional space-separated shard names to put first in the validation
@@ -705,6 +739,9 @@ jobs:
       allowed-extra: ${{ steps.compute.outputs.allowed-extra }}
       caller-validation-roots: ${{ steps.compute.outputs.caller-validation-roots }}
       caller-roots-mode: ${{ steps.compute.outputs.caller-roots-mode }}
+      # split-legs-start
+      split-legs: ${{ steps.compute.outputs.split-legs }}
+      # split-legs-end
       revalidate-shards: ${{ steps.compute.outputs.revalidate-shards }}
       full-targets: ${{ steps.compute.outputs.full-targets }}
       drift-targets-valid: ${{ steps.compute.outputs.drift-targets-valid }}
@@ -2461,6 +2498,159 @@ jobs:
           PR_BASE_REF: ${{ github.event.pull_request.base.ref || '' }}
           DEPENDENCY_PINS_CHANGED: ${{ steps.dependency_inputs.outputs.dependency_pins_changed }}
           LEG_START_ORDER: ${{ inputs.leg-start-order }}
+          # split-legs-start
+          SPLIT_LEGS: ${{ inputs.split-legs }}
+          # One program for the shards job and the validation legs: `plan`
+          # checks the input, `expand` adds the chunk legs to a list of legs,
+          # `identity` names a leg's jurisdiction and chunk, and `filter`
+          # keeps a chunk's share of target lists.
+          SPLIT_LEGS_PROGRAM: &split-legs-program |
+            import hashlib
+            import json
+            import os
+            import re
+            import sys
+
+            # Most legs of one jurisdiction, and of one matrix (the GitHub
+            # Actions limit for a matrix).
+            MOST_CHUNKS = 8
+            MOST_LEGS = 256
+            JURISDICTION = re.compile(r"[a-z]{2}(?:-[a-z0-9-]+)*")
+            CHUNK_LEG = re.compile(r"(?P<jurisdiction>[a-z]{2}(?:-[a-z0-9-]+)*)\.(?P<chunk>[1-9][0-9]*)")
+            NUMBER = re.compile(r"[1-9][0-9]*")
+            COMPANION = re.compile(rb"\.test\.(ya?ml)\Z")
+
+
+            def refuse(message):
+                print(f"::error::split-legs: {message}", file=sys.stderr)
+                raise SystemExit(1)
+
+
+            def unique_keys(pairs):
+                mapping = {}
+                for key, value in pairs:
+                    if key in mapping:
+                        refuse(f"the jurisdiction {key!r} is named twice")
+                    mapping[key] = value
+                return mapping
+
+
+            def load(text, what):
+                try:
+                    return json.loads(text, object_pairs_hook=unique_keys,
+                                      parse_constant=lambda constant: refuse(f"{constant} is not a count"))
+                except ValueError as error:
+                    refuse(f"{what} is not valid JSON ({error})")
+
+
+            def checked(plan, shards, what):
+                if type(plan) is not dict or not plan:
+                    refuse(f'{what} must be a JSON object that names at least one jurisdiction, for example {{"us-co": 3}}')
+                for jurisdiction, count in plan.items():
+                    if jurisdiction not in shards:
+                        refuse(f"{jurisdiction!r} is not a jurisdiction (shard) of this repository")
+                    if type(count) is not int or not 1 <= count <= MOST_CHUNKS:
+                        refuse(f"the count of {jurisdiction} must be an integer from 1 to {MOST_CHUNKS}: {count!r}")
+                return dict(sorted(plan.items()))
+
+
+            def stored_plan():
+                # The plan that the shards job wrote, checked again before use.
+                plan = load(os.environ.get("SPLIT_LEGS_PLAN", ""), "the stored plan")
+                names = [name for name in plan if JURISDICTION.fullmatch(name)] if type(plan) is dict else []
+                return checked(plan, names, "the stored plan")
+
+
+            def expand(names, plan):
+                # Each leg, followed by its chunk legs: us-co, us-co.2, us-co.3.
+                legs = []
+                for name in names:
+                    if JURISDICTION.fullmatch(name) is None:
+                        refuse(f"{name!r} is not a jurisdiction leg")
+                    legs.append(name)
+                    legs.extend(f"{name}.{chunk}" for chunk in range(2, plan.get(name, 1) + 1))
+                if len(set(legs)) != len(legs):
+                    refuse("the matrix would name a leg twice")
+                if len(legs) > MOST_LEGS:
+                    refuse(f"{len(legs)} legs, more than the {MOST_LEGS} that one matrix can hold")
+                return legs
+
+
+            def identity(shard, plan):
+                match = CHUNK_LEG.fullmatch(shard)
+                if match is not None:
+                    jurisdiction, chunk = match["jurisdiction"], int(match["chunk"])
+                    if not 2 <= chunk <= plan.get(jurisdiction, 1):
+                        refuse(f"{shard} is not a chunk leg of the plan")
+                elif JURISDICTION.fullmatch(shard) is not None:
+                    jurisdiction, chunk = shard, 1
+                else:
+                    refuse(f"{shard!r} is not a jurisdiction leg or a chunk leg")
+                return jurisdiction, chunk, plan.get(jurisdiction, 1)
+
+
+            def owner(entry, chunks):
+                # The chunk of a target: a hash of its module path, so a module
+                # and its companion test always fall to the same chunk.
+                key = COMPANION.sub(rb".\1", entry)
+                return int.from_bytes(hashlib.sha256(key).digest()[:8], "big") % chunks + 1
+
+
+            def deal(entries, chunks):
+                # Each entry goes to one chunk. The chunks of a leg partition
+                # its list because every chunk leg of a jurisdiction selects
+                # the same list (the same commit, roots and shards outputs)
+                # and deals it with the same count; scripts/test_split_legs.py
+                # and scripts/split_legs_coverage.py check that, not this step.
+                shares = {chunk: [] for chunk in range(1, chunks + 1)}
+                for entry in entries:
+                    chunk = owner(entry, chunks)
+                    if chunk not in shares:
+                        refuse(f"a target fell to chunk {chunk} of {chunks}")
+                    shares[chunk].append(entry)
+                return shares
+
+
+            def number(text, low, high, what):
+                if NUMBER.fullmatch(text) is None or not low <= int(text) <= high:
+                    refuse(f"{what} must be an integer from {low} to {high}: {text!r}")
+                return int(text)
+
+
+            def filter_lists(arguments):
+                if len(arguments) < 3:
+                    refuse("filter needs a chunk, a count of chunks and at least one list")
+                chunks = number(arguments[1], 2, MOST_CHUNKS, "the count of chunks")
+                chunk = number(arguments[0], 1, chunks, "the chunk")
+                for path in arguments[2:]:
+                    with open(path, "rb") as handle:
+                        data = handle.read()
+                    if data and not data.endswith(b"\n"):
+                        refuse(f"{os.path.basename(path)} does not end with a newline")
+                    entries = data.split(b"\n")[:-1]
+                    if b"" in entries or len(set(entries)) != len(entries):
+                        refuse(f"{os.path.basename(path)} holds an empty or repeated target")
+                    mine = deal(entries, chunks)[chunk]
+                    with open(path, "wb") as handle:
+                        handle.write(b"".join(entry + b"\n" for entry in mine))
+                    print(f"split-legs: chunk {chunk} of {chunks} keeps {len(mine)} of "
+                          f"{len(entries)} targets of {os.path.basename(path)}", file=sys.stderr)
+
+
+            command = sys.argv[1] if len(sys.argv) > 1 else ""
+            if command == "plan":
+                plan = load(os.environ.get("SPLIT_LEGS", ""), "split-legs")
+                plan = checked(plan, os.environ.get("ALL_SHARDS", "").split(), "split-legs")
+                print(json.dumps(plan, separators=(",", ":")))
+            elif command == "expand":
+                print("\n".join(expand(sys.stdin.read().split(), stored_plan())))
+            elif command == "identity":
+                print(*identity(os.environ.get("SHARD", ""), stored_plan()))
+            elif command == "filter":
+                filter_lists(sys.argv[2:])
+            else:
+                refuse(f"unknown command {command!r}")
+          # split-legs-end
           VERIFIER_SCOPE_DROP: ${{ steps.verifier_scope.outputs.scope_drop }}
           VERIFIER_SCOPE_ADD: ${{ steps.verifier_scope.outputs.scope_add }}
           DRIFT_TARGETS: ${{ inputs.drift-targets }}
@@ -2602,6 +2792,31 @@ jobs:
               fi
             fi
           fi
+          # split-legs-start
+          # Opt-in (split-legs). The input is checked here, before any leg
+          # starts: a value that is not valid fails this job and never falls
+          # back to the unsplit matrix. The default (empty) leaves the plan
+          # empty, and every split-legs block below then does nothing. A
+          # harness that runs this step without the input leaves it unset.
+          split_legs_plan=""
+          if [ -n "${SPLIT_LEGS:-}" ]; then
+            if [ "$roots_mode" != "auto" ]; then
+              # roots_mode is the resolved mode: the caller-roots check above
+              # turns "auto" into explicit roots when a tree's caller roots are
+              # not valid or name a root outside the auto shards.
+              echo "::error::split-legs: needs validate-roots \"auto\"; this run resolved explicit roots ($roots_mode, from the validate-roots input or the caller-roots check) and validates them in one leg" >&2
+              exit 1
+            fi
+            split_legs_plan="$(ALL_SHARDS="${all_shards[*]}" python3 -I -c "$SPLIT_LEGS_PROGRAM" plan)"
+            echo "split-legs=$split_legs_plan" >> "$GITHUB_OUTPUT"
+            echo "split-legs: $split_legs_plan" >&2
+          fi
+          # Prints the legs it is given, each followed by its chunk legs.
+          split_legs_expand() {
+            printf '%s\n' "$@" | SPLIT_LEGS_PLAN="$split_legs_plan" python3 -I -c "$SPLIT_LEGS_PROGRAM" expand
+          }
+          split_legs_expanded=false
+          # split-legs-end
           if [ "$roots_mode" = "auto" ] && [ "${CALLER_INPUTS_CHANGED:-false}" = "true" ]; then
             shards=("${all_shards[@]}")
           elif [ "$roots_mode" = "auto" ]; then
@@ -4024,6 +4239,25 @@ jobs:
                 echo 'full-targets=true' >> "$GITHUB_OUTPUT"
               fi
             fi
+            # split-legs-start
+            # Each selected leg of a planned jurisdiction is followed by its
+            # chunk legs. The complete shard list grows the same way, so it
+            # stays the audit keys of a narrowed run (below) and its first
+            # entry stays a jurisdiction leg.
+            if [ -n "$split_legs_plan" ]; then
+              split_legs_expanded=true
+              split_legs_names="$(split_legs_expand "${selected_shards[@]}")"
+              selected_shards=()
+              while IFS= read -r split_legs_name; do
+                selected_shards+=("$split_legs_name")
+              done <<< "$split_legs_names"
+              split_legs_names="$(split_legs_expand "${all_shards[@]}")"
+              all_shards=()
+              while IFS= read -r split_legs_name; do
+                all_shards+=("$split_legs_name")
+              done <<< "$split_legs_names"
+            fi
+            # split-legs-end
             shards=("${selected_shards[@]}")
             # A leg selected by changed-legs-on-pull-request audits the share
             # of the waiver ledger that it audits in a full run, not the
@@ -4039,6 +4273,17 @@ jobs:
           else
             shards=("__all__")
           fi
+          # split-legs-start
+          # A run that took the complete shard list (a changed caller input)
+          # adds the chunk legs here; the selection above already did.
+          if [ -n "$split_legs_plan" ] && [ "$split_legs_expanded" != "true" ]; then
+            split_legs_names="$(split_legs_expand "${shards[@]}")"
+            shards=()
+            while IFS= read -r split_legs_name; do
+              shards+=("$split_legs_name")
+            done <<< "$split_legs_names"
+          fi
+          # split-legs-end
           if [ -n "$roots" ] && [ "$GUARD_PROGRAMS_ROOT" = "true" ]; then
             # Guard the composed-pilot programs/ root (encode#1053).
             case " $roots " in
@@ -4308,6 +4553,10 @@ jobs:
         env:
           VALIDATE_ROOTS_INPUT: ${{ needs.shards.outputs.caller-validation-roots }}
           SHARD: ${{ matrix.shard }}
+          # split-legs-start
+          SPLIT_LEGS_PLAN: ${{ needs.shards.outputs.split-legs }}
+          SPLIT_LEGS_PROGRAM: *split-legs-program
+          # split-legs-end
         run: |
           set -euo pipefail
           if [ "$SHARD" = "__all__" ]; then
@@ -4315,6 +4564,31 @@ jobs:
           else
             roots="$SHARD"
           fi
+          # split-legs-start
+          # Opt-in (split-legs): a chunk leg (us-co.2) validates the root of
+          # its jurisdiction (us-co); the target selection keeps the chunk's
+          # share. Without a plan (the default) nothing is written here.
+          if [ -n "${SPLIT_LEGS_PLAN:-}" ]; then
+            split_legs_identity="$(python3 -I -c "$SPLIT_LEGS_PROGRAM" identity)"
+            read -r split_legs_jurisdiction split_legs_chunk split_legs_chunks <<< "$split_legs_identity"
+            if [ -z "${split_legs_chunks:-}" ]; then
+              echo "::error::split-legs: no jurisdiction and chunk for the leg $SHARD" >&2
+              exit 1
+            fi
+            roots="$split_legs_jurisdiction"
+            {
+              echo "split-jurisdiction=$split_legs_jurisdiction"
+              echo "split-chunk=$split_legs_chunk"
+              echo "split-chunks=$split_legs_chunks"
+            } >> "$GITHUB_OUTPUT"
+            echo "split-legs: leg $SHARD is chunk $split_legs_chunk of $split_legs_chunks of $split_legs_jurisdiction"
+          elif [[ "$SHARD" == *.* ]]; then
+            # A chunk leg name without the plan (a lost shards-job output):
+            # fail rather than validate a root that does not exist.
+            echo "::error::split-legs: leg $SHARD is a chunk leg, but the run has no split-legs plan" >&2
+            exit 1
+          fi
+          # split-legs-end
           echo "roots=$roots" >> "$GITHUB_OUTPUT"
           echo "Shard validation roots: $roots"
 
@@ -6055,6 +6329,11 @@ jobs:
           AXIOM_RULESPEC_REPO_ROOTS: ${{ github.workspace }}:${{ env.AXIOM_DEPENDENCY_ROOT }}/rulespec-us
           AXIOM_CORPUS_ARTIFACT_ROOT: ${{ github.workspace }}/data/corpus
           AXIOM_CORPUS_REPO: ${{ env.AXIOM_DEPENDENCY_ROOT }}/axiom-corpus
+          # split-legs-start
+          SPLIT_LEGS_CHUNK: ${{ steps.resolve_roots.outputs.split-chunk }}
+          SPLIT_LEGS_CHUNKS: ${{ steps.resolve_roots.outputs.split-chunks }}
+          SPLIT_LEGS_PROGRAM: *split-legs-program
+          # split-legs-end
         run: |
           set -euo pipefail
           unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
@@ -6230,6 +6509,14 @@ jobs:
           main()
           # change-closure-program-end
           CLOSURE
+          # split-legs-start
+          # Opt-in (split-legs): a chunk leg validates early its share of the
+          # closure, dealt by the same hash as the targets below, so each
+          # closure module is validated early in exactly one chunk leg.
+          if [ "${SPLIT_LEGS_CHUNKS:-1}" != "1" ]; then
+            python3 -I -c "$SPLIT_LEGS_PROGRAM" filter "${SPLIT_LEGS_CHUNK:-}" "$SPLIT_LEGS_CHUNKS" "$closure_list"
+          fi
+          # split-legs-end
           mapfile -t closure_files < "$closure_list"
           if [ "${#closure_files[@]}" -eq 0 ]; then
             echo "No change closure to validate first."
@@ -8201,9 +8488,23 @@ jobs:
           DRIFT_TARGETS: ${{ inputs.drift-targets }}
           DRIFT_TARGETS_VALID: ${{ needs.shards.outputs.drift-targets-valid }}
           EVENT_NAME: ${{ github.event_name }}
+          # split-legs-start
+          SPLIT_LEGS_JURISDICTION: ${{ steps.resolve_roots.outputs.split-jurisdiction }}
+          SPLIT_LEGS_CHUNK: ${{ steps.resolve_roots.outputs.split-chunk }}
+          SPLIT_LEGS_CHUNKS: ${{ steps.resolve_roots.outputs.split-chunks }}
+          SPLIT_LEGS_PROGRAM: *split-legs-program
+          # split-legs-end
         run: |
           set -euo pipefail
 
+          # split-legs-start
+          # Opt-in (split-legs): a chunk leg selects as the leg of its
+          # jurisdiction (revalidation names jurisdictions), and the filter
+          # after the selection keeps the chunk's share.
+          if [ -n "${SPLIT_LEGS_JURISDICTION:-}" ]; then
+            export VALIDATION_SHARD="$SPLIT_LEGS_JURISDICTION"
+          fi
+          # split-legs-end
           rulespec_file_list="$RUNNER_TEMP/rulespec-files.txt"
           test_file_list="$RUNNER_TEMP/rulespec-test-files.txt"
           : > "$rulespec_file_list"
@@ -8436,6 +8737,15 @@ jobs:
 
           sort -u "$rulespec_file_list" -o "$rulespec_file_list"
           sort -u "$test_file_list" -o "$test_file_list"
+          # split-legs-start
+          # Each chunk keeps the targets that a hash of the module path deals
+          # to it; every chunk of the jurisdiction made the same selection
+          # above, so each target is kept by exactly one chunk.
+          if [ "${SPLIT_LEGS_CHUNKS:-1}" != "1" ]; then
+            python3 -I -c "$SPLIT_LEGS_PROGRAM" filter "${SPLIT_LEGS_CHUNK:-}" "$SPLIT_LEGS_CHUNKS" \
+              "$rulespec_file_list" "$test_file_list"
+          fi
+          # split-legs-end
 
           {
             echo "RULESPEC_FILE_LIST=$rulespec_file_list"
@@ -9714,8 +10024,20 @@ jobs:
         shell: bash
         env:
           ORACLE_COVERAGE_FAIL_ON_EMPTY: ${{ inputs.oracle-coverage-fail-on-empty }}
+          # split-legs-start
+          SPLIT_LEGS_CHUNK: ${{ steps.resolve_roots.outputs.split-chunk }}
+          # split-legs-end
         run: |
           set -euo pipefail
+          # split-legs-start
+          # Opt-in (split-legs): every leg runs this whole-repository check
+          # alike, so a chunk leg after the first of its jurisdiction leaves
+          # it to chunk 1, which runs it as every other leg does.
+          if [ "${SPLIT_LEGS_CHUNK:-1}" != "1" ]; then
+            echo "split-legs: chunk $SPLIT_LEGS_CHUNK leaves the whole-repository oracle coverage check to chunk 1."
+            exit 0
+          fi
+          # split-legs-end
           unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
           python -I /opt/axiom-dependency-integrity/check.py verify
           # An empty report passes unless the caller opts in
