@@ -461,15 +461,16 @@ class Coverage(unittest.TestCase):
         return SOURCE.replace(old, new)
 
     def test_a_filter_that_drops_a_file_is_caught(self):
-        text = self.mutated('% chunks + 1\n', '% (chunks + 1) + 1\n')
-        self.assertMutantCaught(text)
+        # The leg does not fail: only the coverage comparison sees the loss.
+        text = self.mutated('mine = deal(entries, chunks)[chunk]', 'mine = deal(entries, chunks)[chunk][1:]')
+        self.assertMutantCaught(text, leg_fails=False)
 
     def test_a_filter_that_keeps_a_file_in_two_chunks_is_caught(self):
         text = self.mutated('mine = deal(entries, chunks)[chunk]',
                             'mine = deal(entries, chunks)[chunk] + deal(entries, chunks).get(chunk + 1, [])')
         self.assertMutantCaught(text)
 
-    def assertMutantCaught(self, text):
+    def assertMutantCaught(self, text, leg_fails=None):
         plan = {'us-co': 3}
         with tempfile.TemporaryDirectory(prefix='split-legs-') as directory:
             root = Path(directory)
@@ -479,8 +480,12 @@ class Coverage(unittest.TestCase):
                 split = coverage.run_legs(root, event='push', base=base, head=head,
                                           split_legs=json.dumps(plan), workflow_text=text)
             except AssertionError:
+                self.assertIsNot(leg_fails, False, 'the mutant should run and lose files')
                 return  # the mutant failed a leg: caught
-            self.assertNotEqual(coverage.coverage_problems(unsplit, split, plan), [])
+            problems = coverage.coverage_problems(unsplit, split, plan)
+            self.assertNotEqual(problems, [])
+            if leg_fails is False:
+                self.assertTrue(all('in no chunk' in problem for problem in problems), problems)
 
     @unittest.skipUnless(BASH4, 'the closure step needs Bash 4 (the workflow runs Bash 5)')
     def test_the_change_closure_is_dealt_like_the_full_selection(self):

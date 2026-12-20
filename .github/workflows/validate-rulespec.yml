@@ -2592,15 +2592,17 @@ jobs:
 
 
             def deal(entries, chunks):
+                # Each entry goes to one chunk. The chunks of a leg partition
+                # its list because every chunk leg of a jurisdiction selects
+                # the same list (the same commit, roots and shards outputs)
+                # and deals it with the same count; scripts/test_split_legs.py
+                # and scripts/split_legs_coverage.py check that, not this step.
                 shares = {chunk: [] for chunk in range(1, chunks + 1)}
                 for entry in entries:
                     chunk = owner(entry, chunks)
                     if chunk not in shares:
                         refuse(f"a target fell to chunk {chunk} of {chunks}")
                     shares[chunk].append(entry)
-                dealt = [entry for chunk in sorted(shares) for entry in shares[chunk]]
-                if sorted(dealt) != sorted(entries):
-                    refuse("the chunks do not hold every target exactly once")
                 return shares
 
 
@@ -6503,8 +6505,9 @@ jobs:
           # change-closure-program-end
           CLOSURE
           # split-legs-start
-          # Opt-in (split-legs): a chunk leg validates early the closure
-          # modules that it validates in full below (the same deal).
+          # Opt-in (split-legs): a chunk leg validates early its share of the
+          # closure, dealt by the same hash as the targets below, so each
+          # closure module is validated early in exactly one chunk leg.
           if [ "${SPLIT_LEGS_CHUNKS:-1}" != "1" ]; then
             python3 -I -c "$SPLIT_LEGS_PROGRAM" filter "${SPLIT_LEGS_CHUNK:-}" "$SPLIT_LEGS_CHUNKS" "$closure_list"
           fi
