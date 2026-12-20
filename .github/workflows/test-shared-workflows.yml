@@ -51,6 +51,8 @@ jobs:
         run: python scripts/test_external_dependency_layout.py
       - name: Test the bounded network retry of a validation leg
         run: python scripts/test_network_retry_workflow.py
+      - name: Test that the reusable validator declares no concurrency
+        run: python scripts/test_reusable_workflow_concurrency.py
       - name: Test ruleset encoder guard
         run: python tests/test_encoder_guard_workflow.py
       - name: Test authenticated dependency integrity
