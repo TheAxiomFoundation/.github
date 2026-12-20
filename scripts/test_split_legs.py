@@ -455,6 +455,17 @@ class Coverage(unittest.TestCase):
                          ['not in the unsplit leg: d.yaml'])
         self.assertEqual(coverage.pairing_problems({1: ['a.yaml'], 2: []}, {1: [], 2: ['a.test.yaml']}),
                          ['test a.test.yaml in chunk 2, module in chunk 1'])
+        # A chunk leg beyond the plan, holding a copy of a share.
+        plan = {'us-co': 2}
+        unsplit = {'matrix': ['us-co'], 'targets': {'us-co': ('full-push', unsplit_files := ['a.yaml', 'b.yaml'], [])}}
+        good = {'matrix': ['us-co', 'us-co.2'],
+                'targets': {'us-co': ('full-push', ['a.yaml'], []), 'us-co.2': ('full-push', ['b.yaml'], [])}}
+        self.assertEqual(coverage.coverage_problems(unsplit, good, plan), [])
+        extra = {'matrix': good['matrix'] + ['us-co.3'],
+                 'targets': {**good['targets'], 'us-co.3': ('full-push', unsplit_files[:1], [])}}
+        self.assertEqual(coverage.coverage_problems(unsplit, extra, plan), [
+            "the split matrix ['us-co', 'us-co.2', 'us-co.3'] is not the unsplit matrix with its chunk legs",
+            'us-co.3: a chunk leg outside the plan'])
 
     def mutated(self, old, new):
         assert SOURCE.count(old) == 1, old

@@ -240,8 +240,12 @@ def coverage_problems(unsplit: dict, split: dict, plan: dict) -> list[str]:
         problems += [f'{jurisdiction} files: {p}' for p in partition_problems(files, file_shares)]
         problems += [f'{jurisdiction} tests: {p}' for p in partition_problems(tests, test_shares)]
         problems += [f'{jurisdiction}: {p}' for p in pairing_problems(file_shares, test_shares)]
+    if 'matrix' in unsplit and 'matrix' in split and split['matrix'] != expanded(unsplit['matrix'], plan):
+        problems.append(f'the split matrix {split["matrix"]} is not the unsplit matrix with its chunk legs')
     for leg, value in split['targets'].items():
-        jurisdiction = leg.split('.', 1)[0]
+        jurisdiction, _, chunk = leg.partition('.')
+        if chunk and leg not in chunk_legs(plan, jurisdiction).values():
+            problems.append(f'{leg}: a chunk leg outside the plan')
         if jurisdiction not in plan and value != unsplit['targets'].get(leg):
             problems.append(f'{leg}: an unplanned leg selects other targets than without the plan')
     return problems
