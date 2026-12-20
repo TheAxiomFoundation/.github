@@ -2794,7 +2794,10 @@ jobs:
           split_legs_plan=""
           if [ -n "${SPLIT_LEGS:-}" ]; then
             if [ "$roots_mode" != "auto" ]; then
-              echo "::error::split-legs: needs validate-roots \"auto\"; this run validates explicit roots in one leg" >&2
+              # roots_mode is the resolved mode: the caller-roots check above
+              # turns "auto" into explicit roots when a tree's caller roots are
+              # not valid or name a root outside the auto shards.
+              echo "::error::split-legs: needs validate-roots \"auto\"; this run resolved explicit roots ($roots_mode, from the validate-roots input or the caller-roots check) and validates them in one leg" >&2
               exit 1
             fi
             split_legs_plan="$(ALL_SHARDS="${all_shards[*]}" python3 -I -c "$SPLIT_LEGS_PROGRAM" plan)"

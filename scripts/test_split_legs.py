@@ -226,6 +226,23 @@ class FailClosed(unittest.TestCase):
                 self.assertEqual(result['returncode'], 1, value)
                 self.assertIn('needs validate-roots "auto"', result['stderr'])
 
+    def test_caller_roots_that_resolve_to_explicit_roots_are_refused(self):
+        # validate-roots stays "auto", but a changed caller input names a root
+        # outside the auto shards: the run resolves to one explicit leg.
+        caller = {'CALLER_INPUTS_CHANGED': 'true',
+                  'CALLER_VALIDATION_ROOTS': json.dumps({'base': ['us-co/manual'], 'candidate': ['auto']})}
+        with tempfile.TemporaryDirectory(prefix='split-legs-') as directory:
+            root = Path(directory)
+            base, head = make_tree(root, tree_files())
+            plain = coverage.run_legs(root, event='pull_request', base=base, head=head, compute_env=caller,
+                                      legs=set())
+            self.assertEqual(plain['matrix'], ['__all__'])
+            result = coverage.run_legs(root, event='pull_request', base=base, head=head, compute_env=caller,
+                                       split_legs='{"us-co": 2}')
+            self.assertEqual(result['returncode'], 1)
+            self.assertIn('resolved explicit roots (explicit, from the validate-roots input or the caller-roots check)',
+                          result['stderr'])
+
     def test_good_values_give_a_canonical_plan(self):
         for value, expected in (('{"us-co": 3, "us": 3}', '{"us":3,"us-co":3}'),
                                 (' {"us-co":1} ', '{"us-co":1}'),

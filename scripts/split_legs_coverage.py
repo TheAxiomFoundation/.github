@@ -306,6 +306,8 @@ def touch_modules(root: Path, jurisdictions, every: int) -> None:
         for path in modules[::every]:
             with path.open('a', encoding='utf-8') as handle:
                 handle.write('# split-legs coverage edit\n')
+        if len(modules) < 2:
+            raise SystemExit(f'{jurisdiction}: needs two modules for the changed-mode proof')
         removed = modules[1]
         removed.unlink()
         test = removed.with_name(removed.name[:-len('.yaml')] + '.test.yaml')
@@ -328,11 +330,15 @@ def prove(tree: Path, plan: dict, every: int) -> list[str]:
         git(tree, 'worktree', 'add', '--detach', '-q', str(work), 'HEAD')
         try:
             base = git(work, 'rev-parse', 'HEAD')
+            plain = run_legs(work, event='push', base=base, head=base, legs=set())
+            # A control: one leg outside the plan, whose targets must not change.
+            control = next((leg for leg in plain['matrix'] if leg not in plan), None)
+            if control:
+                planned, names = planned | {control}, names | {control}
             # Full-push mode: every target of the jurisdiction.
             unsplit = run_legs(work, event='push', base=base, head=base, legs=planned)
             split = run_legs(work, event='push', base=base, head=base, split_legs=split_value,
                              legs=names)
-            plain = run_legs(work, event='push', base=base, head=base, legs=set())
             problems += [f'full-push: {p}' for p in coverage_problems(unsplit, split, plan)]
             report.append(f'full-push: matrix {len(plain["matrix"])} legs unsplit, '
                           f'{len(split["matrix"])} split; first {split["first"]}')
