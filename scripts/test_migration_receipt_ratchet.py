@@ -459,6 +459,15 @@ class ReduceBesideAPendingRecord(unittest.TestCase):
                 self.assertIsNone(admitted)
 
 
+    def test_a_head_state_that_the_base_entry_lacks_is_refused(self):
+        def extra(entries):
+            entries[self.reduced]['proposed'] = dict(self.staged)
+        result, admitted, _ = run(**rebased(lambda entries: None, extra))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('reduce must keep the entry', result.stderr)
+        self.assertIsNone(admitted)
+
+
 class TamperedLedgerReachesTheAudit(unittest.TestCase):
     def test_a_tampered_named_record_is_left_to_the_byte_exact_audit(self):
         """The inline ratchet does not recompute the operations: an edit of a
@@ -533,6 +542,16 @@ class TheAuditAlwaysRunsAfterAnAdmission(unittest.TestCase):
         # base_ref is the merge group's own base for merge groups.
         self.assertIn('base_ref="${MERGE_GROUP_BASE_SHA:-}"', script)
 
+    def test_only_the_inputs_block_sets_eligibility(self):
+        # A later assignment would bypass the eligibility test that the
+        # inputs block runs.
+        script = RATCHET['run']
+        block = script.split('# migration-receipt-inputs-start', 1)[1].split(
+            '# migration-receipt-inputs-end', 1)[0]
+        self.assertEqual(script.count('WAIVER_RECEIPT_ELIGIBLE='), 2)
+        self.assertEqual(block.count('export WAIVER_RECEIPT_ELIGIBLE=true'), 1)
+        self.assertEqual(block.count('export WAIVER_RECEIPT_ELIGIBLE=false'), 1)
+
 
 class TheInputsBlockRuns(unittest.TestCase):
     """Run the inputs block in a real repository for each way that the step
@@ -602,6 +621,26 @@ class TheInputsBlockRuns(unittest.TestCase):
         # changed-paths diff does); the leg fails either way.
         self.assertTrue(result.returncode != 0 or result.stdout.strip() == 'false', result.stdout)
 
+
+    def test_two_unresolved_bases_are_not_eligible(self):
+        # The added-paths diff already fails on an unknown base; the
+        # eligibility test must also refuse it on its own (two empty
+        # rev-parse results must not compare equal).
+        test = 'if [ -z "$BOOTSTRAP_SHA256" ]' + self.BLOCK.split('if [ -z "$BOOTSTRAP_SHA256" ]', 1)[1]
+        self.assertIn('export WAIVER_RECEIPT_ELIGIBLE=false', test)
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(['git', '-C', directory, 'init', '-q'], check=True)
+            for base_ref, comparison_base in (('0' * 40, '1' * 40), ('0' * 40, '0' * 40),
+                                              ('no-such-ref', 'no-such-ref')):
+                with self.subTest(base_ref=base_ref, comparison_base=comparison_base):
+                    result = subprocess.run(
+                        ['bash', '-c', 'set -euo pipefail\nbase_ref="$1"\ncomparison_base="$2"\n'
+                         + test + '\nprintf "%s\\n" "$WAIVER_RECEIPT_ELIGIBLE"\n', 'step',
+                         base_ref, comparison_base],
+                        cwd=directory, env=dict(os.environ, BOOTSTRAP_SHA256=''),
+                        capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), 'false')
 
 if __name__ == '__main__':
     unittest.main()
