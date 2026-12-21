@@ -37,6 +37,8 @@ jobs:
         run: python scripts/test_changed_legs.py
       - name: Test the pending-waiver light run
         run: python scripts/test_pending_waiver_light.py
+      - name: Test the migration receipt admission of the waiver ratchet
+        run: python scripts/test_migration_receipt_ratchet.py
       - name: Test the change closure validated first
         run: python scripts/test_change_closure_first.py
       - name: Test the split validation legs

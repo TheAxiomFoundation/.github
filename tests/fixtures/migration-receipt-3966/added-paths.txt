@@ -1,0 +1,8 @@
+.axiom/encoding-manifests/us-co/regulations/10-ccr-2506-1/4.206.json
+.axiom/encoding-manifests/us-co/regulations/10-ccr-2506-1/4.305.2.json
+.axiom/encoding-manifests/us-ny/regulations/18-nycrr/387/14/a/5.json
+.axiom/encoding-manifests/us/policies/usda/snap/fy-2026-cola/deductions.json
+.axiom/encoding-manifests/us/policies/usda/snap/fy-2026-cola/income-eligibility-standards.json
+.axiom/encoding-manifests/us/policies/usda/snap/fy-2026-cola/maximum-allotments.json
+.axiom/encoding-manifests/us/statutes/7/2017/a.json
+.axiom/retired-source-metadata-migrations/3a3c8b32e9bea1db621547cb1ac92cecdeb60e231c407ea6b32cd8d0737aca64.json
