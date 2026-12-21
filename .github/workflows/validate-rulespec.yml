@@ -7537,7 +7537,11 @@ jobs:
           rm -f "$WAIVER_RECEIPT_ADDED_PATHS" "$WAIVER_RECEIPT_ADMITTED_MARKER"
           git diff --name-only -z --no-renames --diff-filter=A \
             "$base_ref" "$GITHUB_SHA" | LC_ALL=C tr '\0' '\n' > "$WAIVER_RECEIPT_ADDED_PATHS"
-          if [ -z "$BOOTSTRAP_SHA256" ] && [ "$comparison_base" = "$base_ref" ]; then
+          # Compare commits, not spellings: a scheduled run names its base
+          # HEAD~1 while its rewind check gives the same commit as a sha.
+          if [ -z "$BOOTSTRAP_SHA256" ] \
+              && [ "$(git rev-parse --verify --quiet "$comparison_base^{commit}")" = "$(git rev-parse --verify --quiet "$base_ref^{commit}")" ] \
+              && [ -n "$(git rev-parse --verify --quiet "$base_ref^{commit}")" ]; then
             export WAIVER_RECEIPT_ELIGIBLE=true
           else
             export WAIVER_RECEIPT_ELIGIBLE=false
@@ -7968,17 +7972,31 @@ jobs:
                       outside.append(
                           f"{module} (not a file that the receipt migrates in this change)"
                       )
+                  if not isinstance(base_states, dict):
+                      continue
                   if kind == "retire":
                       if head_states is not None:
                           outside.append(f"{module} (retire keeps the entry)")
-                  elif not isinstance(head_states, dict) or set(head_states) != {"active"}:
-                      outside.append(f"{module} ({kind} must leave exactly one active record)")
-                  elif kind == "consume" and "pending" not in (base_states or {}):
-                      outside.append(
-                          f"{module} (consume without a protected-base pending record)"
-                      )
-                  elif kind == "reduce" and "active" not in (base_states or {}):
+                  elif kind == "consume":
+                      # The pending record becomes the only active record.
+                      if "pending" not in base_states:
+                          outside.append(
+                              f"{module} (consume without a protected-base pending record)"
+                          )
+                      elif not isinstance(head_states, dict) or set(head_states) != {"active"}:
+                          outside.append(f"{module} (consume must leave exactly one active record)")
+                  elif "active" not in base_states:
                       outside.append(f"{module} (reduce without a protected-base active record)")
+                  elif (
+                      not isinstance(head_states, dict)
+                      or set(head_states) != set(base_states)
+                      or not exactly_equal(head_states.get("pending"), base_states.get("pending"))
+                  ):
+                      # A reduce rewrites the active record only; a pending
+                      # record beside it stays exactly as it is.
+                      outside.append(
+                          f"{module} (reduce must keep the entry's states and its pending record)"
+                      )
               if outside:
                   receipt_refused("named modules outside the change: " + ", ".join(outside))
               unnamed = sorted(item for item in growth if item.split(":", 1)[0] not in named)

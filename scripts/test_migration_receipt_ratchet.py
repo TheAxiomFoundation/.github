@@ -82,7 +82,7 @@ def receipt_path(receipt):
 def run(*, receipts=None, changed=None, added=None, base_ledger=BASE_LEDGER,
         head_ledger=HEAD_LEDGER, base_toolchain=BASE_TOOLCHAIN,
         head_toolchain=HEAD_TOOLCHAIN, eligible='true', marker=True,
-        added_list=True):
+        added_list=True, extra_env=None):
     """Run the ratchet program as the step does: in the checkout, with the
     receipt files at their paths. ``receipts`` maps a path to its bytes."""
     if receipts is None:
@@ -116,6 +116,8 @@ def run(*, receipts=None, changed=None, added=None, base_ledger=BASE_LEDGER,
             env['WAIVER_RECEIPT_ADMITTED_MARKER'] = str(temp / 'admitted')
         if added_list:
             env['WAIVER_RECEIPT_ADDED_PATHS'] = str(temp / 'added.txt')
+        for key, value in (extra_env or {}).items():
+            env[key] = value(temp) if callable(value) else value
         result = subprocess.run(
             [sys.executable, '-I', '-', *(str(temp / name) for name in (
                 'base.yaml', 'head.yaml', 'base.toml', 'head.toml', 'changed.txt', 'audit.txt'))],
@@ -148,6 +150,32 @@ def toolchain_for(ledger):
         b'validation_waiver_set_sha256 = "' + hashlib.sha256(ledger).hexdigest().encode() + b'"',
         HEAD_TOOLCHAIN,
     )
+
+
+def pin(toolchain, ledger):
+    return re.sub(
+        rb'validation_waiver_set_sha256 = "[0-9a-f]{64}"',
+        b'validation_waiver_set_sha256 = "' + hashlib.sha256(ledger).hexdigest().encode() + b'"',
+        toolchain,
+    )
+
+
+def rebased(edit_base, edit_head, edit_receipt=None):
+    """The real change on another protected-base ledger: both ledgers
+    edited, the transition rebound to the new base, the receipt renamed."""
+    base = yaml.safe_load(BASE_LEDGER)
+    head = yaml.safe_load(HEAD_LEDGER)
+    edit_base(base['validate_failures'])
+    edit_head(head['validate_failures'])
+    base_raw = yaml.safe_dump(base, sort_keys=False).encode()
+    head_raw = yaml.safe_dump(head, sort_keys=False).encode()
+    receipt = copy.deepcopy(RECEIPT)
+    receipt['plan']['waiver_transition']['base_ledger_sha256'] = hashlib.sha256(base_raw).hexdigest()
+    if edit_receipt:
+        edit_receipt(receipt)
+    return dict(with_receipt(renamed(receipt)), base_ledger=base_raw, head_ledger=head_raw,
+                base_toolchain=pin(BASE_TOOLCHAIN, base_raw),
+                head_toolchain=pin(BASE_TOOLCHAIN, head_raw))
 
 
 def named_modules():
@@ -293,8 +321,32 @@ class KnownBad(unittest.TestCase):
         document = yaml.safe_load(HEAD_LEDGER)
         document['validate_failures'][reduced]['pending'] = document['validate_failures'][reduced]['active']
         head = yaml.safe_dump(document, sort_keys=False).encode()
-        self.refused('must leave exactly one active record', head_ledger=head,
+        self.refused('reduce must keep the entry', head_ledger=head,
                      head_toolchain=toolchain_for(head))
+        consumed = next(path for path, kind in named_modules().items() if kind == 'consume')
+        document = yaml.safe_load(HEAD_LEDGER)
+        document['validate_failures'][consumed]['pending'] = {'owner': 'staged again'}
+        head = yaml.safe_dump(document, sort_keys=False).encode()
+        self.refused('consume must leave exactly one active record', head_ledger=head,
+                     head_toolchain=toolchain_for(head))
+
+    def test_consume_or_reduce_without_the_base_record(self):
+        consumed = next(path for path, kind in named_modules().items() if kind == 'consume')
+        reduced = next(path for path, kind in named_modules().items() if kind == 'reduce')
+
+        def drop(state, module):
+            def edit(entries):
+                entries[module].pop(state)
+                if not entries[module]:
+                    entries[module] = {'active': {'owner': 'other'}} if state == 'pending' else {
+                        'pending': {'owner': 'other'}}
+            return edit
+
+        self.refused('consume without a protected-base pending record',
+                     **rebased(drop('pending', consumed), lambda entries: None))
+        self.refused('reduce without a protected-base active record',
+                     **rebased(drop('active', reduced), lambda entries: None))
+
 
     def test_growth_outside_the_named_modules(self):
         document = yaml.safe_load(HEAD_LEDGER)
@@ -309,6 +361,54 @@ class KnownBad(unittest.TestCase):
         head = yaml.safe_dump(document, sort_keys=False).encode()
         self.refused('growth on modules that the receipt does not name: us/statutes/a-new-waiver.yaml',
                      head_ledger=head, head_toolchain=toolchain_for(head))
+
+    def test_an_operation_named_twice(self):
+        def twice(receipt):
+            operations = receipt['plan']['waiver_transition']['operations']
+            operations.append(copy.deepcopy(operations[0]))
+        receipt = copy.deepcopy(RECEIPT)
+        twice(receipt)
+        self.refused('names ' + RECEIPT['plan']['waiver_transition']['operations'][0]['path'] + ' twice',
+                     **with_receipt(renamed(receipt)))
+
+    def test_a_symlinked_receipt(self):
+        real = RECEIPT_DIR + RECEIPT_NAME
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / 'receipt.json'
+            target.write_bytes(gunzip('receipt.json.gz'))
+            # run() writes bytes; a symlink needs the path itself.
+            original = Path.write_bytes
+
+            def write(path, data):
+                if path.name == RECEIPT_NAME:
+                    path.symlink_to(target)
+                    return len(data)
+                return original(path, data)
+            Path.write_bytes = write
+            try:
+                self.refused('is not a regular file')
+            finally:
+                Path.write_bytes = original
+
+    def test_a_receipt_larger_than_16_mib(self):
+        receipt = copy.deepcopy(RECEIPT)
+        receipt['padding'] = 'x' * (16 * 1024 * 1024)
+        receipt = renamed(receipt)
+        self.refused('larger than 16 MiB', **with_receipt(receipt))
+
+    def test_a_verifier_restate_beside_the_receipt(self):
+        reduced = next(path for path, kind in named_modules().items() if kind == 'reduce')
+
+        def check(temp):
+            script = temp / 'restate-check.py'
+            script.write_text('import json\nprint(json.dumps({"restated": [%r], "removed": [], '
+                              '"activated": [], "switch": False, "summary": ""}))\n' % reduced)
+            return str(script)
+        self.refused('a verifier restate cannot carry a migration receipt', extra_env={
+            'BASE_WORKFLOW_TOOLCHAIN': lambda temp: str(temp / 'base.toml'),
+            'VERIFIER_RESTATE_CHECK': check,
+            'VERIFIER_RESTATE_MARKER': lambda temp: str(temp / 'restate-marker'),
+        })
 
     def test_a_bootstrap_or_rewound_base(self):
         self.refused('no single protected ledger', eligible='false')
@@ -328,6 +428,35 @@ class KnownBad(unittest.TestCase):
         result, admitted, _ = run(head_toolchain=head_toolchain)
         self.assertNotEqual(result.returncode, 0)
         self.assertIsNone(admitted)
+
+
+class ReduceBesideAPendingRecord(unittest.TestCase):
+    """The encoder's ledger postimage keeps a pending record beside a
+    reduced active record (validation_waiver_migration.transitioned_waiver_set)."""
+
+    def setUp(self):
+        self.reduced = next(path for path, kind in named_modules().items() if kind == 'reduce')
+        self.staged = {'owner': '@owner', 'reason': 'staged', 'fingerprint': 'a' * 64}
+
+    def test_an_unchanged_pending_record_is_admitted(self):
+        def stage(entries):
+            entries[self.reduced]['pending'] = dict(self.staged)
+        result, admitted, _ = run(**rebased(stage, stage))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNotNone(admitted)
+
+    def test_a_changed_or_dropped_pending_record_is_refused(self):
+        def stage(entries):
+            entries[self.reduced]['pending'] = dict(self.staged)
+
+        def changed(entries):
+            entries[self.reduced]['pending'] = dict(self.staged, reason='changed')
+        for label, head in (('changed', changed), ('dropped', lambda entries: None)):
+            with self.subTest(label):
+                result, admitted, _ = run(**rebased(stage, head))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('reduce must keep the entry', result.stderr)
+                self.assertIsNone(admitted)
 
 
 class TamperedLedgerReachesTheAudit(unittest.TestCase):
@@ -397,12 +526,81 @@ class TheAuditAlwaysRunsAfterAnAdmission(unittest.TestCase):
             block)
         self.assertIn('--diff-filter=A', block)
         self.assertIn('"$base_ref" "$GITHUB_SHA"', block)
-        self.assertIn('[ -z "$BOOTSTRAP_SHA256" ] && [ "$comparison_base" = "$base_ref" ]', block)
         self.assertNotIn('EVENT_NAME', block)
         self.assertLess(script.index('# migration-receipt-inputs-end'),
                         script.index('# waiver-ratchet-python-start'))
+        self.assertIn('[ -z "$BOOTSTRAP_SHA256" ]', block)
         # base_ref is the merge group's own base for merge groups.
         self.assertIn('base_ref="${MERGE_GROUP_BASE_SHA:-}"', script)
+
+
+class TheInputsBlockRuns(unittest.TestCase):
+    """Run the inputs block in a real repository for each way that the step
+    names its base. A scheduled run names it HEAD~1 while the rewind check
+    gives the same commit as a sha."""
+
+    BLOCK = RATCHET['run'].split('# migration-receipt-inputs-start', 1)[1].split(
+        '# migration-receipt-inputs-end', 1)[0]
+
+    def inputs(self, base_ref, comparison_base, bootstrap=''):
+        """base_ref and comparison_base: 'base' (sha of HEAD~1), 'head' (sha
+        of HEAD), or any literal string."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.run(['git', '-C', str(root), *args], check=True,
+                                      capture_output=True, text=True).stdout.strip()
+            git('init', '-q')
+            git('config', 'user.email', 'test@example.invalid')
+            git('config', 'user.name', 'test')
+            (root / 'a.txt').write_text('a\n')
+            git('add', '.')
+            git('commit', '-q', '-m', 'base')
+            receipt = root / RECEIPT_DIR / RECEIPT_NAME
+            receipt.parent.mkdir(parents=True)
+            receipt.write_text('{}\n')
+            (root / 'a.txt').write_text('b\n')
+            git('add', '.')
+            git('commit', '-q', '-m', 'head')
+            names = {'base': git('rev-parse', 'HEAD~1'), 'head': git('rev-parse', 'HEAD')}
+            temp = root / '.temp'
+            temp.mkdir()
+            env = dict(os.environ, RUNNER_TEMP=str(temp), GITHUB_SHA=names['head'],
+                       BOOTSTRAP_SHA256=bootstrap)
+            result = subprocess.run(
+                ['bash', '-c', 'set -euo pipefail\nbase_ref="$1"\ncomparison_base="$2"\n'
+                 + self.BLOCK + '\nprintf "%s\\n" "$WAIVER_RECEIPT_ELIGIBLE"\n', 'step',
+                 names.get(base_ref, base_ref), names.get(comparison_base, comparison_base)],
+                cwd=root, env=env, capture_output=True, text=True)
+            added = (temp / 'waiver-added-paths.txt')
+            return result, added.read_text().splitlines() if added.exists() else None
+
+    def test_pull_request_merge_group_and_push(self):
+        result, added = self.inputs('base', 'base')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'true')
+        self.assertEqual(added, [RECEIPT_DIR + RECEIPT_NAME])
+
+    def test_scheduled_run(self):
+        result, added = self.inputs('HEAD~1', 'base')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'true')
+        self.assertEqual(added, [RECEIPT_DIR + RECEIPT_NAME])
+
+    def test_rewound_base_and_bootstrap_are_not_eligible(self):
+        for label, args in (('rewound', ('base', 'head', '')),
+                            ('bootstrap', ('base', 'base', 'a' * 64))):
+            with self.subTest(label):
+                result, _ = self.inputs(*args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), 'false')
+
+    def test_an_unknown_base_is_never_eligible(self):
+        result, _ = self.inputs('0' * 40, '0' * 40)
+        # The added-paths diff fails on an unknown base (as the step's
+        # changed-paths diff does); the leg fails either way.
+        self.assertTrue(result.returncode != 0 or result.stdout.strip() == 'false', result.stdout)
 
 
 if __name__ == '__main__':
