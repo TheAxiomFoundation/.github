@@ -458,7 +458,6 @@ class ReduceBesideAPendingRecord(unittest.TestCase):
                 self.assertIn('reduce must keep the entry', result.stderr)
                 self.assertIsNone(admitted)
 
-
     def test_a_head_state_that_the_base_entry_lacks_is_refused(self):
         def extra(entries):
             entries[self.reduced]['proposed'] = dict(self.staged)
@@ -641,6 +640,7 @@ class TheInputsBlockRuns(unittest.TestCase):
                         capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout.strip(), 'false')
+
 
 if __name__ == '__main__':
     unittest.main()
