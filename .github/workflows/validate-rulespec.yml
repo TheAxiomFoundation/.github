@@ -7527,6 +7527,22 @@ jobs:
             # protected state to restate from.
             export VERIFIER_RESTATE_ELIGIBLE=false
           fi
+          # migration-receipt-inputs-start
+          # The ratchet admits a retired source metadata migration receipt
+          # only on a single protected state (no bootstrap, no rewound base),
+          # only for a receipt this change adds, and it leaves a marker that
+          # keeps the pending-waiver light exit below from skipping the audit.
+          export WAIVER_RECEIPT_ADDED_PATHS="$RUNNER_TEMP/waiver-added-paths.txt"
+          export WAIVER_RECEIPT_ADMITTED_MARKER="$RUNNER_TEMP/waiver-migration-receipt-admitted"
+          rm -f "$WAIVER_RECEIPT_ADDED_PATHS" "$WAIVER_RECEIPT_ADMITTED_MARKER"
+          git diff --name-only -z --no-renames --diff-filter=A \
+            "$base_ref" "$GITHUB_SHA" | LC_ALL=C tr '\0' '\n' > "$WAIVER_RECEIPT_ADDED_PATHS"
+          if [ -z "$BOOTSTRAP_SHA256" ] && [ "$comparison_base" = "$base_ref" ]; then
+            export WAIVER_RECEIPT_ELIGIBLE=true
+          else
+            export WAIVER_RECEIPT_ELIGIBLE=false
+          fi
+          # migration-receipt-inputs-end
           # waiver-ratchet-python-start
           python -I - "$protected_base" known-validation-gaps.yaml \
             "$protected_base_toolchain" .axiom/toolchain.toml "$changed_paths" \
@@ -7802,6 +7818,190 @@ jobs:
                       # companion change re-pins this exact ledger byte set.
                       continue
                   growth.append(f"{module}:{state}")
+          # migration-receipt-admission-start
+          # A retired source metadata migration (axiom-encode
+          # retired_source_metadata) may rewrite waiver records of the
+          # modules that its receipt's waiver transition names: it retires,
+          # reduces or consumes them. This step admits that growth only to
+          # hand the ledger to the supervised audit below, in this same step,
+          # which refuses any head ledger other than the protected-base ledger
+          # with the receipt's operations applied, byte for byte
+          # (_audit_migration_waiver_transition_issues), and then compares
+          # each record with the failure it observes. The admission is
+          # narrow and fails closed: exactly one changed path under the
+          # receipt directory, added by this change, at its canonical path,
+          # whose identity hash matches its name; a transition bound to this
+          # protected-base ledger; named modules that exist on the protected
+          # base and are either files the receipt migrates in this change or
+          # unchanged importers; growth only on named modules; no bootstrap,
+          # rewound base, verifier restate or corpus re-pin. The marker tells
+          # the shell below to refuse the pending-waiver light exit, so the
+          # whole audit always runs after an admission.
+          receipt_dir = ".axiom/retired-source-metadata-migrations/"
+          receipt_marker = os.environ.get("WAIVER_RECEIPT_ADMITTED_MARKER", "")
+          receipt_changes = sorted(
+              path for path in changed_paths
+              if path.lower().startswith(receipt_dir.lower())
+          )
+          if growth and receipt_changes:
+              def receipt_refused(reason):
+                  raise SystemExit(
+                      "ValidationWaiverRatchetGrowth: waivers may only shrink; "
+                      "new, changed, or broadened records: " + ", ".join(sorted(growth))
+                      + "\nValidationWaiverMigrationReceipt: not admitted: " + reason
+                  )
+
+              def receipt_object(pairs):
+                  result = {}
+                  for key, value in pairs:
+                      if key in result:
+                          receipt_refused(f"the receipt repeats the key {key!r}")
+                      result[key] = value
+                  return result
+
+              def receipt_constant(value):
+                  receipt_refused(f"the receipt holds the non-finite number {value}")
+
+              if os.environ.get("WAIVER_RECEIPT_ELIGIBLE") != "true":
+                  receipt_refused(
+                      "a bootstrap or a rewound comparison base has no single "
+                      "protected ledger to apply a receipt to"
+                  )
+              if not receipt_marker:
+                  receipt_refused("the workflow gave no admission marker path")
+              if len(receipt_changes) != 1:
+                  receipt_refused(
+                      "the change must touch exactly one receipt path, not "
+                      + ", ".join(receipt_changes)
+                  )
+              receipt_path = receipt_changes[0]
+              receipt_name = receipt_path[len(receipt_dir):]
+              if (
+                  not receipt_path.startswith(receipt_dir)
+                  or re.fullmatch(r"[0-9a-f]{64}\.json", receipt_name) is None
+              ):
+                  receipt_refused(f"{receipt_path} is not a canonical receipt path")
+              added_list = os.environ.get("WAIVER_RECEIPT_ADDED_PATHS", "")
+              if not added_list:
+                  receipt_refused("the workflow gave no list of added paths")
+              if receipt_path not in frozenset(Path(added_list).read_text().splitlines()):
+                  receipt_refused(f"{receipt_path} is not added by this change")
+              receipt_file = Path(receipt_path)
+              if receipt_file.is_symlink() or not receipt_file.is_file():
+                  receipt_refused(f"{receipt_path} is not a regular file")
+              raw_receipt = receipt_file.read_bytes()
+              if len(raw_receipt) > 16 * 1024 * 1024:
+                  receipt_refused(f"{receipt_path} is larger than 16 MiB")
+              try:
+                  receipt = json.loads(
+                      raw_receipt.decode("utf-8"),
+                      object_pairs_hook=receipt_object,
+                      parse_constant=receipt_constant,
+                  )
+              except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+                  receipt_refused(f"{receipt_path} is not JSON: {exc}")
+              if not isinstance(receipt, dict):
+                  receipt_refused("the receipt is not a JSON object")
+              try:
+                  identity = hashlib.sha256(json.dumps(
+                      {key: value for key, value in receipt.items() if key != "identity_sha256"},
+                      sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False,
+                  ).encode("ascii")).hexdigest()
+              except (TypeError, ValueError, RecursionError) as exc:
+                  receipt_refused(f"the receipt has no canonical form: {exc}")
+              if (
+                  receipt.get("identity_sha256") != identity
+                  or receipt_name != f"{identity}.json"
+              ):
+                  receipt_refused(
+                      f"{receipt_path}: the receipt identity hash is {identity}, "
+                      "which differs from its name or its identity_sha256"
+                  )
+              plan = receipt.get("plan")
+              transition = plan.get("waiver_transition") if isinstance(plan, dict) else None
+              if (
+                  not isinstance(transition, dict)
+                  or transition.get("schema") != "axiom-encode/migration-waiver-transition/v1"
+              ):
+                  receipt_refused("the receipt's plan carries no v1 waiver transition")
+              if transition.get("base_ledger_sha256") != hashlib.sha256(
+                  base_path.read_bytes()
+              ).hexdigest():
+                  receipt_refused(
+                      "the transition is bound to another ledger than the protected base"
+                  )
+              operations = transition.get("operations")
+              importers = transition.get("importers", [])
+              files = receipt.get("files")
+              if (
+                  not isinstance(operations, list)
+                  or not operations
+                  or not all(isinstance(item, dict) for item in operations)
+                  or not isinstance(importers, list)
+                  or not all(isinstance(item, str) for item in importers)
+                  or not isinstance(files, list)
+                  or not all(isinstance(item, dict) for item in files)
+              ):
+                  receipt_refused("the transition or the receipt file list is malformed")
+              migrated = frozenset(
+                  item.get("path") for item in files if isinstance(item.get("path"), str)
+              )
+              importer_set = frozenset(importers)
+              named = {}
+              for operation in operations:
+                  module, kind = operation.get("path"), operation.get("operation")
+                  if not isinstance(module, str) or kind not in ("retire", "reduce", "consume"):
+                      receipt_refused("a transition operation is malformed")
+                  if module in named:
+                      receipt_refused(f"the transition names {module} twice")
+                  named[module] = kind
+              outside = []
+              for module, kind in sorted(named.items()):
+                  base_states = base_entries.get(module)
+                  head_states = head_entries.get(module)
+                  if not isinstance(base_states, dict):
+                      outside.append(f"{module} (no protected-base entry)")
+                  elif module in importer_set:
+                      if module in changed_paths or module in migrated:
+                          outside.append(f"{module} (an importer that this change modifies)")
+                  elif module not in changed_paths or module not in migrated:
+                      outside.append(
+                          f"{module} (not a file that the receipt migrates in this change)"
+                      )
+                  if kind == "retire":
+                      if head_states is not None:
+                          outside.append(f"{module} (retire keeps the entry)")
+                  elif not isinstance(head_states, dict) or set(head_states) != {"active"}:
+                      outside.append(f"{module} ({kind} must leave exactly one active record)")
+                  elif kind == "consume" and "pending" not in (base_states or {}):
+                      outside.append(
+                          f"{module} (consume without a protected-base pending record)"
+                      )
+                  elif kind == "reduce" and "active" not in (base_states or {}):
+                      outside.append(f"{module} (reduce without a protected-base active record)")
+              if outside:
+                  receipt_refused("named modules outside the change: " + ", ".join(outside))
+              unnamed = sorted(item for item in growth if item.split(":", 1)[0] not in named)
+              if unnamed:
+                  receipt_refused(
+                      "growth on modules that the receipt does not name: " + ", ".join(unnamed)
+                  )
+              # A restate marker written above is refused again by the
+              # shell before the audit, together with this admission.
+              if restated or restate_removed or restate_activated:
+                  receipt_refused("a verifier restate cannot carry a migration receipt")
+              if not pin_companion_verified:
+                  receipt_refused(
+                      "the ledger change needs the exact digest-only toolchain companion"
+                  )
+              Path(receipt_marker).write_text(receipt_path + "\n")
+              print(
+                  f"Migration receipt {receipt_name}: {len(growth)} record change(s) on "
+                  f"{len(named)} named module(s) go to the supervised audit, which "
+                  "requires the ledger that the receipt computes, byte for byte."
+              )
+              growth = []
+          # migration-receipt-admission-end
           if growth:
               raise SystemExit(
                   "ValidationWaiverRatchetGrowth: waivers may only shrink; "
@@ -7838,6 +8038,10 @@ jobs:
           # audit. Any disagreement fails the leg; it never falls back to a
           # partial audit.
           if [ "${PENDING_WAIVER_LIGHT:-}" = "true" ]; then
+            if [ -e "$RUNNER_TEMP/waiver-migration-receipt-admitted" ]; then
+              echo "::error::PendingWaiverLight: the ratchet admitted a migration receipt, which needs the whole supervised audit; turn pending-waiver-light-run off for it." >&2
+              exit 1
+            fi
             if [ "$EVENT_NAME" != "pull_request" ] && [ "$EVENT_NAME" != "merge_group" ]; then
               echo "::error::PendingWaiverLight: a light run is only for pull requests and merge groups." >&2
               exit 1
@@ -7987,6 +8191,11 @@ jobs:
             exit 1
           fi
           restate_args=()
+          if [ -e "$RUNNER_TEMP/waiver-verifier-restate" ] && [ -e "$RUNNER_TEMP/waiver-migration-receipt-admitted" ]; then
+            # A restate audit skips the receipt's byte-exact ledger check.
+            echo "::error::ValidationWaiverMigrationReceipt: a verifier restate cannot carry a migration receipt." >&2
+            exit 1
+          fi
           if [ -e "$RUNNER_TEMP/waiver-verifier-restate" ]; then
             # The ratchet proved the ledger change is a mechanical restate.
             # Only an audit that knows the restate rule may accept it.
