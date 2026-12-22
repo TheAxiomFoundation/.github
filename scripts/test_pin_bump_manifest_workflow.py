@@ -62,7 +62,7 @@ def run_guard(*, mode="full-toolchain-bump", valid=True, encoder="fixture",
               inherited=False, scenario="manifest", base_pin="a" * 40,
               integrity_fail_after=0, event="pull_request", base_ancestry=0, head_ancestry=0,
               base_bug_ancestry=0,
-              audit_results=None, bridge_predicate_status=0):
+              audit_results=None, bridge_predicate_status=0, base_verifier="pinned"):
     steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["validate"]["steps"]
     shell = next(step["run"] for step in steps if step.get("name") == "Reject manual RuleSpec changes")
     with tempfile.TemporaryDirectory(prefix="encoder-guard-pin-manifest-", dir=TEMP_PARENT) as directory:
@@ -197,12 +197,15 @@ def run_guard(*, mode="full-toolchain-bump", valid=True, encoder="fixture",
             for name in ('repo', 'base-ref', 'head-ref', 'corpus-path'):
                 parser.add_argument('--' + name, required=True)
             parser.add_argument('--expected-encoder-checkout')
+            parser.add_argument('--encoder-producer-floor')
             parser.add_argument('--all', action='store_true')
             parser.add_argument('--json', action='store_true')
             args = parser.parse_args(argv[1:])
             assert args.base_ref == os.environ['EXPECTED_BASE']
             is_base = args.repo == os.environ['BASE_RULESPEC_ROOT']
             assert args.head_ref == (os.environ['EXPECTED_BASE'] if is_base else os.environ['GITHUB_SHA'])
+            main_base = is_base and os.environ['BASE_ENCODER_VERIFIER'] == 'main'
+            assert args.encoder_producer_floor == (os.environ['BASE_PRODUCER_FLOOR'] if main_base else None)
             dependency_root = os.environ['BASE_DEPENDENCY_ROOT' if is_base else 'AXIOM_DEPENDENCY_ROOT']
             expected_checkout = dependency_root + '/axiom-encode'
             if args.expected_encoder_checkout is None:
@@ -284,6 +287,7 @@ def run_guard(*, mode="full-toolchain-bump", valid=True, encoder="fixture",
             "DEPENDENCY_PINS_CHANGED": "true" if mode == "full-toolchain-bump" else "false",
             "BASE_RULESPEC_ROOT": str(base_workspace), "BASE_DEPENDENCY_ROOT": str(base_dependencies),
             "BASE_ENCODER": base_pin, "BASE_ENCODER_REF": base_pin, "HEAD_ENCODER_REF": PROPOSED,
+            "BASE_ENCODER_VERIFIER": base_verifier, "BASE_PRODUCER_FLOOR": "e" * 40,
             "PRE1883_FIX": PRE1883_FIX, "BASE_ANCESTRY": str(base_ancestry),
             "PRE1883_BUG": PRE1883_BUG, "BASE_BUG_ANCESTRY": str(base_bug_ancestry),
             "HEAD_ANCESTRY": str(head_ancestry), "AUDIT_RESULTS": json.dumps(audit_results),
@@ -707,11 +711,14 @@ class PinBumpManifestTests(unittest.TestCase):
 
     def test_protected_base_audit_preparation_uses_bound_base_refs(self):
         workflow = yaml.safe_load(WORKFLOW.read_text())
+        outputs = workflow["jobs"]["shards"]["outputs"]
+        for name in ("base_encoder_verifier", "base_verifier_encode_ref", "base_axiom_encode_ref"):
+            self.assertEqual(outputs[name], "${{ steps.dependency_inputs.outputs.%s }}" % name)
         steps = workflow["jobs"]["validate"]["steps"]
         preparation = next(step for step in steps if step.get("name") == "Prepare protected-base manifest audit")
         self.assertIn("dependency_pins_changed == 'true'", preparation["if"])
         self.assertEqual(preparation["working-directory"], "${{ runner.temp }}")
-        self.assertEqual(preparation["env"]["BASE_ENCODER_REF"], "${{ needs.shards.outputs.base_axiom_encode_ref }}")
+        self.assertEqual(preparation["env"]["BASE_ENCODER_REF"], "${{ needs.shards.outputs.base_verifier_encode_ref }}")
         self.assertEqual(preparation["env"]["BASE_CORPUS_REF"], "${{ needs.shards.outputs.base_axiom_corpus_ref }}")
         source = preparation["run"]
         for fragment in ('checkout --detach "$BASE_SHA"', 'axiom-encode:$BASE_ENCODER_REF',
@@ -722,6 +729,38 @@ class PinBumpManifestTests(unittest.TestCase):
             self.assertIn(fragment, source)
         self.assertLess(steps.index(preparation), next(i for i, step in enumerate(steps)
                        if step.get("name") == "Reject manual RuleSpec changes"))
+
+    def test_a_held_base_is_audited_with_its_hold_and_floor(self):
+        """rulespec-us#3974: the base audit needs the encoder that can read the base tree."""
+        def report(*issues):
+            return {"status": int(bool(issues)), "payload": {"passed": not issues, "issues": list(issues)}}
+
+        standing = [f"us/{n}.json is not an encoder apply manifest" for n in range(3)]
+        stopped = "receipt.json retired source metadata change set is invalid"
+        cases = (
+            # Inherited issues pass, and so does a head that has fewer.
+            (report(*standing), report(*standing), 0, "3 at the protected base, 3 at the proposed tree"),
+            (report(*standing), report(*standing[:1]), 0, "3 at the protected base, 1 at the proposed tree"),
+            # One new issue among the standing ones is still new.
+            (report(*standing), report(*standing, "us/new.json is unsigned"), 1, "New manifest audit issues: 1"),
+            # A proposed older hold that cannot read the tree stops early; its
+            # single issue is not at the base, so it cannot hide the others.
+            (report(*standing), report(stopped), 1, "New manifest audit issues: 1"),
+            # The fault: a base audit that stops early inherits nothing. It
+            # fails closed, and the log now names the reason.
+            (report(stopped), report(*standing), 1, "only at the protected base: (('literal', 'receipt.json"),
+        )
+        for before, after, status, text in cases:
+            result, calls = run_guard(base_verifier="main", audit_results={"base": before, "head": after})
+            self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+            self.assertIn(text, result.stdout + result.stderr)
+            self.assertEqual([call["encoder_ref"] for call in calls if "cli" in call], ["a" * 40, PROPOSED])
+        # A base runtime that fails or prints no report is never an empty base.
+        for broken in ({"status": 2, "raw": ""}, {"status": 1, "raw": "Traceback"},
+                       {"status": 0, "payload": {"passed": True, "issues": standing}}):
+            result, _ = run_guard(base_verifier="main", audit_results={"base": broken, "head": report(*standing)})
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn("ManifestAuditError", result.stderr)
 
     def test_issue_ratchet_accepts_exactly_head_subsets_and_rejects_invalid_results(self):
         steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["validate"]["steps"]
@@ -1346,7 +1385,7 @@ class Pre1883AttestationProvisioningTests(unittest.TestCase):
         self.calls = root / "calls.jsonl"
         self.calls.touch()
 
-    def run_fragments(self, gated, *, provision=True):
+    def run_fragments(self, gated, *, provision=True, verifier="pinned"):
         source = self.source_fragment + (self.provision_fragment if provision else "")
         source = source.replace("/opt/axiom-dependency-integrity", str(self.integrity))
         return subprocess.run(["bash", "-c", "set -euo pipefail\n" + source], cwd=self.root, env={
@@ -1355,8 +1394,48 @@ class Pre1883AttestationProvisioningTests(unittest.TestCase):
             "AXIOM_DEPENDENCY_ROOT": str(self.dependencies), "audit_root": str(self.audit),
             "base_dependencies": str(self.root / "base-dependencies"), "BASE_ENCODER_REF": self.pin,
             "pre1883_base_bridge": "true" if gated else "false", "PROVISION_CALLS": str(self.calls),
+            "BASE_ENCODER_VERIFIER": verifier,
             "TRUST_APPLY_ROOT": "apply", "TRUST_EVAL_ROOT": "eval", "TRUST_CORPUS_RELEASE_ROOT": "corpus",
         }, capture_output=True, text=True, timeout=120)
+
+    def test_a_held_base_runtime_is_attested_with_its_hold(self):
+        """A floor makes the guard prove its running commit; the base runtime needs the attestation for it."""
+        result = self.run_fragments(False, verifier="main")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        checkout = self.audit / "encoder-attestation-source"
+        self.assertEqual(git(checkout, "rev-parse", "HEAD"), self.pin)
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        provision = next(call["provision"] for call in calls if "provision" in call)
+        for flag, value in (("--encoder-origin-repository", "github.com/TheAxiomFoundation/axiom-encode"),
+                            ("--encoder-commit", self.pin), ("--encoder-git-root", str(checkout))):
+            self.assertEqual(provision[provision.index(flag) + 1], value)
+
+    def test_a_held_base_runtime_without_its_attestation_fails(self):
+        check = marked_source(self.preparation, "base-verifier-attestation-check")
+        self.assertLess(self.preparation.index("# base-runtime-provision-end"),
+                        self.preparation.index("# base-verifier-attestation-check-start"))
+        runtime = self.root / "base-runtime"
+        attestation = runtime / "python/runtime-attestation.json"
+        attestation.parent.mkdir(parents=True)
+
+        def run(content, verifier="main"):
+            attestation.unlink(missing_ok=True)
+            if content is not None:
+                attestation.write_text(content)
+            return subprocess.run(
+                ["bash", "-c", "set -euo pipefail\n" + check.replace("/opt/axiom-base-verification", str(runtime))],
+                env={**os.environ, "PATH": str(self.tools) + os.pathsep + os.environ.get("PATH", ""),
+                     "BASE_ENCODER_VERIFIER": verifier, "BASE_ENCODER_REF": self.pin},
+                capture_output=True, text=True, timeout=60)
+
+        named = run(json.dumps({"axiom_encode": {"commit": self.pin}}))
+        self.assertEqual(named.returncode, 0, named.stderr)
+        for content in (None, "", "{}", "not json", json.dumps({"axiom_encode": {"commit": self.main}})):
+            result = run(content)
+            self.assertNotEqual(result.returncode, 0, content)
+            self.assertIn("no readable attestation", result.stderr)
+        # A pinned base has no attestation and needs none.
+        self.assertEqual(run(None, verifier="pinned").returncode, 0)
 
     def test_source_has_independent_full_history_and_attests_only_base_provisioner(self):
         result = self.run_fragments(True)
@@ -1450,7 +1529,10 @@ class Pre1883AttestationProvisioningTests(unittest.TestCase):
                         self.preparation.index("# base-runtime-provision-start"))
         for step in workflow_steps():
             if step.get("name") in (BASE_PREPARATION_STEP, "Reject manual RuleSpec changes"):
-                self.assertEqual(step["env"]["BASE_ENCODER_REF"], "${{ needs.shards.outputs.base_axiom_encode_ref }}")
+                # The base runtime is the base's verifier; its floor is beside it.
+                self.assertEqual(step["env"]["BASE_ENCODER_REF"], "${{ needs.shards.outputs.base_verifier_encode_ref }}")
+                self.assertEqual(step["env"]["BASE_ENCODER_VERIFIER"], "${{ needs.shards.outputs.base_encoder_verifier }}")
+                self.assertEqual(step["env"]["BASE_PRODUCER_FLOOR"], "${{ needs.shards.outputs.base_axiom_encode_ref }}")
                 # The head runtime is the verifier: axiom_encode_ref, or encoder main.
                 self.assertEqual(step["env"]["HEAD_ENCODER_REF"], "${{ needs.shards.outputs.verifier_encode_ref }}")
 

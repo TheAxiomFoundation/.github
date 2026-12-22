@@ -979,15 +979,28 @@ The whole-repository generated-content audit is a ratchet: run supervised
 proposed tree with its pins, reject issues present only at the proposed tree,
 and report inherited issues as information. Missing legacy manifests or stale
 waiver digests therefore do not alone block an unchanged-content validator
-adoption PR. The guard admits a producer other than the pin only by proving its
-ancestry on official main, read from the encoder checkout's fetch record, so the
-base encoder clone receives the proposed encoder checkout's record of the
-authenticated main fetch; without it the base audit reports every such
-producer as unprovable and an inherited producer issue reads as new at the
-proposed tree. This audit does not excuse a newly introduced issue or replace
-module validation. Staged inactive composer pins remain inactive for older
-encoder callers. Local fixtures exercise this comparison; they do not establish
-the external encoder's manifest-admission policy on complete live repositories.
+adoption PR. The base audit runs the encoder that verifies the protected base:
+its `encoder_verifier_hold` with its own `axiom_encode_ref` as the producer
+floor in `main` mode, its `axiom_encode_ref` pin in `pinned` mode. In `main`
+mode the floor can be too old to read the base tree, and a base audit that stops
+early inherits nothing, so every standing issue reads as new. Both values come
+from the base revision's `.axiom/workflow-toolchain.toml`, never from the
+candidate's; the step checks that the hold is on first-parent axiom-encode
+`main` at or after that floor before it builds the encoder. A base with no such
+encoder fails the change: the audit is never skipped. A `main` base runtime also
+gets a runtime attestation, like the head verifier: with a producer floor the
+guard must prove its running commit, and under the supervisor it reads that
+commit only from the attestation. The step fails when the attestation does not
+name the hold. The log gives both issue counts and the first issues that exist
+only at the base. The guard admits a producer other than the pin only by proving
+its ancestry on official main, read from the encoder checkout's fetch record, so
+the base encoder clone receives the proposed encoder checkout's record of the
+authenticated main fetch; without it the base audit reports every such producer
+as unprovable and an inherited producer issue reads as new at the proposed tree.
+This audit does not excuse a newly introduced issue or replace module
+validation. Staged inactive composer pins remain inactive for older encoder
+callers. Local fixtures exercise this comparison; they do not establish the
+external encoder's manifest-admission policy on complete live repositories.
 
 In an encoder that contains axiom-encode #1859
 (`630aa73931e5aa87c51d25fe448e38dbcfaed50f`) but not #1883
