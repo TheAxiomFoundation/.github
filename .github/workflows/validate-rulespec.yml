@@ -8670,7 +8670,11 @@ jobs:
           # pre1883-bridge-gate-end
           # pre1883-attestation-source-start
           encoder_attestation_args=()
-          if [ "$pre1883_base_bridge" = true ]; then
+          # The bridge needs the base runtime's own attestation, and so does a
+          # base in main mode: with a producer floor the guard must prove its
+          # running commit, which under the supervisor it reads only from the
+          # root-written runtime attestation, as the head verifier does.
+          if [ "$pre1883_base_bridge" = true ] || [ "${BASE_ENCODER_VERIFIER:-pinned}" = "main" ]; then
             # Authentication unshallowed the head checkout's official main,
             # and the loop above proved the base pin belongs to that history.
             # A local clone copies that entire object store, including main
@@ -9000,6 +9004,22 @@ jobs:
           # base-runtime-provision-end
           sudo chown -R root:root /opt/axiom-base-verification
           sudo chmod -R go-w /opt/axiom-base-verification
+          # base-verifier-attestation-check-start
+          # Without a readable attestation that names the base's hold, the base
+          # audit would report each producer other than that commit, and the
+          # head's real producer issues would read as new. Fail here instead.
+          if [ "${BASE_ENCODER_VERIFIER:-pinned}" = "main" ]; then
+            attestation=/opt/axiom-base-verification/python/runtime-attestation.json
+            if [ -L "$attestation" ] || [ ! -f "$attestation" ] || [ ! -r "$attestation" ] \
+                || ! python -I -c 'import json, sys
+          with open(sys.argv[1], encoding="utf-8") as handle:
+              document = json.load(handle)
+          raise SystemExit(0 if document["axiom_encode"]["commit"] == sys.argv[2] else 1)' "$attestation" "$BASE_ENCODER_REF" 2>/dev/null; then
+              echo "::error::ManifestAuditError: the protected-base runtime has no readable attestation that names the base's verifier hold $BASE_ENCODER_REF" >&2
+              exit 1
+            fi
+          fi
+          # base-verifier-attestation-check-end
           python -I /opt/axiom-dependency-integrity/check.py verify
           sudo "$(command -v python)" -I /opt/axiom-dependency-integrity/check.py add base-verification-runtime /opt/axiom-base-verification runtime
           # Acquisition needs cloud read credentials, which the supervisor

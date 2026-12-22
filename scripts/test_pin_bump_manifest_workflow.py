@@ -711,6 +711,9 @@ class PinBumpManifestTests(unittest.TestCase):
 
     def test_protected_base_audit_preparation_uses_bound_base_refs(self):
         workflow = yaml.safe_load(WORKFLOW.read_text())
+        outputs = workflow["jobs"]["shards"]["outputs"]
+        for name in ("base_encoder_verifier", "base_verifier_encode_ref", "base_axiom_encode_ref"):
+            self.assertEqual(outputs[name], "${{ steps.dependency_inputs.outputs.%s }}" % name)
         steps = workflow["jobs"]["validate"]["steps"]
         preparation = next(step for step in steps if step.get("name") == "Prepare protected-base manifest audit")
         self.assertIn("dependency_pins_changed == 'true'", preparation["if"])
@@ -1382,7 +1385,7 @@ class Pre1883AttestationProvisioningTests(unittest.TestCase):
         self.calls = root / "calls.jsonl"
         self.calls.touch()
 
-    def run_fragments(self, gated, *, provision=True):
+    def run_fragments(self, gated, *, provision=True, verifier="pinned"):
         source = self.source_fragment + (self.provision_fragment if provision else "")
         source = source.replace("/opt/axiom-dependency-integrity", str(self.integrity))
         return subprocess.run(["bash", "-c", "set -euo pipefail\n" + source], cwd=self.root, env={
@@ -1391,8 +1394,48 @@ class Pre1883AttestationProvisioningTests(unittest.TestCase):
             "AXIOM_DEPENDENCY_ROOT": str(self.dependencies), "audit_root": str(self.audit),
             "base_dependencies": str(self.root / "base-dependencies"), "BASE_ENCODER_REF": self.pin,
             "pre1883_base_bridge": "true" if gated else "false", "PROVISION_CALLS": str(self.calls),
+            "BASE_ENCODER_VERIFIER": verifier,
             "TRUST_APPLY_ROOT": "apply", "TRUST_EVAL_ROOT": "eval", "TRUST_CORPUS_RELEASE_ROOT": "corpus",
         }, capture_output=True, text=True, timeout=120)
+
+    def test_a_held_base_runtime_is_attested_with_its_hold(self):
+        """A floor makes the guard prove its running commit; the base runtime needs the attestation for it."""
+        result = self.run_fragments(False, verifier="main")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        checkout = self.audit / "encoder-attestation-source"
+        self.assertEqual(git(checkout, "rev-parse", "HEAD"), self.pin)
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        provision = next(call["provision"] for call in calls if "provision" in call)
+        for flag, value in (("--encoder-origin-repository", "github.com/TheAxiomFoundation/axiom-encode"),
+                            ("--encoder-commit", self.pin), ("--encoder-git-root", str(checkout))):
+            self.assertEqual(provision[provision.index(flag) + 1], value)
+
+    def test_a_held_base_runtime_without_its_attestation_fails(self):
+        check = marked_source(self.preparation, "base-verifier-attestation-check")
+        self.assertLess(self.preparation.index("# base-runtime-provision-end"),
+                        self.preparation.index("# base-verifier-attestation-check-start"))
+        runtime = self.root / "base-runtime"
+        attestation = runtime / "python/runtime-attestation.json"
+        attestation.parent.mkdir(parents=True)
+
+        def run(content, verifier="main"):
+            attestation.unlink(missing_ok=True)
+            if content is not None:
+                attestation.write_text(content)
+            return subprocess.run(
+                ["bash", "-c", "set -euo pipefail\n" + check.replace("/opt/axiom-base-verification", str(runtime))],
+                env={**os.environ, "PATH": str(self.tools) + os.pathsep + os.environ.get("PATH", ""),
+                     "BASE_ENCODER_VERIFIER": verifier, "BASE_ENCODER_REF": self.pin},
+                capture_output=True, text=True, timeout=60)
+
+        named = run(json.dumps({"axiom_encode": {"commit": self.pin}}))
+        self.assertEqual(named.returncode, 0, named.stderr)
+        for content in (None, "", "{}", "not json", json.dumps({"axiom_encode": {"commit": self.main}})):
+            result = run(content)
+            self.assertNotEqual(result.returncode, 0, content)
+            self.assertIn("no readable attestation", result.stderr)
+        # A pinned base has no attestation and needs none.
+        self.assertEqual(run(None, verifier="pinned").returncode, 0)
 
     def test_source_has_independent_full_history_and_attests_only_base_provisioner(self):
         result = self.run_fragments(True)
