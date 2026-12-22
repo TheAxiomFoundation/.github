@@ -343,7 +343,7 @@ behavior: `axiom_encode_ref` verifies every pull request. With `main`
   one added finding, and the failure that the new verifier observes. The new
   hold must be at or after axiom-encode#2794, which also writes the change
   (`axiom-encode validation-waivers hold-restate`). A hold move that needs no
-  restate carries neither the ledger nor the record. Two limits:
+  restate carries neither the ledger nor the record. Three limits:
   - Merge the change alone. A push that holds other changes beside it is
     refused, as for a mode change.
   - It is forward only, so look at each added finding before the first
