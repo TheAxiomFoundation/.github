@@ -346,8 +346,13 @@ behavior: `axiom_encode_ref` verifies every pull request. With `main`
   restate carries neither the ledger nor the record. Two limits:
   - Merge the change alone. A push that holds other changes beside it is
     refused, as for a mode change.
-  - It is forward only. A revert would lose findings and is refused. To go
-    back, move the hold forward to a repaired commit, or change the mode.
+  - It is forward only, so look at each added finding before the first
+    restate. A revert loses findings and is refused. So is a later hold on a
+    commit that repairs a wrong check, because the finding disappears there
+    too. A change to `pinned` can restate the ledger only when the unchanged
+    floor, `axiom_encode_ref`, is at or after axiom-encode#2101.
+  - `pending` records cannot change. A new hold can make a staged record
+    stale, so consume or renew it first.
 - A corpus release re-pin may also carry the waiver ledger (#152), because a
   new signed release can resolve waived failures or need a staged approval.
   The change must contain exactly `.axiom/workflow-toolchain.toml`,
