@@ -7143,11 +7143,11 @@ jobs:
 
           def recorded_restates(holds):
               """The record's module -> (base, head) fingerprints, for these holds."""
-              head_table = Path(sys.argv[4])
+              path = Path(sys.argv[4]).parent / Path(HOLD_RECORD).name
+              if path.is_symlink():
+                  refuse(f"{HOLD_RECORD} must be a regular file")
               try:
-                  record = json.loads(
-                      (head_table.parent / Path(HOLD_RECORD).name).read_bytes()
-                  )
+                  record = json.loads(path.read_bytes())
                   if record["schema"] != "axiom-encode/verifier-hold-restate/v1":
                       refuse(f"{HOLD_RECORD} has an unknown schema")
                   recorded = {}
@@ -7599,7 +7599,11 @@ jobs:
           export BASE_WORKFLOW_TOOLCHAIN="$base_workflow_toolchain"
           export VERIFIER_RESTATE_MARKER="$verifier_restate_marker"
           export VERIFIER_RESTATE_CHECK="$RUNNER_TEMP/waiver-verifier-restate-check.py"
-          if [ -z "$BOOTSTRAP_SHA256" ] && [ "$comparison_base" = "$base_ref" ]; then
+          # Compare commits, not spellings: a scheduled run names its base
+          # HEAD~1 while its rewind check gives the same commit as a sha.
+          restate_base_commit="$(git rev-parse --verify --quiet "$base_ref^{commit}" || true)"
+          if [ -z "$BOOTSTRAP_SHA256" ] && [ -n "$restate_base_commit" ] \
+              && [ "$(git rev-parse --verify --quiet "$comparison_base^{commit}" || true)" = "$restate_base_commit" ]; then
             export VERIFIER_RESTATE_ELIGIBLE=true
           else
             # A bootstrap or a rewound comparison base has no single
@@ -7816,8 +7820,9 @@ jobs:
           # that moves the held main verifier with a restate record, may
           # restate the ledger for the new verifier and nothing more: see
           # the step "Stage the verifier restate check", which holds the
-          # rule. The audit below then runs with --verifier-restate under
-          # the resolved verifier. Without the protected-base file name the
+          # rule. The audit below then runs with --verifier-restate, or
+          # --verifier-hold-restate for a hold move, under the resolved
+          # verifier. Without the protected-base file name the
           # rule is off and the strict ratchet applies.
           restated, restate_removed, restate_activated = [], [], []
           if (
@@ -8297,17 +8302,24 @@ jobs:
             exit 1
           fi
           if [ -e "$RUNNER_TEMP/waiver-verifier-restate" ]; then
-            # The ratchet proved the ledger change is a mechanical restate.
-            # Only an audit that knows the restate rule may accept it.
-            restate_flag=--verifier-restate
-            if [ "$(cat "$RUNNER_TEMP/waiver-verifier-restate")" = hold ]; then
-              restate_flag=--verifier-hold-restate
-            fi
+            # The ratchet proved the ledger change is a mechanical restate and
+            # named its kind. Only an audit that knows that rule may accept it.
+            case "$(cat "$RUNNER_TEMP/waiver-verifier-restate")" in
+              restate) restate_flag=--verifier-restate; restate_since=axiom-encode#2101 ;;
+              hold) restate_flag=--verifier-hold-restate; restate_since=axiom-encode#2794 ;;
+              *)
+                echo "::error::ValidationWaiverVerifierRestate: the restate marker is not readable." >&2
+                exit 1
+                ;;
+            esac
             if ! grep -qE -- "(^|[[:space:],])$restate_flag([[:space:]=,]|\$)" "$audit_help"; then
-              echo "::error::ValidationWaiverVerifierRestate: the resolved verifier has no $restate_flag audit. Use a verifier commit that has it (--verifier-restate: axiom-encode#2101)." >&2
+              echo "::error::ValidationWaiverVerifierRestate: the resolved verifier has no $restate_flag audit. Use a verifier at or after $restate_since (main tip, or a hold or pin on such a commit)." >&2
               exit 1
             fi
             restate_args=("$restate_flag")
+            if [ "$restate_flag" = --verifier-hold-restate ]; then
+              restate_args+=(--verifier-commit "$AUDIT_VERIFIER_REF")
+            fi
           fi
           partition_args=()
           if grep -qE -- '(^|[[:space:],])--partition-key([[:space:]=,]|$)' "$audit_help" \

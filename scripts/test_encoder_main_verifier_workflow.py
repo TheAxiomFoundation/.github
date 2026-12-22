@@ -1162,7 +1162,7 @@ def run_restate_ratchet(
     changed: tuple[str, ...] = RESTATE_CHANGED, eligible: str = "true",
     head_toolchain: bytes | None = None, base_table: bool = True,
     base_extra: str = "", head_extra: str = "", check_output: dict | None = None,
-    record: str | None = None,
+    record: str | None = None, record_link: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], bool, str]:
     import hashlib
 
@@ -1193,7 +1193,10 @@ def run_restate_ratchet(
             table(head_ref, head_mode, head_extra)
         )
         if record is not None:
-            (checkout / HOLD_RECORD).write_text(record)
+            written = root / "record.json" if record_link else checkout / HOLD_RECORD
+            written.write_text(record)
+            if record_link:
+                (checkout / HOLD_RECORD).symlink_to(written)
         (root / "base.yaml").write_bytes(base_ledger)
         (root / "base.toml").write_bytes(waiver_toolchain(base_ledger))
         (root / "changed.txt").write_text("".join(f"{path}\n" for path in changed))
@@ -1769,9 +1772,13 @@ def test_the_audit_probe_fails_closed_without_the_restate_flag() -> None:
     probe = run[run.index("restate_args=()\n"):]
     probe = probe[:probe.index("partition_args=()")]
     assert "${{" not in probe
+    commit = "6" * 40
     for marker, name in (
         (None, "--verifier-restate"), ("restate\n", "--verifier-restate"),
         ("hold\n", "--verifier-hold-restate"),
+        # A marker that names no kind selects no audit.
+        ("", "--verifier-restate"), ("other\n", "--verifier-restate"),
+        ("hold restate\n", "--verifier-hold-restate"),
     ):
         other = {"--verifier-restate": "--verifier-hold-restate"}.get(name, "--verifier-restate")
         for help_text, flag in (
@@ -1781,21 +1788,28 @@ def test_the_audit_probe_fails_closed_without_the_restate_flag() -> None:
             with tempfile.TemporaryDirectory(prefix="restate-probe-") as directory:
                 root = Path(directory)
                 (root / "help.txt").write_text(help_text)
-                if marker:
+                if marker is not None:
                     (root / "waiver-verifier-restate").write_text(marker)
                 result = subprocess.run(
                     ["bash", "-c", 'audit_help="$RUNNER_TEMP/help.txt"\n' + probe
                      + '\necho "args=${restate_args[*]-}"'],
-                    env={"PATH": os.environ["PATH"], "RUNNER_TEMP": str(root)},
+                    env={
+                        "PATH": os.environ["PATH"], "RUNNER_TEMP": str(root),
+                        "AUDIT_VERIFIER_REF": commit,
+                    },
                     capture_output=True, text=True,
                 )
-            if marker and not flag:
+            known = marker in ("restate\n", "hold\n")
+            if marker is not None and not (flag and known):
                 assert result.returncode == 1, result.stdout
                 assert "ValidationWaiverVerifierRestate" in result.stderr
                 assert "args=" not in result.stdout
             else:
                 assert result.returncode == 0, result.stderr
-                assert result.stdout.strip() == f"args={name if marker else ''}", result.stdout
+                expected = name if marker else ""
+                if marker == "hold\n":
+                    expected += f" --verifier-commit {commit}"
+                assert result.stdout.strip() == f"args={expected}", result.stdout
 
 
 def test_the_audit_gets_the_restate_flag_only_from_the_ratchet_marker() -> None:
@@ -1918,6 +1932,9 @@ def test_ratchet_refuses_an_unusable_hold_record() -> None:
         (json.dumps(twice), "twice"),
     ):
         refused_restate(head, expected, **hold_options(record))
+    refused_restate(
+        head, "must be a regular file", **hold_options(hold_record(ONE), record_link=True),
+    )
     # Named as changed (deleted), but absent.
     refused_restate(head, "is invalid", **hold_options(None))
 
@@ -1955,6 +1972,41 @@ def test_ratchet_hold_restate_moves_only_the_hold() -> None:
     refused_restate(head, "rewound comparison base", **hold_options(record, eligible="false"))
     # A mode switch never carries a hold record.
     refused_restate(head, "must be configuration-only", **hold_options(record, base_mode=None))
+
+
+def test_a_restate_is_eligible_by_commit_not_by_spelling() -> None:
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["validate"]["steps"]
+    run = next(step for step in steps if step.get("name") == "Enforce validation waiver ratchet")["run"]
+    block = run[run.index('restate_base_commit="$(git rev-parse'):]
+    block = block[:block.index("# migration-receipt-inputs-start")]
+    assert "${{" not in block
+    with tempfile.TemporaryDirectory(prefix="restate-eligible-") as directory:
+        root = Path(directory)
+        base.git(root, "init", "-q")
+        base.git(root, "config", "user.name", "t")
+        base.git(root, "config", "user.email", "t@example.org")
+        commits = []
+        for name in "abc":
+            (root / "file").write_text(name)
+            commits.append(base.commit(root, name))
+        for comparison, named, bootstrap, eligible in (
+            (commits[1], commits[1], "", "true"),
+            # A scheduled run names the base HEAD~1.
+            (commits[1], "HEAD~1", "", "true"),
+            # A rewound base, a bootstrap, and a base that is no commit.
+            (commits[0], "HEAD~1", "", "false"),
+            (commits[0], commits[1], "", "false"),
+            (commits[1], commits[1], "f" * 64, "false"),
+            ("missing", "missing", "", "false"),
+        ):
+            result = subprocess.run(
+                ["bash", "-c", 'set -euo pipefail\ncomparison_base="$1" base_ref="$2"\n' + block
+                 + '\necho "$VERIFIER_RESTATE_ELIGIBLE"', "-", comparison, named],
+                cwd=root, env={"PATH": os.environ["PATH"], "BOOTSTRAP_SHA256": bootstrap},
+                capture_output=True, text=True,
+            )
+            assert result.returncode == 0, result.stderr
+            assert result.stdout.strip() == eligible, (comparison, named, bootstrap)
 
 
 def test_admission_lets_a_hold_move_carry_the_ledger_with_its_record() -> None:

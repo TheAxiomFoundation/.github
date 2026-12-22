@@ -292,10 +292,11 @@ behavior: `axiom_encode_ref` verifies every pull request. With `main`
   is a full dependency change.
 - A change of the mode (`pinned` to `main`, or back) may also restate the
   waiver ledger, because the new verifier computes other failure
-  fingerprints for files that are already waived. This is one of the two
+  fingerprints for files that are already waived. This is one of the three
   cases where `known-validation-gaps.yaml` may ride with a dependency
-  change. The other is the corpus release re-pin below, and every other pin
-  change still refuses the ledger. The change may contain only
+  change. The others are the move of the held verifier and the corpus
+  release re-pin below, and every other pin change still refuses the ledger.
+  The change may contain only
   `.axiom/workflow-toolchain.toml`, the caller workflow, the ledger and the
   matching `validation_waiver_set_sha256`. Three checks apply, and each one
   fails closed:
@@ -327,6 +328,26 @@ behavior: `axiom_encode_ref` verifies every pull request. With `main`
   mode while a waiver renewal is staged and not yet consumed. A ledger
   layout that the rebuild cannot read (flow style, CRLF line ends) is
   refused; reformat it in an ordinary ledger change first.
+- A move of the held verifier (`encoder_verifier_hold`, with `main` on both
+  sides) may restate the ledger with a record. A later encoder commit can hold
+  a new check, and a waived file can then fail with one more finding. The
+  change must contain `.axiom/workflow-toolchain.toml`, the ledger, the
+  matching `validation_waiver_set_sha256` and
+  `.axiom/verifier-hold-restate.json`, and it may contain the caller workflow.
+  No other pin may move, the floor included. Only the `fingerprint` value of
+  an `active` record may change: nothing is removed or activated. The ratchet
+  requires that the restated files, with their old and new fingerprints, are
+  exactly those of the record, and that the record names exactly the two
+  holds. The generated guard and the audit (`--verifier-hold-restate`) then
+  prove the record: unchanged file bytes, the approved failure plus at least
+  one added finding, and the failure that the new verifier observes. The new
+  hold must be at or after axiom-encode#2794, which also writes the change
+  (`axiom-encode validation-waivers hold-restate`). A hold move that needs no
+  restate carries neither the ledger nor the record. Two limits:
+  - Merge the change alone. A push that holds other changes beside it is
+    refused, as for a mode change.
+  - It is forward only. A revert would lose findings and is refused. To go
+    back, move the hold forward to a repaired commit, or change the mode.
 - A corpus release re-pin may also carry the waiver ledger (#152), because a
   new signed release can resolve waived failures or need a staged approval.
   The change must contain exactly `.axiom/workflow-toolchain.toml`,
