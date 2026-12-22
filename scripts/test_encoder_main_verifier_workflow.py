@@ -241,7 +241,7 @@ def test_ledger_change_outside_validate_failures_keeps_default_selection() -> No
 def run_dependency_step(
     *, base_mode: str | None, head_mode: str | None, requested: str,
     pin_changes: dict[str, str], guard: str = "true", head_hold: bool = True,
-    head_validator: str | None = None,
+    head_validator: str | None = None, base_hold: bool = True,
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
     def table(mode, pins, *, hold=True):
         extra = {"encoder_verifier": mode} if mode else {}
@@ -250,7 +250,7 @@ def run_dependency_step(
         return base.workflow_toolchain({**pins, **extra})
 
     with base.WorkflowInputFixture(
-        table=table(base_mode, base.WORKFLOW_INPUT_PINS),
+        table=table(base_mode, base.WORKFLOW_INPUT_PINS, hold=base_hold),
         caller=base.literal_pin_caller(base.WORKFLOW_INPUT_PINS),
     ) as fixture:
         # Table-only keys (the verifier hold) are not workflow inputs.
@@ -348,6 +348,45 @@ def test_main_mode_without_a_hold_fails_closed() -> None:
         assert 'encoder_verifier = "main" requires encoder_verifier_hold' in result.stderr, result.stderr
 
 
+def test_the_base_audit_runs_the_protected_base_hold() -> None:
+    """The base audit's encoder comes from the base revision, whatever the candidate proposes."""
+
+    floor = base.WORKFLOW_INPUT_PINS["axiom_encode_ref"]
+    older, engine = {"encoder_verifier_hold": "5" * 40}, {"axiom_rules_engine_ref": "4" * 40}
+    cases = (
+        # (base mode, head mode, requested, pin changes, base mode out, base encoder out)
+        ("main", "main", "main", engine, "main", DEFAULT_HOLD),
+        # A candidate that proposes another hold, older or newer, cannot choose it.
+        ("main", "main", "main", older, "main", DEFAULT_HOLD),
+        ("main", "main", "main", {**older, "axiom_encode_ref": "9" * 40}, "main", DEFAULT_HOLD),
+        # Leaving main mode does not change how the base is audited.
+        ("main", None, "pinned", engine, "main", DEFAULT_HOLD),
+        # A pinned base keeps its pin, also when the candidate switches to main.
+        (None, None, "pinned", engine, "pinned", floor),
+        (None, "main", "main", older, "pinned", floor),
+    )
+    for base_mode, head_mode, requested, changes, mode, encoder in cases:
+        result, bound = run_dependency_step(
+            base_mode=base_mode, head_mode=head_mode, requested=requested, pin_changes=changes,
+        )
+        assert result.returncode == 0, result.stderr
+        assert bound["dependency_pins_changed"] == "true", changes
+        assert (bound["base_encoder_verifier"], bound["base_verifier_encode_ref"]) == (mode, encoder), changes
+        # The base floor stays the base's axiom_encode_ref.
+        assert bound["base_axiom_encode_ref"] == floor
+
+
+def test_a_main_base_without_a_hold_fails_the_base_audit() -> None:
+    """No encoder for the base audit is an error, never a skip or a fall back to the floor."""
+
+    result, _ = run_dependency_step(
+        base_mode="main", head_mode="main", requested="main", base_hold=False,
+        pin_changes={"encoder_verifier_hold": "5" * 40},
+    )
+    assert result.returncode != 0
+    assert "protected-base manifest audit has no encoder" in result.stdout + result.stderr
+
+
 def test_floor_beside_a_corpus_or_validator_pin_is_a_full_dependency_bump() -> None:
     result, bound = run_dependency_step(
         base_mode="main", head_mode="main", requested="main",
@@ -432,19 +471,21 @@ def test_validation_targets_apply_the_verifier_scope() -> None:
     })[0] == "full-toolchain-bump"
 
 
-def test_guard_passes_the_floor_only_to_the_head_runtime() -> None:
+def test_guard_passes_each_runtime_its_own_floor() -> None:
     workflow = WORKFLOW.read_text()
     start = workflow.index("# encoder-main-verifier-guard-start")
     end = workflow.index("# encoder-main-verifier-guard-end")
     block = workflow[start:end]
     assert 'head_floor_args=(--encoder-producer-floor "$PRODUCER_FLOOR")' in block
+    # The base runtime gets the protected base's floor, never the proposed one.
+    assert 'base_floor_args=(--encoder-producer-floor "$BASE_PRODUCER_FLOOR")' in block
     # A floor-only change checks every manifest at the base floor and at the
     # new floor with the head verifier; only new issues fail (ratchet).
     ratchet = workflow[
         workflow.index("# encoder-floor-ratchet-start"):
         workflow.index("# encoder-floor-ratchet-end")
     ]
-    assert 'head_floor_args=(--encoder-producer-floor "$BASE_ENCODER_REF")' in ratchet
+    assert 'head_floor_args=(--encoder-producer-floor "$BASE_PRODUCER_FLOOR")' in ratchet
     assert 'run_generated_guard /opt/axiom-verification "$GITHUB_WORKSPACE"' in ratchet
     assert '"$GITHUB_SHA" --all --json' in ratchet
     assert 'BASE_RULESPEC_ROOT="$GITHUB_WORKSPACE"' in ratchet
@@ -452,10 +493,10 @@ def test_guard_passes_the_floor_only_to_the_head_runtime() -> None:
     assert ratchet.index(
         'run_generated_guard /opt/axiom-verification "$GITHUB_WORKSPACE" '
         '"$AXIOM_DEPENDENCY_ROOT" "$GITHUB_SHA"\n'
-    ) < ratchet.index('head_floor_args=(--encoder-producer-floor "$BASE_ENCODER_REF")')
+    ) < ratchet.index('head_floor_args=(--encoder-producer-floor "$BASE_PRODUCER_FLOOR")')
 
     # The floor may only move forward on first-parent main.
-    assert 'merge-base --is-ancestor "$BASE_ENCODER_REF" "$PRODUCER_FLOOR"' in block
+    assert 'merge-base --is-ancestor "$BASE_PRODUCER_FLOOR" "$PRODUCER_FLOOR"' in block
     assert "rev-list --first-parent refs/remotes/origin/main" in block
     steps = yaml.safe_load(workflow)["jobs"]["validate"]["steps"]
     names = [step.get("name") for step in steps]
@@ -479,17 +520,19 @@ def test_guard_passes_the_floor_only_to_the_head_runtime() -> None:
     assert workflow.count("needs.shards.outputs.verifier_encode_ref") == 6 + 1
 
 def run_verifier_authentication(commits: int, verifier: str, floor_index: int,
-                                mode: str = "main") -> int:
+                                mode: str = "main", base_audit: bool = False) -> int:
     """Run the workflow-owned verifier check on a synthetic history.
+
+    With base_audit it is the check of the protected base's encoder.
 
     verifier is "first-parent:<index>" or "side": a commit of a merged
     feature branch (an ancestor of main, not on its first-parent chain).
     """
 
     workflow = WORKFLOW.read_text()
+    marker = "base-verifier-authentication" if base_audit else "encoder-main-verifier-authentication"
     block = workflow[
-        workflow.index("          # encoder-main-verifier-authentication-start"):
-        workflow.index("          # encoder-main-verifier-authentication-end")
+        workflow.index(f"          # {marker}-start"):workflow.index(f"          # {marker}-end")
     ]
     with tempfile.TemporaryDirectory(prefix="verifier-auth-") as directory:
         root = Path(directory)
@@ -508,7 +551,11 @@ def run_verifier_authentication(commits: int, verifier: str, floor_index: int,
         base.git(history, "-c", "user.name=F", "-c", "user.email=f@e", "merge",
                  "-q", "--no-ff", "-m", "merge side", "side")
         base.git(history, "update-ref", "refs/remotes/origin/main", "refs/heads/main")
-        target = side if verifier == "side" else chain[int(verifier.split(":")[1])]
+        target = (
+            side if verifier == "side"
+            else chain[int(verifier.split(":")[1])] if verifier.startswith("first-parent:")
+            else verifier
+        )
         result = subprocess.run(
             ["bash", "-c", "set -euo pipefail\n" + block],
             cwd=root,
@@ -518,12 +565,37 @@ def run_verifier_authentication(commits: int, verifier: str, floor_index: int,
                 "AXIOM_ENCODE_SHA": target,
                 "PRODUCER_FLOOR": chain[floor_index],
                 "ENCODER_VERIFIER": mode,
+                **({
+                    "BASE_ENCODER_REF": target,
+                    "BASE_PRODUCER_FLOOR": chain[floor_index],
+                    "BASE_ENCODER_VERIFIER": mode,
+                } if base_audit else {}),
             },
             capture_output=True,
             text=True,
             timeout=120,
         )
         return result.returncode
+
+
+def test_the_workflow_authenticates_the_base_audit_encoder_before_running_it() -> None:
+    def check(verifier, mode="main"):
+        return run_verifier_authentication(6, verifier, 2, mode=mode, base_audit=True)
+
+    assert check("first-parent:4") == 0
+    assert check("first-parent:2") == 0
+    # Below the base's floor, a merged side-branch commit, an unknown commit,
+    # a short or an empty value: the step fails, nothing is skipped.
+    for refused in ("first-parent:1", "side", "d" * 40, "abc1234", ""):
+        assert check(refused) != 0, refused
+    assert check("first-parent:4", mode="") != 0
+    assert check("first-parent:4", mode="latest") != 0
+    # A pinned base has no hold rule, but still needs an exact commit.
+    assert check("side", mode="pinned") == 0
+    assert check("", mode="pinned") != 0
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["validate"]["steps"]
+    source = next(step["run"] for step in steps if step.get("name") == "Prepare protected-base manifest audit")
+    assert source.index("# base-verifier-authentication-end") < source.index("clone --shared --no-checkout")
 
 
 def test_the_workflow_authenticates_the_verifier_before_running_it() -> None:
@@ -709,7 +781,7 @@ def run_floor_direction_check(
                 "ENCODER_FLOOR_ONLY": floor_only,
                 "ENCODER_FLOOR_CHANGED": floor_changed,
                 "AXIOM_DEPENDENCY_ROOT": str(root / "deps"),
-                "BASE_ENCODER_REF": chain[base_index],
+                "BASE_PRODUCER_FLOOR": chain[base_index],
                 "PRODUCER_FLOOR": chain[floor_index],
             },
             capture_output=True,
@@ -762,7 +834,7 @@ def test_forward_floor_check_refuses_a_floor_off_the_first_parent_chain() -> Non
                 "ENCODER_FLOOR_ONLY": "true",
                 "ENCODER_FLOOR_CHANGED": "true",
                 "AXIOM_DEPENDENCY_ROOT": str(root / "deps"),
-                "BASE_ENCODER_REF": start,
+                "BASE_PRODUCER_FLOOR": start,
                 "PRODUCER_FLOOR": side,
             },
             capture_output=True, text=True, timeout=120,

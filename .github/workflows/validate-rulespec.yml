@@ -786,6 +786,8 @@ jobs:
       rulespec_us_ref: ${{ steps.dependency_inputs.outputs.rulespec_us_ref }}
       axiom_compose_ref: ${{ steps.dependency_inputs.outputs.axiom_compose_ref }}
       base_axiom_encode_ref: ${{ steps.dependency_inputs.outputs.base_axiom_encode_ref }}
+      base_encoder_verifier: ${{ steps.dependency_inputs.outputs.base_encoder_verifier }}
+      base_verifier_encode_ref: ${{ steps.dependency_inputs.outputs.base_verifier_encode_ref }}
       base_axiom_corpus_ref: ${{ steps.dependency_inputs.outputs.base_axiom_corpus_ref }}
       dependency_pins_changed: ${{ steps.dependency_inputs.outputs.dependency_pins_changed }}
       caller_inputs_changed: ${{ steps.dependency_inputs.outputs.caller_inputs_changed }}
@@ -1492,6 +1494,21 @@ jobs:
               and os.environ.get("RUN_GENERATED_GUARD") == "true"
           )
           dependency_pins_changed = bool(dependency_changes) and not encoder_floor_only
+          # base-audit-verifier-start
+          # The protected-base manifest audit runs the encoder that verifies
+          # the protected base: its hold in main mode (axiom_encode_ref is then
+          # only the producer floor and can be too old to read the base tree),
+          # its pin in pinned mode. Both come from the base revision's table,
+          # never from the candidate's. A base with no such encoder fails; the
+          # audit is never skipped and never falls back to the floor.
+          base_encoder_verifier = verifier_mode(base_table)
+          base_verifier = (
+              verifier_hold(base_table) if base_encoder_verifier == "main"
+              else base_inputs["axiom_encode_ref"]
+          )
+          if dependency_pins_changed and not base_verifier:
+              fail("the protected base uses encoder_verifier = \"main\" with no encoder_verifier_hold; the protected-base manifest audit has no encoder")
+          # base-audit-verifier-end
           caller_inputs_changed = (
               event in ("pull_request", "pull_request_target")
               and not same_caller_inputs(base_caller_inputs, candidate_caller_inputs)
@@ -1509,6 +1526,8 @@ jobs:
               for key, value in resolved.items():
                   output.write(f"{key}={value}\n")
               output.write(f"base_axiom_encode_ref={base_inputs['axiom_encode_ref']}\n")
+              output.write(f"base_encoder_verifier={base_encoder_verifier}\n")
+              output.write(f"base_verifier_encode_ref={base_verifier}\n")
               output.write(f"base_axiom_corpus_ref={base_inputs['axiom_corpus_ref']}\n")
               output.write(f"dependency_pins_changed={str(dependency_pins_changed).lower()}\n")
               output.write(f"caller_inputs_changed={str(caller_inputs_changed).lower()}\n")
@@ -8449,7 +8468,10 @@ jobs:
           GIT_HTTP_LOW_SPEED_TIME: "120"
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           DEPENDENCY_PINS_CHANGED: ${{ needs.shards.outputs.dependency_pins_changed }}
-          BASE_ENCODER_REF: ${{ needs.shards.outputs.base_axiom_encode_ref }}
+          # The encoder of the base runtime; the base's producer floor beside it.
+          BASE_ENCODER_REF: ${{ needs.shards.outputs.base_verifier_encode_ref }}
+          BASE_ENCODER_VERIFIER: ${{ needs.shards.outputs.base_encoder_verifier }}
+          BASE_PRODUCER_FLOOR: ${{ needs.shards.outputs.base_axiom_encode_ref }}
           HEAD_ENCODER_REF: ${{ needs.shards.outputs.verifier_encode_ref }}
           BASE_CORPUS_REF: ${{ needs.shards.outputs.base_axiom_corpus_ref }}
           PYTHON_VERSION: ${{ inputs.python-version }}
@@ -8510,6 +8532,33 @@ jobs:
           unset R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
           export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1
           python -I /opt/axiom-dependency-integrity/check.py verify
+          # base-verifier-authentication-start
+          # The base runtime's encoder must be an exact commit. In main mode it
+          # is the base's hold: on first-parent axiom-encode main, at or after
+          # the base's floor, the same rule as for the head verifier. Checked
+          # in workflow shell before any of its code is built or run.
+          if [[ ! "$BASE_ENCODER_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ManifestAuditError: the protected base has no exact encoder commit for its audit" >&2
+            exit 1
+          fi
+          case "${BASE_ENCODER_VERIFIER:-}" in
+            pinned) ;;
+            main)
+              if [[ ! "$BASE_PRODUCER_FLOOR" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "ManifestAuditError: the protected base's producer floor must be an exact commit" >&2
+                exit 1
+              fi
+              # Capture first: `rev-list | grep -q` ends in SIGPIPE under pipefail.
+              first_parent_main="$(git -C "$AXIOM_DEPENDENCY_ROOT/axiom-encode" rev-list --first-parent refs/remotes/origin/main)"
+              if ! grep -qxF -- "$BASE_ENCODER_REF" <<< "$first_parent_main" \
+                  || ! git -C "$AXIOM_DEPENDENCY_ROOT/axiom-encode" merge-base --is-ancestor "$BASE_PRODUCER_FLOOR" "$BASE_ENCODER_REF"; then
+                echo "ManifestAuditError: the protected base's verifier hold $BASE_ENCODER_REF must be on first-parent axiom-encode main at or after the base floor $BASE_PRODUCER_FLOOR" >&2
+                exit 1
+              fi
+              ;;
+            *) echo "ManifestAuditError: the protected base's verifier mode is unknown" >&2; exit 1 ;;
+          esac
+          # base-verifier-authentication-end
           audit_root="$(mktemp -d "$RUNNER_TEMP/base-manifest-audit.XXXXXXXX")"
           base_rules="$audit_root/$(basename "$GITHUB_WORKSPACE")"
           base_dependencies="$audit_root/dependencies"
@@ -9944,7 +9993,10 @@ jobs:
           ENCODER_FLOOR_CHANGED: ${{ needs.shards.outputs.encoder_floor_changed }}
           PRODUCER_FLOOR: ${{ needs.shards.outputs.axiom_encode_ref }}
           DEPENDENCY_PINS_CHANGED: ${{ needs.shards.outputs.dependency_pins_changed }}
-          BASE_ENCODER_REF: ${{ needs.shards.outputs.base_axiom_encode_ref }}
+          # The encoder of the base runtime; the base's producer floor beside it.
+          BASE_ENCODER_REF: ${{ needs.shards.outputs.base_verifier_encode_ref }}
+          BASE_ENCODER_VERIFIER: ${{ needs.shards.outputs.base_encoder_verifier }}
+          BASE_PRODUCER_FLOOR: ${{ needs.shards.outputs.base_axiom_encode_ref }}
           HEAD_ENCODER_REF: ${{ needs.shards.outputs.verifier_encode_ref }}
           # Unsupported events retain each gate's original comparison base.
           EFFECTIVE_BASE: ${{ (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && steps.rollback_rewind.outputs.effective_base || '' }}
@@ -9988,7 +10040,12 @@ jobs:
           # by the repository's axiom_encode_ref as a floor (axiom-encode#2095).
           # A floor-only change checks every manifest against the new floor
           # (--all), so moving the floor revokes the producers below it.
-          # Base runtimes keep their own admission rules.
+          # A base runtime keeps the admission rule of the protected base: the
+          # base's own floor when the base is in main mode, else its pin.
+          base_floor_args=()
+          if [ "${BASE_ENCODER_VERIFIER:-pinned}" = "main" ]; then
+            base_floor_args=(--encoder-producer-floor "$BASE_PRODUCER_FLOOR")
+          fi
           head_floor_args=()
           if [ "${ENCODER_VERIFIER:-pinned}" = "main" ]; then
             if [[ ! "$PRODUCER_FLOOR" =~ ^[0-9a-f]{40}$ ]]; then
@@ -10007,10 +10064,10 @@ jobs:
               # Capture first: `rev-list | grep -q` would end in SIGPIPE under
               # pipefail on a long history and reject every valid floor.
               first_parent_main="$(git -C "$encoder_history" rev-list --first-parent refs/remotes/origin/main)"
-              if [[ ! "$BASE_ENCODER_REF" =~ ^[0-9a-f]{40}$ ]] \
+              if [[ ! "$BASE_PRODUCER_FLOOR" =~ ^[0-9a-f]{40}$ ]] \
                   || ! grep -qxF -- "$PRODUCER_FLOOR" <<< "$first_parent_main" \
-                  || ! git -C "$encoder_history" merge-base --is-ancestor "$BASE_ENCODER_REF" "$PRODUCER_FLOOR"; then
-                echo "EncoderMainVerifier: a floor change must move axiom_encode_ref forward on first-parent main (base $BASE_ENCODER_REF, new $PRODUCER_FLOOR)" >&2
+                  || ! git -C "$encoder_history" merge-base --is-ancestor "$BASE_PRODUCER_FLOOR" "$PRODUCER_FLOOR"; then
+                echo "EncoderMainVerifier: a floor change must move axiom_encode_ref forward on first-parent main (base $BASE_PRODUCER_FLOOR, new $PRODUCER_FLOOR)" >&2
                 exit 1
               fi
             fi
@@ -10024,6 +10081,8 @@ jobs:
             local floor_args=()
             if [ "$runtime" = /opt/axiom-verification ]; then
               floor_args=(${head_floor_args[@]+"${head_floor_args[@]}"})
+            elif [ "$runtime" = /opt/axiom-base-verification ]; then
+              floor_args=(${base_floor_args[@]+"${base_floor_args[@]}"})
             fi
             # Audit status capture suppresses Bash errexit inside this function.
             # Return explicitly so a failed integrity check cannot run the CLI.
@@ -10051,7 +10110,7 @@ jobs:
           # floor fail: moving the floor revokes the producers below it, and
           # the repository's standing issues stay inherited.
           if [ "${ENCODER_FLOOR_ONLY:-false}" = "true" ]; then
-            if [[ ! "$BASE_ENCODER_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            if [[ ! "$BASE_PRODUCER_FLOOR" =~ ^[0-9a-f]{40}$ ]]; then
               echo "EncoderMainVerifier: the base floor must be an exact commit" >&2
               exit 1
             fi
@@ -10061,7 +10120,7 @@ jobs:
             # floor.
             run_generated_guard /opt/axiom-verification "$GITHUB_WORKSPACE" "$AXIOM_DEPENDENCY_ROOT" "$GITHUB_SHA"
             new_floor_args=("${head_floor_args[@]}")
-            head_floor_args=(--encoder-producer-floor "$BASE_ENCODER_REF")
+            head_floor_args=(--encoder-producer-floor "$BASE_PRODUCER_FLOOR")
             base_status=0
             run_generated_guard /opt/axiom-verification "$GITHUB_WORKSPACE" "$AXIOM_DEPENDENCY_ROOT" "$GITHUB_SHA" --all --json \
               > "$RUNNER_TEMP/generated-guard-base.json" || base_status=$?
@@ -10257,6 +10316,11 @@ jobs:
           after = issue_set(sys.argv[3], sys.argv[4], sys.argv[6], sys.argv[8])
           inherited = after & before
           added = after - before
+          # A base audit that stops early has one issue and inherits nothing:
+          # say so, because every standing issue then reads as new.
+          print(f"Manifest audit issues: {len(before)} at the protected base, {len(after)} at the proposed tree")
+          for issue in sorted(before - after)[:5]:
+              print(f"  only at the protected base: {issue!r}")
           print(f"Inherited manifest audit issues: {len(inherited)} (information)")
           for issue in sorted(inherited):
               print(f"  {issue!r}")
