@@ -4,7 +4,7 @@
 
 | Lane | Last main commit | Open PRs | Corpus release | Encoder ref | Repository Checks |
 | --- | --- | ---: | --- | --- | --- |
-| [us](https://github.com/TheAxiomFoundation/rulespec-us) | 2026-12-22 — Merge pull request #3968 from TheAxiomFoundation/claude/engine-load-baseline-after-az-migration | 161 | us-rulespec-2026-10-29-ecfr-section-text | ${{ | in_progress |
+| [us](https://github.com/TheAxiomFoundation/rulespec-us) | 2026-12-22 — Merge pull request #3968 from TheAxiomFoundation/claude/engine-load-baseline-after-az-migration | 161 | us-rulespec-2026-10-29-ecfr-section-text | ${{ | success |
 | [ca](https://github.com/TheAxiomFoundation/rulespec-ca) | 2026-12-18 — Merge pull request #36 from TheAxiomFoundation/hub/ca-release-bucket | 7 | ca-rulespec-2026-07-21-oracle-complete-v2 | b9d376684cfb5e86202daa3451b8fc716703ed19 | success |
 | [nz](https://github.com/TheAxiomFoundation/rulespec-nz) | 2026-12-09 — Merge pull request #217 from TheAxiomFoundation/nzhub/fg-reg55-candidate | 24 | nz-rulespec-2026-10-23-amendment-markers | fa0da5e834214052cc8d9d381e25ff409dd1062f | success |
 | [uk](https://github.com/TheAxiomFoundation/rulespec-uk) | 2026-12-08 — Merge pull request #543 from TheAxiomFoundation/axiom/signed-backfill-uk-43062073363-1 | 38 | uk-rulespec-2026-11-02-uc-retirement-pension-income | fa0da5e834214052cc8d9d381e25ff409dd1062f | success |
