@@ -1353,6 +1353,27 @@ jobs:
                   if candidate_mode == "main":
                       free.add("axiom_encode_ref")
                   return set(dependency_ref_changes(candidate_pin, candidate_pins, candidate)) <= free
+              def verifier_hold_restate_candidate():
+                  # A new held main verifier can add a finding to a waived
+                  # module. The change that moves the hold may then carry the
+                  # ledger with the record that names each restated module.
+                  # This step only admits the path: the waiver ratchet binds
+                  # the ledger change to the record, and the supervised guard
+                  # and audit prove the record. No other pin moves, and the
+                  # verifier-identity check still binds the new hold.
+                  carried = {"known-validation-gaps.yaml", ".axiom/verifier-hold-restate.json"}
+                  if not (
+                      {TABLE_PATH, *carried} <= changed
+                      and changed <= configuration_paths | carried
+                  ):
+                      return False
+                  candidate_pin, candidate_pins, *_ = configuration_pins(candidate)
+                  if {verifier_mode(candidate_pins), verifier_mode(base_table)} != {"main"}:
+                      return False
+                  moved = set(dependency_ref_changes(candidate_pin, candidate_pins, candidate))
+                  return "encoder_verifier_hold" in moved and moved <= {
+                      "encoder_verifier_hold", "shared_validator_ref", "shared_workflow_ref",
+                  }
               def corpus_release_repin_candidate():
                   # A new signed corpus release may need a new corpus checkout
                   # and may consume or retire waivers. This step only admits
@@ -1397,7 +1418,7 @@ jobs:
                   except (KeyError, TypeError, ValueError, SystemExit):
                       # Unreadable or malformed configuration cannot qualify.
                       return False
-              if changed and (changed <= configuration_paths or verifier_restate_candidate() or corpus_release_repin_candidate()):
+              if changed and (changed <= configuration_paths or verifier_restate_candidate() or verifier_hold_restate_candidate() or corpus_release_repin_candidate()):
                   git("merge-base", "--is-ancestor", base, candidate)
                   configuration = candidate
                   protected_pin, pins, caller_values, direct_caller, opaque_caller, candidate_caller_inputs, candidate_caller_roots = configuration_pins(configuration)
@@ -7049,6 +7070,12 @@ jobs:
         #     waiver-only change; the audit then requires the new verifier to
         #     observe exactly its fingerprint).
         # No entry is added, moved or duplicated, and comments stay.
+        #
+        # It also runs when one change moves the held main verifier (main on
+        # both sides) with the record .axiom/verifier-hold-restate.json. Then
+        # only the first edit is allowed, and the restated fingerprints must
+        # be exactly the ones that the record names for these two holds. The
+        # guard and the audit of the new verifier prove the record itself.
         run: |
           set -euo pipefail
           cat > "$RUNNER_TEMP/waiver-verifier-restate-check.py" <<'PY'
@@ -7111,6 +7138,29 @@ jobs:
 
           WORKFLOW_TOOLCHAIN = ".axiom/workflow-toolchain.toml"
           LEDGER = "known-validation-gaps.yaml"
+          HOLD_RECORD = ".axiom/verifier-hold-restate.json"
+
+
+          def recorded_restates(holds):
+              """The record's module -> (base, head) fingerprints, for these holds."""
+              path = Path(sys.argv[4]).parent / Path(HOLD_RECORD).name
+              if path.is_symlink():
+                  refuse(f"{HOLD_RECORD} must be a regular file")
+              try:
+                  record = json.loads(path.read_bytes())
+                  if record["schema"] != "axiom-encode/verifier-hold-restate/v1":
+                      refuse(f"{HOLD_RECORD} has an unknown schema")
+                  recorded = {}
+                  for entry in record["modules"]:
+                      sides = entry["base"], entry["head"]
+                      if [side["verifier"] for side in sides] != holds:
+                          refuse(f"{HOLD_RECORD} names other verifier commits")
+                      if entry["path"] in recorded:
+                          refuse(f"{HOLD_RECORD} names {entry['path']} twice")
+                      recorded[entry["path"]] = [side["fingerprint"] for side in sides]
+              except (OSError, ValueError, KeyError, TypeError) as error:
+                  refuse(f"{HOLD_RECORD} is invalid: {error!r}")
+              return recorded
 
 
           def verifier_configuration(path):
@@ -7136,7 +7186,9 @@ jobs:
           )
           base_mode, base_table = verifier_configuration(base_table_path)
           head_mode, head_table = verifier_configuration(head_table_path)
-          if base_mode == head_mode:
+          changed_paths = frozenset(changed_path.read_text().splitlines())
+          hold_move = base_mode == head_mode == "main" and HOLD_RECORD in changed_paths
+          if base_mode == head_mode and not hold_move:
               # Content decides, so a push of the merged change gets the same rule as
               # its pull request. No switch: the strict ratchet applies.
               json.dump(
@@ -7148,7 +7200,6 @@ jobs:
               refuse("a bootstrap or rewound comparison base cannot carry a verifier restate")
           # The dependency step admits the same paths. Nothing under a RuleSpec root,
           # no manifest and no receipt may ride with a restate.
-          changed_paths = frozenset(changed_path.read_text().splitlines())
           allowed_paths = {
               LEDGER,
               ".axiom/toolchain.toml",
@@ -7156,9 +7207,11 @@ jobs:
               ".github/workflows/repository-checks.yml",
               ".github/workflows/repository-checks.yaml",
           }
+          if hold_move:
+              allowed_paths.add(HOLD_RECORD)
           if not {LEDGER, WORKFLOW_TOOLCHAIN} <= changed_paths or not changed_paths <= allowed_paths:
               refuse(
-                  "a verifier-mode switch that changes the waiver ledger must be "
+                  "a verifier-mode switch or hold move that changes the waiver ledger must be "
                   "configuration-only; also changed: "
                   + ", ".join(sorted(changed_paths - allowed_paths))
               )
@@ -7170,7 +7223,17 @@ jobs:
           # with a switch to main (the guard step checks its direction); a revert must
           # keep it, because it becomes the verifier.
           free = {"encoder_verifier", "encoder_verifier_hold", "shared_workflow_ref"}
-          if head_mode == "main":
+          if hold_move:
+              free.remove("encoder_verifier")
+              holds = [
+                  str(table.get("encoder_verifier_hold")) for table in (base_table, head_table)
+              ]
+              if holds[0] == holds[1] or not all(
+                  re.fullmatch(r"[0-9a-f]{40}", hold) for hold in holds
+              ):
+                  refuse(f"{HOLD_RECORD} needs a move of encoder_verifier_hold")
+              recorded = recorded_restates(holds)
+          elif head_mode == "main":
               free.add("axiom_encode_ref")
           moved = sorted(
               key for key in set(base_table) | set(head_table)
@@ -7184,7 +7247,7 @@ jobs:
                   + (
                       " (a revert to the pinned verifier may restate the ledger only "
                       "with axiom_encode_ref unchanged)"
-                      if "axiom_encode_ref" in moved else ""
+                      if "axiom_encode_ref" in moved and not hold_move else ""
                   )
                   + ": " + ", ".join(moved)
               )
@@ -7367,14 +7430,30 @@ jobs:
               isinstance(module, str) for module in (*restated, *removed, *activated)
           ):
               refuse(LAYOUT)
+          if hold_move:
+              head_entries = yaml.safe_load(head_raw)["validate_failures"]
+              if removed or activated or recorded != {
+                  module: [
+                      entries[module][1]["active"]["fingerprint"],
+                      head_entries[module]["active"]["fingerprint"],
+                  ]
+                  for module in restated
+              }:
+                  refuse(f"the ledger change is not exactly the restates of {HOLD_RECORD}")
           json.dump(
               {
                   "switch": True,
+                  "kind": "hold" if hold_move else "mode",
                   "restated": restated,
                   "removed": removed,
                   "activated": activated,
                   "summary": (
-                      f"Verifier restate ({base_mode} -> {head_mode}): "
+                      "Verifier restate ("
+                      + (
+                          f"hold {holds[0]} -> {holds[1]}"
+                          if hold_move else f"{base_mode} -> {head_mode}"
+                      )
+                      + "): "
                       f"{len(restated)} fingerprint(s) restated, "
                       f"{len(removed)} active-only entr(ies) removed"
                       + (
@@ -7520,7 +7599,11 @@ jobs:
           export BASE_WORKFLOW_TOOLCHAIN="$base_workflow_toolchain"
           export VERIFIER_RESTATE_MARKER="$verifier_restate_marker"
           export VERIFIER_RESTATE_CHECK="$RUNNER_TEMP/waiver-verifier-restate-check.py"
-          if [ -z "$BOOTSTRAP_SHA256" ] && [ "$comparison_base" = "$base_ref" ]; then
+          # Compare commits, not spellings: a scheduled run names its base
+          # HEAD~1 while its rewind check gives the same commit as a sha.
+          restate_base_commit="$(git rev-parse --verify --quiet "$base_ref^{commit}" || true)"
+          if [ -z "$BOOTSTRAP_SHA256" ] && [ -n "$restate_base_commit" ] \
+              && [ "$(git rev-parse --verify --quiet "$comparison_base^{commit}" || true)" = "$restate_base_commit" ]; then
             export VERIFIER_RESTATE_ELIGIBLE=true
           else
             # A bootstrap or a rewound comparison base has no single
@@ -7733,11 +7816,13 @@ jobs:
                   # Keep full changed paths and do not enable pending approvals.
               else:
                   pin_companion_verified = True
-          # One change that switches the verifier mode (pinned <-> main) may
+          # One change that switches the verifier mode (pinned <-> main), or
+          # that moves the held main verifier with a restate record, may
           # restate the ledger for the new verifier and nothing more: see
           # the step "Stage the verifier restate check", which holds the
-          # rule. The audit below then runs with --verifier-restate under
-          # the resolved verifier. Without the protected-base file name the
+          # rule. The audit below then runs with --verifier-restate, or
+          # --verifier-hold-restate for a hold move, under the resolved
+          # verifier. Without the protected-base file name the
           # rule is off and the strict ratchet applies.
           restated, restate_removed, restate_activated = [], [], []
           if (
@@ -7782,7 +7867,9 @@ jobs:
                           "ValidationWaiverVerifierRestate: the restate check and "
                           "the parsed ledgers disagree"
                       )
-                  Path(os.environ["VERIFIER_RESTATE_MARKER"]).write_text("restate\n")
+                  Path(os.environ["VERIFIER_RESTATE_MARKER"]).write_text(
+                      "hold\n" if restate.get("kind") == "hold" else "restate\n"
+                  )
                   print(restate["summary"])
           growth = []
           for module, head_states in head_entries.items():
@@ -8215,13 +8302,24 @@ jobs:
             exit 1
           fi
           if [ -e "$RUNNER_TEMP/waiver-verifier-restate" ]; then
-            # The ratchet proved the ledger change is a mechanical restate.
-            # Only an audit that knows the restate rule may accept it.
-            if ! grep -qE -- '(^|[[:space:],])--verifier-restate([[:space:]=,]|$)' "$audit_help"; then
-              echo "::error::ValidationWaiverVerifierRestate: the resolved verifier has no --verifier-restate audit. Use a verifier at or after axiom-encode#2101 (main tip, or a hold or pin on such a commit)." >&2
+            # The ratchet proved the ledger change is a mechanical restate and
+            # named its kind. Only an audit that knows that rule may accept it.
+            case "$(cat "$RUNNER_TEMP/waiver-verifier-restate")" in
+              restate) restate_flag=--verifier-restate; restate_since=axiom-encode#2101 ;;
+              hold) restate_flag=--verifier-hold-restate; restate_since=axiom-encode#2794 ;;
+              *)
+                echo "::error::ValidationWaiverVerifierRestate: the restate marker is not readable." >&2
+                exit 1
+                ;;
+            esac
+            if ! grep -qE -- "(^|[[:space:],])$restate_flag([[:space:]=,]|\$)" "$audit_help"; then
+              echo "::error::ValidationWaiverVerifierRestate: the resolved verifier has no $restate_flag audit. Use a verifier at or after $restate_since (main tip, or a hold or pin on such a commit)." >&2
               exit 1
             fi
-            restate_args=(--verifier-restate)
+            restate_args=("$restate_flag")
+            if [ "$restate_flag" = --verifier-hold-restate ]; then
+              restate_args+=(--verifier-commit "$AUDIT_VERIFIER_REF")
+            fi
           fi
           partition_args=()
           if grep -qE -- '(^|[[:space:],])--partition-key([[:space:]=,]|$)' "$audit_help" \

@@ -840,7 +840,9 @@ def run_restate_admission(
         requested = head_mode or "pinned"
         with environment(ENCODER_VERIFIER=requested, RUN_GENERATED_GUARD="true"):
             result = base.run_workflow_inputs(
-                fixture.root, fixture.base, pins=proposed, head=head, output=output,
+                fixture.root, fixture.base, head=head, output=output,
+                # The caller passes no table-only pin (the hold, the workflow).
+                pins={key: proposed[key] for key in base.WORKFLOW_INPUT_PINS},
             )
         bound = (
             dict(line.split("=", 1) for line in output.read_text().splitlines())
@@ -1127,6 +1129,7 @@ RESTATE_BASE = {
     "us/statutes/three.yaml": ("3", "4"),
     "us/statutes/four.yaml": ("", "5"),
 }
+HOLD_RECORD = ".axiom/verifier-hold-restate.json"
 RESTATE_CHANGED = (LEDGER, ".axiom/toolchain.toml", ".axiom/workflow-toolchain.toml")
 
 
@@ -1159,6 +1162,7 @@ def run_restate_ratchet(
     changed: tuple[str, ...] = RESTATE_CHANGED, eligible: str = "true",
     head_toolchain: bytes | None = None, base_table: bool = True,
     base_extra: str = "", head_extra: str = "", check_output: dict | None = None,
+    record: str | None = None, record_link: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], bool, str]:
     import hashlib
 
@@ -1188,6 +1192,11 @@ def run_restate_ratchet(
         (checkout / ".axiom/workflow-toolchain.toml").write_text(
             table(head_ref, head_mode, head_extra)
         )
+        if record is not None:
+            written = root / "record.json" if record_link else checkout / HOLD_RECORD
+            written.write_text(record)
+            if record_link:
+                (checkout / HOLD_RECORD).symlink_to(written)
         (root / "base.yaml").write_bytes(base_ledger)
         (root / "base.toml").write_bytes(waiver_toolchain(base_ledger))
         (root / "changed.txt").write_text("".join(f"{path}\n" for path in changed))
@@ -1216,7 +1225,10 @@ def run_restate_ratchet(
         audit_changed = (
             (root / "audit-changed.txt").read_text() if (root / "audit-changed.txt").exists() else ""
         )
-        return result, marker.exists(), audit_changed
+        kind = marker.read_text().strip() if marker.exists() else ""
+        # Both restates mark the audit; the text says which flag it gets.
+        assert kind in ("", "hold" if record is not None else "restate"), kind
+        return result, bool(kind), audit_changed
 
 
 def refused_restate(head_ledger: bytes, expected: str, **options) -> None:
@@ -1760,29 +1772,44 @@ def test_the_audit_probe_fails_closed_without_the_restate_flag() -> None:
     probe = run[run.index("restate_args=()\n"):]
     probe = probe[:probe.index("partition_args=()")]
     assert "${{" not in probe
-    for marker in (False, True):
+    commit = "6" * 40
+    for marker, name in (
+        (None, "--verifier-restate"), ("restate\n", "--verifier-restate"),
+        ("hold\n", "--verifier-hold-restate"),
+        # A marker that names no kind selects no audit.
+        ("", "--verifier-restate"), ("other\n", "--verifier-restate"),
+        ("hold restate\n", "--verifier-hold-restate"),
+    ):
+        other = {"--verifier-restate": "--verifier-hold-restate"}.get(name, "--verifier-restate")
         for help_text, flag in (
-            ("  --verifier-restate  restate\n", True),
-            ("  --scope SCOPE\n  --verifier-restated\n", False),
+            (f"  {name}  restate\n", True),
+            (f"  --scope SCOPE\n  {name}d\n  {other}\n", False),
         ):
             with tempfile.TemporaryDirectory(prefix="restate-probe-") as directory:
                 root = Path(directory)
                 (root / "help.txt").write_text(help_text)
-                if marker:
-                    (root / "waiver-verifier-restate").write_text("restate\n")
+                if marker is not None:
+                    (root / "waiver-verifier-restate").write_text(marker)
                 result = subprocess.run(
                     ["bash", "-c", 'audit_help="$RUNNER_TEMP/help.txt"\n' + probe
-                     + '\necho "args=${#restate_args[@]}"'],
-                    env={"PATH": os.environ["PATH"], "RUNNER_TEMP": str(root)},
+                     + '\necho "args=${restate_args[*]-}"'],
+                    env={
+                        "PATH": os.environ["PATH"], "RUNNER_TEMP": str(root),
+                        "AUDIT_VERIFIER_REF": commit,
+                    },
                     capture_output=True, text=True,
                 )
-            if marker and not flag:
+            known = marker in ("restate\n", "hold\n")
+            if marker is not None and not (flag and known):
                 assert result.returncode == 1, result.stdout
                 assert "ValidationWaiverVerifierRestate" in result.stderr
                 assert "args=" not in result.stdout
             else:
                 assert result.returncode == 0, result.stderr
-                assert result.stdout.strip() == f"args={int(marker)}", result.stdout
+                expected = name if marker else ""
+                if marker == "hold\n":
+                    expected += f" --verifier-commit {commit}"
+                assert result.stdout.strip() == f"args={expected}", result.stdout
 
 
 def test_the_audit_gets_the_restate_flag_only_from_the_ratchet_marker() -> None:
@@ -1799,10 +1826,210 @@ def test_the_audit_gets_the_restate_flag_only_from_the_ratchet_marker() -> None:
     probe = after[after.index('if [ -e "$RUNNER_TEMP/waiver-verifier-restate" ]'):]
     probe = probe[:probe.index("partition_args=()")]
     assert "--verifier-restate" in probe and "exit 1" in probe
-    assert "restate_args=(--verifier-restate)" in probe
+    assert 'restate_args=("$restate_flag")' in probe
     assert '"${restate_args[@]}"' in after
     # The mode comes from the comparison base, as the ledger does.
     assert 'git show "$comparison_base:.axiom/workflow-toolchain.toml" > "$base_workflow_toolchain"' in before
+
+
+# --- a move of the held main verifier (axiom-encode verifier-hold-restate) ---
+
+HOLDS = ("6" * 40, "7" * 40)
+
+
+def hold_line(commit: str) -> str:
+    return f'encoder_verifier_hold = "{commit}"\n'
+
+
+def hold_record(
+    restates: dict[str, tuple[str, str]], *, holds: tuple[str, str] = HOLDS, **change
+) -> str:
+    """restates: path -> (base marker, head marker) of its fingerprints."""
+    return json.dumps({
+        "schema": "axiom-encode/verifier-hold-restate/v1",
+        "modules": [
+            {"path": path, **{
+                side: {"verifier": hold, "fingerprint": f"sha256:{marker * 64}"}
+                for side, hold, marker in zip(("base", "head"), holds, markers)
+            }}
+            for path, markers in restates.items()
+        ],
+        **change,
+    })
+
+
+ONE = {"us/statutes/one.yaml": ("1", "a")}
+
+
+def hold_options(record: str | None, **options) -> dict:
+    return {
+        "base_mode": "main", "head_mode": "main", "record": record,
+        "base_extra": hold_line(HOLDS[0]), "head_extra": hold_line(HOLDS[1]),
+        "changed": (*RESTATE_CHANGED, HOLD_RECORD), **options,
+    }
+
+
+def test_ratchet_accepts_exactly_the_recorded_restates_of_a_hold_move() -> None:
+    head = restate_ledger({**RESTATE_BASE, "us/statutes/one.yaml": ("a",)})
+    result, marked, audit_changed = run_restate_ratchet(head, **hold_options(hold_record(ONE)))
+    assert result.returncode == 0 and marked, result.stderr
+    assert f"Verifier restate (hold {HOLDS[0]} -> {HOLDS[1]}): 1 fingerprint(s)" in result.stdout
+    # The audit sees the record, which --verifier-hold-restate requires.
+    assert {HOLD_RECORD, ".axiom/workflow-toolchain.toml"} <= set(audit_changed.splitlines())
+    # Two records, one of them beside an untouched pending record, and the
+    # caller pin in the same change.
+    head = restate_ledger({
+        **RESTATE_BASE, "us/statutes/one.yaml": ("a",), "us/statutes/three.yaml": ("b", "4"),
+    })
+    result, marked, _ = run_restate_ratchet(head, **hold_options(
+        hold_record({**ONE, "us/statutes/three.yaml": ("3", "b")}),
+        changed=(*RESTATE_CHANGED, HOLD_RECORD, ".github/workflows/repository-checks.yml"),
+    ))
+    assert result.returncode == 0 and marked, result.stderr
+
+
+def test_ratchet_refuses_a_ledger_that_the_hold_record_does_not_state() -> None:
+    head = restate_ledger({**RESTATE_BASE, "us/statutes/one.yaml": ("a",)})
+    unequal = f"the ledger change is not exactly the restates of {HOLD_RECORD}"
+    two = {**ONE, "us/statutes/two.yaml": ("2", "b")}
+    for name, ledger_bytes, record in (
+        ("extra record", head, hold_record(two)),
+        ("missing record", restate_ledger({
+            **RESTATE_BASE, "us/statutes/one.yaml": ("a",), "us/statutes/two.yaml": ("b",),
+        }), hold_record(ONE)),
+        ("another new fingerprint", head, hold_record({"us/statutes/one.yaml": ("1", "b")})),
+        ("another old fingerprint", head, hold_record({"us/statutes/one.yaml": ("2", "a")})),
+        ("a removed entry", restate_ledger({
+            "us/statutes/one.yaml": ("a",), "us/statutes/three.yaml": ("3", "4"),
+            "us/statutes/four.yaml": ("", "5"),
+        }), hold_record(ONE)),
+        ("an activated entry", restate_ledger({
+            **RESTATE_BASE, "us/statutes/one.yaml": ("a",), "us/statutes/four.yaml": ("5",),
+        }), hold_record(ONE)),
+    ):
+        try:
+            refused_restate(ledger_bytes, unequal, **hold_options(record))
+        except AssertionError as error:
+            raise AssertionError(name) from error
+    # A mechanical edit of anything else stays refused.
+    refused_restate(
+        restate_ledger({**RESTATE_BASE, "us/statutes/one.yaml": ("a",), "us/statutes/new.yaml": ("9",)}),
+        "cannot add a waiver entry", **hold_options(hold_record(ONE)),
+    )
+
+
+def test_ratchet_refuses_an_unusable_hold_record() -> None:
+    head = restate_ledger({**RESTATE_BASE, "us/statutes/one.yaml": ("a",)})
+    twice = json.loads(hold_record(ONE))
+    twice["modules"] *= 2
+    for record, expected in (
+        ("{", "is invalid"),
+        ("[]", "is invalid"),
+        (json.dumps({"schema": "axiom-encode/verifier-hold-restate/v1"}), "is invalid"),
+        (hold_record(ONE, schema="v0"), "has an unknown schema"),
+        (hold_record(ONE, holds=("5" * 40, HOLDS[1])), "names other verifier commits"),
+        (hold_record(ONE, holds=(HOLDS[0], "5" * 40)), "names other verifier commits"),
+        (json.dumps(twice), "twice"),
+    ):
+        refused_restate(head, expected, **hold_options(record))
+    refused_restate(
+        head, "must be a regular file", **hold_options(hold_record(ONE), record_link=True),
+    )
+    # Named as changed (deleted), but absent.
+    refused_restate(head, "is invalid", **hold_options(None))
+
+
+def test_ratchet_hold_restate_moves_only_the_hold() -> None:
+    head = restate_ledger({**RESTATE_BASE, "us/statutes/one.yaml": ("a",)})
+    record = hold_record(ONE)
+    # Without the record, a hold move keeps the strict ratchet.
+    result, marked, _ = run_restate_ratchet(
+        head, **hold_options(None, changed=RESTATE_CHANGED),
+    )
+    assert result.returncode != 0 and not marked
+    assert "ValidationWaiverRatchetGrowth" in result.stderr, result.stderr
+    # The hold must move, from one exact commit to another.
+    for base_hold, head_hold in (
+        (hold_line(HOLDS[0]), hold_line(HOLDS[0])), ("", hold_line(HOLDS[1])),
+        (hold_line(HOLDS[0]), ""), (hold_line("main"), hold_line(HOLDS[1])),
+    ):
+        refused_restate(
+            head, "needs a move of encoder_verifier_hold",
+            **hold_options(record, base_extra=base_hold, head_extra=head_hold),
+        )
+    # No other pin moves, the producer floor included.
+    refused_restate(
+        head, "cannot change other pins: axiom_encode_ref", **hold_options(record, head_ref="9" * 40),
+    )
+    refused_restate(head, "cannot change other pins: axiom_rules_engine_ref", **hold_options(
+        record, head_extra=hold_line(HOLDS[1]) + f'axiom_rules_engine_ref = "{"4" * 40}"\n',
+    ))
+    # No module, manifest or document beside it, and no rewound base.
+    for path in ("us/statutes/one.yaml", ".axiom/encoding-manifests/us/statutes/one.json", "README.md"):
+        refused_restate(head, "must be configuration-only", **hold_options(
+            record, changed=(*RESTATE_CHANGED, HOLD_RECORD, path),
+        ))
+    refused_restate(head, "rewound comparison base", **hold_options(record, eligible="false"))
+    # A mode switch never carries a hold record.
+    refused_restate(head, "must be configuration-only", **hold_options(record, base_mode=None))
+
+
+def test_a_restate_is_eligible_by_commit_not_by_spelling() -> None:
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["validate"]["steps"]
+    run = next(step for step in steps if step.get("name") == "Enforce validation waiver ratchet")["run"]
+    block = run[run.index('restate_base_commit="$(git rev-parse'):]
+    block = block[:block.index("# migration-receipt-inputs-start")]
+    assert "${{" not in block
+    with tempfile.TemporaryDirectory(prefix="restate-eligible-") as directory:
+        root = Path(directory)
+        base.git(root, "init", "-q")
+        base.git(root, "config", "user.name", "t")
+        base.git(root, "config", "user.email", "t@example.org")
+        commits = []
+        for name in "abc":
+            (root / "file").write_text(name)
+            commits.append(base.commit(root, name))
+        for comparison, named, bootstrap, eligible in (
+            (commits[1], commits[1], "", "true"),
+            # A scheduled run names the base HEAD~1.
+            (commits[1], "HEAD~1", "", "true"),
+            # A rewound base, a bootstrap, and a base that is no commit.
+            (commits[0], "HEAD~1", "", "false"),
+            (commits[0], commits[1], "", "false"),
+            (commits[1], commits[1], "f" * 64, "false"),
+            ("missing", "missing", "", "false"),
+        ):
+            result = subprocess.run(
+                ["bash", "-c", 'set -euo pipefail\ncomparison_base="$1" base_ref="$2"\n' + block
+                 + '\necho "$VERIFIER_RESTATE_ELIGIBLE"', "-", comparison, named],
+                cwd=root, env={"PATH": os.environ["PATH"], "BOOTSTRAP_SHA256": bootstrap},
+                capture_output=True, text=True,
+            )
+            assert result.returncode == 0, result.stderr
+            assert result.stdout.strip() == eligible, (comparison, named, bootstrap)
+
+
+def test_admission_lets_a_hold_move_carry_the_ledger_with_its_record() -> None:
+    move = {"encoder_verifier_hold": HOLDS[1]}
+    record = {HOLD_RECORD: hold_record(ONE)}
+    result, bound = run_restate_admission(
+        base_mode="main", head_mode="main", pin_changes=move, extra=record,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (bound["encoder_verifier_hold"], bound["dependency_pins_changed"]) == (HOLDS[1], "true")
+    refused = "dependency pin changes require a configuration-only change"
+    for name, options in {
+        "no record": {"pin_changes": move},
+        "no hold move": {"pin_changes": {"shared_workflow_ref": "4" * 40}, "extra": record},
+        "a module": {"pin_changes": move, "extra": {**record, "us/statutes/item.yaml": "x\n"}},
+        "a mode switch": {"pin_changes": move, "extra": record, "base_mode": None},
+        **{
+            key: {"pin_changes": {**move, key: "4" * 40}, "extra": record}
+            for key in ("axiom_encode_ref", "axiom_rules_engine_ref", "axiom_corpus_ref")
+        },
+    }.items():
+        result, _ = run_restate_admission(**{"base_mode": "main", "head_mode": "main", **options})
+        assert result.returncode != 0 and refused in result.stdout + result.stderr, name
 
 
 def main() -> None:
