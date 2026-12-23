@@ -9006,8 +9006,8 @@ jobs:
           sudo chmod -R go-w /opt/axiom-base-verification
           # base-verifier-attestation-check-start
           # Without a readable attestation that names the base's hold, the base
-          # audit would report each producer other than that commit, and the
-          # head's real producer issues would read as new. Fail here instead.
+          # audit would report every producer, and the head's real producer
+          # issues would read as new. Fail here instead.
           if [ "${BASE_ENCODER_VERIFIER:-pinned}" = "main" ]; then
             attestation=/opt/axiom-base-verification/python/runtime-attestation.json
             if [ -L "$attestation" ] || [ ! -f "$attestation" ] || [ ! -r "$attestation" ] \
