@@ -1081,8 +1081,10 @@ exists in the merge result is rejected. A retirement receipt cannot excuse a
 surviving module. Removing a manifest with its module requires that module to
 be deleted in the same candidate diff, absent from the merge result, and named
 in a changed regular JSON encoding manifest's `applied_files` with
-`sha256: "deleted"`. Receipt paths are relative to the checkout root or their
-jurisdiction-root manifest location. This presence check does not authenticate
+`"deleted": true`, as the encoder writes it, or with `sha256: "deleted"`,
+which this guard accepts too. If an entry has both keys, `deleted` decides.
+Receipt paths are relative to the checkout root or their jurisdiction-root manifest
+location. This presence check does not authenticate
 the receipt's signature or content. Checkout-root and jurisdiction-root
 `.axiom/` metadata is outside module roots. There is no exception file.
 This guard checks object presence and removal consistency; the existing
