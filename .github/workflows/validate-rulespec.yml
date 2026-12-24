@@ -993,6 +993,7 @@ jobs:
 
           SHA = re.compile(r"[0-9a-f]{40}")
           TABLE_PATH = ".axiom/workflow-toolchain.toml"
+          RELEASE_PATH = ".axiom/toolchain.toml"
           CALLER_PATHS = (
               ".github/workflows/repository-checks.yml",
               ".github/workflows/repository-checks.yaml",
@@ -1294,6 +1295,24 @@ jobs:
                               refs.add(value)
               return refs
           base_validator = validator_refs(base)
+          def corpus_release(revision):
+              # The signed corpus release that every manifest must attest: its
+              # name and content digest, or None when there is no such pair.
+              raw = protected_blob(RELEASE_PATH, revision)
+              if raw is None:
+                  return None
+              try:
+                  table = tomllib.loads(raw.decode("utf-8"))["toolchain"]
+                  identity = (table["axiom_corpus_release"], table["axiom_corpus_release_content_sha256"])
+              except (KeyError, TypeError, ValueError):
+                  return None
+              return identity if all(isinstance(value, str) for value in identity) else None
+          base_release = corpus_release(base)
+          def corpus_release_changed(revision):
+              # A base with no release identity (before the toolchain table was
+              # adopted) has no signed release to move from. A head that loses
+              # or breaks the identity counts as a change.
+              return base_release is not None and corpus_release(revision) != base_release
           def dependency_ref_changes(resolve, toolchain, revision):
               changed = [key for key in INPUTS if base_inputs[key] != resolve(key)]
               for key, previous in (("axiom_compose_ref", base_compose), ("shared_workflow_ref", base_shared_workflow)):
@@ -1305,6 +1324,11 @@ jobs:
                   changed.append("encoder_verifier")
               if verifier_hold(toolchain) != verifier_hold(base_table):
                   changed.append("encoder_verifier_hold")
+              if corpus_release_changed(revision):
+                  # Every signed manifest attests the release. A new one can
+                  # make untouched manifests stale also when no ref moves, so
+                  # it needs the whole-repository manifest guard.
+                  changed.append("axiom_corpus_release")
               return changed
 
           configuration = base
@@ -1319,6 +1343,7 @@ jobs:
           # proposed pins. Every other path keeps exact protected-base binding.
           # Release/waiver toolchain metadata may accompany that configuration;
           # it remains data consumed separately at each audit's own revision.
+          # A changed release identity is itself a dependency change.
           # Git objects describe the checked-out event merge, never working files.
           if event in ("pull_request", "pull_request_target", "merge_group"):
               candidate = os.environ["CURRENT_SHA"]
@@ -1328,7 +1353,7 @@ jobs:
                   "diff", "--name-only", "-z", "--no-renames", base, candidate,
               ).split(b"\0") if path}
               caller_workflows_changed = any(path.startswith(".github/") for path in changed)
-              configuration_paths = {TABLE_PATH, *CALLER_PATHS, ".axiom/toolchain.toml"}
+              configuration_paths = {TABLE_PATH, *CALLER_PATHS, RELEASE_PATH}
               def verifier_restate_candidate():
                   # A change of the verifier mode moves the failure
                   # fingerprints of waived modules. That one configuration
@@ -1384,7 +1409,7 @@ jobs:
                   # head audit and head guard prove the rest. Keep the entire
                   # workflow toolchain byte-identical except for the corpus
                   # ref, so the verifier and every other pin stay protected.
-                  if changed != {TABLE_PATH, ".axiom/toolchain.toml", "known-validation-gaps.yaml"}:
+                  if changed != {TABLE_PATH, RELEASE_PATH, "known-validation-gaps.yaml"}:
                       return False
                   try:
                       before = protected_blob(TABLE_PATH, base)
@@ -1402,29 +1427,30 @@ jobs:
                       expected = before[:old.start("ref")] + new.group("ref") + before[old.end("ref"):]
                       if after != expected:
                           return False
-
-                      def corpus_release(revision):
-                          raw = protected_blob(".axiom/toolchain.toml", revision)
-                          if raw is None:
-                              raise ValueError("missing toolchain")
-                          toolchain = tomllib.loads(raw.decode("utf-8"))["toolchain"]
-                          identity = (toolchain["axiom_corpus_release"], toolchain["axiom_corpus_release_content_sha256"])
-                          if not all(isinstance(value, str) for value in identity):
-                              raise ValueError("invalid corpus release identity")
-                          return identity
-
-                      if corpus_release(base) == corpus_release(candidate):
+                      if corpus_release(candidate) is None:
                           return False
                       candidate_pin, candidate_pins, *_ = configuration_pins(candidate)
-                      return dependency_ref_changes(candidate_pin, candidate_pins, candidate) == ["axiom_corpus_ref"]
+                      return dependency_ref_changes(candidate_pin, candidate_pins, candidate) == [
+                          "axiom_corpus_ref", "axiom_corpus_release",
+                      ]
                   except (KeyError, TypeError, ValueError, SystemExit):
                       # Unreadable or malformed configuration cannot qualify.
                       return False
-              if changed and (changed <= configuration_paths or verifier_restate_candidate() or verifier_hold_restate_candidate() or corpus_release_repin_candidate()):
+              def corpus_release_correction_candidate():
+                  # A signed release that the pinned corpus ref already
+                  # contains needs no ref move, and may also consume or retire
+                  # waivers. As for the re-pin above, this only admits the
+                  # path; the same ratchet, head audit and guard prove it.
+                  return (
+                      changed == {RELEASE_PATH, "known-validation-gaps.yaml"}
+                      and corpus_release(candidate) is not None
+                      and corpus_release_changed(candidate)
+                  )
+              if changed and (changed <= configuration_paths or verifier_restate_candidate() or verifier_hold_restate_candidate() or corpus_release_repin_candidate() or corpus_release_correction_candidate()):
                   git("merge-base", "--is-ancestor", base, candidate)
                   configuration = candidate
                   protected_pin, pins, caller_values, direct_caller, opaque_caller, candidate_caller_inputs, candidate_caller_roots = configuration_pins(configuration)
-              elif changed & {TABLE_PATH, *CALLER_PATHS}:
+              elif changed & {TABLE_PATH, *CALLER_PATHS} or corpus_release_changed(candidate):
                   # Base inputs cannot hide a pin bump accompanied by helpers,
                   # docs or content and skip proposed-pin audit/revalidation.
                   candidate_pin, candidate_pins, _, _, _, candidate_caller_inputs, candidate_caller_roots = configuration_pins(candidate)
