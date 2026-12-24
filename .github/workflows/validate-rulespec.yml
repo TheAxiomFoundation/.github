@@ -3665,10 +3665,10 @@ jobs:
                   if changed_programs:
                       full("ProgramSpec changed: " + ", ".join(changed_programs), full_targets=True)
 
-                  # Corpus-only toolchain bumps deliberately retain changed-file
-                  # target mode in the default path. With import-aware selection
-                  # the new release can change source/proof grounding for every
-                  # unchanged module, so expand atomic targets as well as legs.
+                  # A changed release identity is a dependency change and gets the
+                  # full gates. Another toolchain edit (a waiver digest) keeps
+                  # changed-file target mode in the default path. With import-aware
+                  # selection, expand atomic targets as well as legs.
                   changed_toolchains = sorted(path for path in changed if path in {
                       ".axiom/toolchain.toml", ".axiom/workflow-toolchain.toml",
                   } or path.endswith(("/.axiom/toolchain.toml", "/.axiom/workflow-toolchain.toml")))

@@ -966,7 +966,10 @@ revalidating every module and companion at the proposed pins before merge.
 A change of the corpus release identity (`axiom_corpus_release` or
 `axiom_corpus_release_content_sha256`) is a dependency change too, also when no
 ref moves: every signed manifest attests the release, so an untouched manifest
-can go stale. It needs the same configuration-only pull request. A protected
+can go stale. It needs the same configuration-only pull request. Before this
+rule, a release-only change kept changed-file mode and skipped the manifest
+audit (#152 describes that route). It now also revalidates every module and
+audits the protected base, as a moved ref does. A protected
 base with no release identity has nothing to compare, so adopting
 `.axiom/toolchain.toml` is not such a change.
 A workflow edit with unchanged caller inputs and dependency pins keeps the
