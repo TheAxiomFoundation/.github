@@ -887,6 +887,7 @@ def test_validate_step_prints_one_result_line_per_chunk() -> None:
 def run_restate_admission(
     *, base_mode: str | None, head_mode: str | None, extra: dict[str, str] | None = None,
     pin_changes: dict[str, str] | None = None, change_table: bool = True,
+    base_release: str | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
     """Run the dependency step on a change that also edits the waiver ledger."""
 
@@ -900,6 +901,9 @@ def run_restate_admission(
         table=table(base_mode, base.WORKFLOW_INPUT_PINS),
         caller=base.literal_pin_caller(base.WORKFLOW_INPUT_PINS),
     ) as fixture:
+        if base_release is not None:
+            fixture.write(".axiom/toolchain.toml", base_release)
+            fixture.base = base.commit(fixture.root, "base release")
         proposed = {**base.WORKFLOW_INPUT_PINS, **(pin_changes or {})}
         if change_table:
             fixture.write(base.WORKFLOW_TOOLCHAIN, table(head_mode, proposed))
@@ -1085,14 +1089,22 @@ def test_corpus_repin_refuses_two_canonical_lines() -> None:
     assert REPIN_REFUSAL in result.stderr, result.stderr
 
 
-def test_corpus_repin_keeps_base_binding_for_a_canonical_line_inside_a_string() -> None:
+def test_corpus_repin_refuses_a_canonical_line_inside_a_string() -> None:
     original_ref = base.WORKFLOW_INPUT_PINS["axiom_corpus_ref"]
     table = repin_table().replace("axiom_corpus_ref = ", "axiom_corpus_ref=")
     table += f'notes = """\naxiom_corpus_ref = "{original_ref}"\n"""\n'
     # The bytes match the exception's shape, but TOML still resolves the old
-    # ref. A sibling candidate makes this observable: admitting it would run
-    # the ancestry check and fail, while keeping the base binding succeeds.
-    result, bound = run_corpus_repin_admission("main", table=table, sibling=True)
+    # ref, so the change is not an admitted re-pin: only its release identity
+    # moves, and a table edit cannot ride with that and the ledger.
+    result, _ = run_corpus_repin_admission("main", table=table)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert f"{REPIN_REFUSAL}: axiom_corpus_release\n" in result.stderr, result.stderr
+    # With the release unchanged the same bytes keep the base binding. A
+    # sibling candidate makes this observable: admitting it would run the
+    # ancestry check and fail.
+    result, bound = run_corpus_repin_admission(
+        "main", {".axiom/toolchain.toml": toolchain("c")}, table=table, sibling=True,
+    )
     assert result.returncode == 0, result.stdout + result.stderr
     assert bound["axiom_corpus_ref"] == original_ref
     assert bound["dependency_pins_changed"] == "false"
@@ -1173,6 +1185,155 @@ def test_corpus_repin_refuses_malformed_toml() -> None:
         {base.WORKFLOW_TOOLCHAIN: "[workflow_toolchain\n"},
         diagnostic="protected workflow-toolchain.toml must be valid UTF-8 TOML",
     )
+
+
+# --- a changed corpus release identity is a dependency change ---------------
+
+TOOLCHAIN = ".axiom/toolchain.toml"
+RELEASE_LEDGERS = (ledger({"us/statutes/one.yaml": "1"}), ledger({}))
+
+
+def run_release_change(
+    changes: dict[str, str | None], *, base_release: str | None = REPIN_BASE_RELEASE,
+    mode: str = "main", event: str = "pull_request", pins: dict[str, str] | None = None,
+) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+    """Run the protected-input step on a change from a base with this release."""
+    caller = base.literal_pin_caller(base.WORKFLOW_INPUT_PINS)
+    with base.WorkflowInputFixture(table=repin_table(mode), caller=caller) as fixture:
+        if base_release is not None:
+            fixture.write(TOOLCHAIN, base_release)
+        fixture.write(LEDGER, RELEASE_LEDGERS[0])
+        fixture.base = base.commit(fixture.root, "base release and ledger")
+        for path, text in changes.items():
+            if text is None:
+                (fixture.root / path).unlink()
+            else:
+                fixture.write(path, text)
+        head = base.commit(fixture.root, "release change")
+        output = fixture.root / "output"
+        result = base.run_workflow_inputs(
+            fixture.root, head if event == "push" else fixture.base, event=event, head=head,
+            output=output, pins=pins, encoder_verifier=mode, run_generated_guard=True,
+        )
+        bound = dict(line.split("=", 1) for line in output.read_text().splitlines()) if output.exists() else {}
+        return result, bound
+
+
+def test_a_release_identity_change_is_a_full_dependency_change() -> None:
+    corpus_ref = base.WORKFLOW_INPUT_PINS["axiom_corpus_ref"]
+    for name, changes in {
+        "the release alone": {TOOLCHAIN: REPIN_HEAD_RELEASE},
+        "the name alone": {TOOLCHAIN: toolchain("b", corpus="after")},
+        "the digest alone": {TOOLCHAIN: toolchain("b").replace("a" * 64, "d" * 64)},
+        # A signed release correction may retire waivers (.github#111).
+        "the release and the ledger": {TOOLCHAIN: REPIN_HEAD_RELEASE, LEDGER: RELEASE_LEDGERS[1]},
+        "the release and a table comment": {
+            TOOLCHAIN: REPIN_HEAD_RELEASE, base.WORKFLOW_TOOLCHAIN: repin_table() + "# edited\n",
+        },
+    }.items():
+        for event in ("pull_request", "merge_group"):
+            result, bound = run_release_change(changes, event=event)
+            assert result.returncode == 0, (name, event, result.stderr)
+            assert bound["dependency_pins_changed"] == "true", (name, event)
+            assert bound["encoder_floor_only"] == bound["encoder_floor_changed"] == "false", name
+            assert bound["axiom_corpus_ref"] == bound["base_axiom_corpus_ref"] == corpus_ref, name
+
+
+def test_a_release_and_corpus_ref_repin_without_the_ledger_stays_admitted() -> None:
+    result, bound = run_release_change({
+        TOOLCHAIN: REPIN_HEAD_RELEASE,
+        base.WORKFLOW_TOOLCHAIN: repin_change_key("axiom_corpus_ref", REPIN_REF),
+    })
+    assert result.returncode == 0, result.stderr
+    assert (bound["axiom_corpus_ref"], bound["dependency_pins_changed"]) == (REPIN_REF, "true")
+
+
+def test_a_release_identity_change_beside_a_floor_move_is_not_floor_only() -> None:
+    floor = {base.WORKFLOW_TOOLCHAIN: repin_table().replace(
+        base.WORKFLOW_INPUT_PINS["axiom_encode_ref"], "5" * 40,
+    )}
+    for changes, expected in (
+        (floor, ("true", "false")),
+        ({**floor, TOOLCHAIN: REPIN_HEAD_RELEASE}, ("false", "true")),
+    ):
+        result, bound = run_release_change(changes)
+        assert result.returncode == 0, result.stderr
+        assert (bound["encoder_floor_only"], bound["dependency_pins_changed"]) == expected
+        assert bound["encoder_floor_changed"] == "true"
+
+
+def test_a_release_identity_change_refuses_other_files() -> None:
+    # The whole-repository guard only fails on issues that are new at the
+    # head, so a module edit beside the release could hide a standing issue.
+    module = {"us/statutes/item.yaml": "x\n", ".axiom/encoding-manifests/us/statutes/item.json": "{}\n"}
+    ledger_change = {LEDGER: RELEASE_LEDGERS[1]}
+    for name, extra in {
+        "a module": module,
+        "a module and the ledger": {**module, **ledger_change},
+        "a document": {"README.md": "x\n"},
+        "a table comment and the ledger": {base.WORKFLOW_TOOLCHAIN: repin_table() + "# edited\n", **ledger_change},
+    }.items():
+        for event in ("pull_request", "merge_group"):
+            result, _ = run_release_change({TOOLCHAIN: REPIN_HEAD_RELEASE, **extra}, event=event)
+            assert result.returncode != 0, (name, event)
+            assert f"{REPIN_REFUSAL}: axiom_corpus_release\n" in result.stderr, (name, result.stderr)
+    # An unreadable, incomplete or removed head release is a change too.
+    for release in ("[toolchain\n", '[toolchain]\naxiom_corpus_release = "before"\n', None):
+        result, _ = run_release_change({TOOLCHAIN: release, **ledger_change})
+        assert result.returncode != 0 and REPIN_REFUSAL in result.stderr, (release, result.stderr)
+
+
+def test_a_waiver_digest_change_is_not_a_dependency_change() -> None:
+    digest = {TOOLCHAIN: toolchain("c")}
+    for changes in (
+        digest,
+        {**digest, LEDGER: RELEASE_LEDGERS[1]},
+        {**digest, LEDGER: RELEASE_LEDGERS[1], "us/statutes/item.yaml": "x\n"},
+        # The same release in another layout, with a comment.
+        {TOOLCHAIN: "# reviewed\n" + toolchain("b").replace(" = ", "=")},
+    ):
+        for event in ("pull_request", "merge_group"):
+            result, bound = run_release_change(changes, event=event)
+            assert result.returncode == 0, (changes, result.stderr)
+            assert bound["dependency_pins_changed"] == "false", (changes, event)
+
+
+def test_a_base_without_a_release_identity_keeps_its_behaviour() -> None:
+    # Adoption of the toolchain table, and the reviewed migration whose
+    # parent predates it: no signed release for a manifest to go stale on.
+    legacy = f'[toolchain]\naxiom_encode = "{"1" * 40}"\n'
+    for base_release in (None, legacy, "[toolchain\n"):
+        for extra in ({}, {"us/statutes/item.yaml": "x\n"}):
+            result, bound = run_release_change({TOOLCHAIN: REPIN_HEAD_RELEASE, **extra}, base_release=base_release)
+            assert result.returncode == 0, (base_release, result.stderr)
+            assert bound["dependency_pins_changed"] == "false", base_release
+    # A repository with no toolchain table at all.
+    result, bound = run_release_change({"us/statutes/item.yaml": "x\n"}, base_release=None)
+    assert result.returncode == 0, result.stderr
+    assert bound["dependency_pins_changed"] == "false"
+
+
+def test_a_landed_release_identity_change_binds_on_push() -> None:
+    # Push runs bind the configuration already on the protected branch.
+    result, bound = run_release_change({TOOLCHAIN: REPIN_HEAD_RELEASE}, event="push")
+    assert result.returncode == 0, result.stderr
+    assert bound["dependency_pins_changed"] == "false"
+
+
+def test_a_restate_refuses_a_release_identity_change() -> None:
+    # A failure that a new release changes is not a verifier restate.
+    hold_move = {
+        "base_mode": "main", "head_mode": "main", "pin_changes": {"encoder_verifier_hold": "7" * 40},
+        "extra": {".axiom/verifier-hold-restate.json": "{}\n"},
+    }
+    for options in ({"base_mode": None, "head_mode": "main", "extra": {}}, hold_move):
+        result, bound = run_restate_admission(**options, base_release=toolchain("b"))
+        assert result.returncode == 0, result.stderr
+        assert bound["dependency_pins_changed"] == "true"
+        options = {**options, "extra": {**options["extra"], TOOLCHAIN: REPIN_HEAD_RELEASE}}
+        result, _ = run_restate_admission(**options, base_release=toolchain("b"))
+        assert result.returncode != 0 and REPIN_REFUSAL in result.stderr, result.stderr
+        assert "axiom_corpus_release" in result.stderr, result.stderr
 
 
 RESTATE_TABLE = '[workflow_toolchain]\naxiom_encode_ref = "{ref}"\n{mode}'

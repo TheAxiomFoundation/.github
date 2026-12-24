@@ -1600,7 +1600,7 @@ def test_manifest_audit_flag_tracks_actual_dependency_and_validator_refs() -> No
 def test_corpus_release_metadata_companion_preserves_proposed_pin_binding() -> None:
     pins = {**WORKFLOW_INPUT_PINS, "axiom_compose_ref": "7" * 40, "shared_workflow_ref": "8" * 40}
     caller = literal_pin_caller(WORKFLOW_INPUT_PINS).replace("@" + "a" * 40, "@" + pins["shared_workflow_ref"])
-    for key in (*pins, "metadata-only"):
+    for key in (*pins, "release-only"):
         with WorkflowInputFixture(table=workflow_toolchain(pins), caller=caller) as fixture:
             fixture.write(".axiom/toolchain.toml", SELECTOR_TOOLCHAIN)
             fixture.base = commit(fixture.root, "base with corpus release metadata")
@@ -1618,7 +1618,8 @@ def test_corpus_release_metadata_companion_preserves_proposed_pin_binding() -> N
             bound = dict(line.split("=", 1) for line in output.read_text().splitlines())
             assert all(bound[name] == proposed[name] for name in WORKFLOW_INPUT_PINS), (key, bound)
             assert bound["axiom_compose_ref"] == "", "staged composer must remain inactive"
-            assert bound["dependency_pins_changed"] == ("false" if key == "metadata-only" else "true"), key
+            # A changed release identity needs the manifest audit with or without a ref move.
+            assert bound["dependency_pins_changed"] == "true", key
             assert bound["base_axiom_encode_ref"] == pins["axiom_encode_ref"]
             assert bound["base_axiom_corpus_ref"] == pins["axiom_corpus_ref"]
 
@@ -1656,15 +1657,14 @@ def test_validation_targets_preserve_other_path_classifications() -> None:
         ({".github/workflows/validate.yml": "changed\n"}, ("changed", [], [])),
         ({".github/workflows/validate.yaml": "changed\n"}, ("changed", [], [])),
         ({".axiom/toolchain.toml": SELECTOR_TOOLCHAIN.replace("b" * 64, "c" * 64)}, full),
-        ({".axiom/toolchain.toml": corpus_only}, ("changed-corpus-toolchain-bump", [], [])),
+        # A changed release identity is a dependency change, as a pin bump is.
+        ({".axiom/toolchain.toml": corpus_only}, full),
         ({"README.md": "changed\n"}, ("changed", [], [])),
         ({".axiom/other.toml": "changed\n"}, ("changed", [], [])),
         ({"us/statutes/one.yaml": "changed\n"},
          ("changed", ["us/statutes/one.yaml"], ["us/statutes/one.test.yaml"])),
         ({"us/statutes/one.test.yaml": "changed\n"},
          ("changed", ["us/statutes/one.yaml"], ["us/statutes/one.test.yaml"])),
-        ({".axiom/toolchain.toml": corpus_only, "us/statutes/one.yaml": "changed\n"},
-         ("changed-corpus-toolchain-bump", ["us/statutes/one.yaml"], ["us/statutes/one.test.yaml"])),
     ]
     for changes, expected in cases:
         assert run_validation_targets(changes) == expected, changes
@@ -5340,7 +5340,7 @@ def run_selector_tests() -> None:
         test_block_scalar_caller_input_with_encoder_floor_only_change,
         test_equivalent_block_scalar_keeps_encoder_floor_only_selection,
         test_dependency_pin_change_keeps_full_toolchain_precedence,
-        test_caller_input_change_promotes_corpus_metadata_and_waiver_scope,
+        test_caller_input_change_promotes_waiver_scope_below_a_corpus_release_change,
         test_caller_input_change_leaves_manifest_and_proposed_pin_audits_off,
         test_import_selection_local_modules_and_companions,
         test_import_selection_transitive_graph_and_cycles,
@@ -6139,13 +6139,19 @@ def test_dependency_pin_change_keeps_full_toolchain_precedence() -> None:
     assert observed == [expected for _, _, expected in cases], observed
 
 
-def test_caller_input_change_promotes_corpus_metadata_and_waiver_scope() -> None:
+def test_caller_input_change_promotes_waiver_scope_below_a_corpus_release_change() -> None:
     corpus_change = {".axiom/toolchain.toml": SELECTOR_TOOLCHAIN.replace('"before"', '"after"')}
-    corpus_only, corpus_files = run_caller_input_selection(CALLER_INPUTS_CHANGED, changes=corpus_change)
+    # Like a pin change, a changed release identity selects the full bump.
+    for caller, caller_inputs_changed in ((None, "false"), (CALLER_INPUTS_CHANGED, "true")):
+        result, files = run_caller_input_selection(caller, changes=corpus_change)
+        assert result["matrix"] == ["us-ca", "us-fl"], result["matrix"]
+        for shard in result["matrix"]:
+            assert_full_leg(result, shard, files, "full-toolchain-bump")
+        bound = result["workflow-inputs"]
+        assert (bound["dependency_pins_changed"], bound["caller_inputs_changed"]) == ("true", caller_inputs_changed)
     waiver_scope, waiver_files = run_caller_input_selection(
         CALLER_INPUTS_CHANGED, verifier_scope_add=("us-fl/statutes/local.yaml",),
     )
-    assert_full_caller_input_selection(corpus_only, corpus_files)
     assert_full_caller_input_selection(waiver_scope, waiver_files)
 
 

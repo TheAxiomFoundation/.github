@@ -19,6 +19,10 @@ from unittest import mock
 
 import yaml
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import test_validate_rulespec_workflow as binding  # noqa: E402
+
 
 TEMP_PARENT = "/private/tmp" if Path("/private/tmp").is_dir() else None
 
@@ -1535,6 +1539,60 @@ class Pre1883AttestationProvisioningTests(unittest.TestCase):
                 self.assertEqual(step["env"]["BASE_PRODUCER_FLOOR"], "${{ needs.shards.outputs.base_axiom_encode_ref }}")
                 # The head runtime is the verifier: axiom_encode_ref, or encoder main.
                 self.assertEqual(step["env"]["HEAD_ENCODER_REF"], "${{ needs.shards.outputs.verifier_encode_ref }}")
+
+
+class ReleaseIdentityChangeTests(unittest.TestCase):
+    """A change of only the signed corpus release revalidates every manifest that attests the old one."""
+
+    BASE_RELEASE = binding.SELECTOR_TOOLCHAIN
+    HEAD_RELEASES = {
+        "name": BASE_RELEASE.replace('"before"', '"after"'),
+        "digest": BASE_RELEASE.replace("a" * 64, "d" * 64),
+        "name and digest": BASE_RELEASE.replace('"before"', '"after"').replace("a" * 64, "d" * 64),
+    }
+
+    def dependency_step(self, head_release, *, event="pull_request"):
+        with binding.WorkflowInputFixture(table=binding.workflow_toolchain(binding.WORKFLOW_INPUT_PINS)) as fixture:
+            fixture.write(".axiom/toolchain.toml", self.BASE_RELEASE)
+            fixture.write(MODULE, "fixture: unchanged\n")
+            fixture.write(MANIFEST, "{}\n")
+            fixture.base = binding.commit(fixture.root, "base release")
+            fixture.write(".axiom/toolchain.toml", head_release)
+            head = binding.commit(fixture.root, "release identity only")
+            output = fixture.root / "binding-output"
+            result = binding.run_workflow_inputs(fixture.root, fixture.base, event=event, head=head, output=output)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+    def guard(self, bound, **options):
+        mode = "full-toolchain-bump" if bound["dependency_pins_changed"] == "true" else "changed"
+        return run_guard(mode=mode, **options)
+
+    def test_an_untouched_stale_manifest_fails_a_release_identity_change(self):
+        for name, release in self.HEAD_RELEASES.items():
+            for event in ("pull_request", "merge_group"):
+                with self.subTest(changed=name, event=event):
+                    bound = self.dependency_step(release, event=event)
+                    result, calls = self.guard(bound, valid=False, event=event)
+                    self.assertNotEqual(result.returncode, 0, "the guard did not see the untouched stale manifest")
+                    self.assertIn("New manifest audit issues", result.stdout + result.stderr)
+                    self.assertIn("--all", calls[-1]["cli"])
+                    self.assertEqual(bound["dependency_pins_changed"], "true")
+
+    def test_a_release_identity_change_with_valid_or_inherited_manifests_passes(self):
+        bound = self.dependency_step(self.HEAD_RELEASES["name and digest"])
+        for options in ({"valid": True}, {"valid": False, "inherited": True}):
+            with self.subTest(**options):
+                result, calls = self.guard(bound, **options)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("--all", calls[-1]["cli"])
+
+    def test_a_waiver_digest_change_keeps_the_changed_file_guard(self):
+        bound = self.dependency_step(self.BASE_RELEASE.replace("b" * 64, "c" * 64))
+        self.assertEqual(bound["dependency_pins_changed"], "false")
+        result, calls = self.guard(bound, valid=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("--all", calls[-1]["cli"])
 
 
 if __name__ == "__main__":

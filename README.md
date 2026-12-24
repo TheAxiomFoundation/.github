@@ -89,9 +89,9 @@ Atomic validation and the money check skip
 `programs/` and `<jurisdiction>/programs/`. A deeper directory such as
 `il/statutes/programs/` stays in scope under `il`.
 
-Changing only the corpus release or its content hash does not trigger
-whole-repository oracle coverage. The same applies to changing only the
-encoder floor (`axiom_encode_ref`) when `encoder-verifier` is `main` and the
+Changing the corpus release or its content hash is a dependency change, so it
+triggers whole-repository oracle coverage. Changing only the encoder floor
+(`axiom_encode_ref`) does not when `encoder-verifier` is `main` and the
 generated guard is enabled.
 
 Pin the reusable workflow itself by commit SHA. The workflow accepts no mutable
@@ -281,11 +281,10 @@ behavior: `axiom_encode_ref` verifies every pull request. With `main`
   waiver audit and generated guard still run on the whole repository.
   Per-file waiver bindings (axiom-encode#2092) keep the signed manifests of
   other files admissible.
-- Engine, composer, workflow and corpus pins stay full gates. A corpus pin
-  keeps today's behavior (changed-file mode for a corpus-only toolchain
-  change in the default selector, full targets with import-aware selection):
-  the workflow cannot yet derive the files that cite changed provisions, so
-  citing-file scoping is not done here.
+- Engine, composer, workflow and corpus pins stay full gates. So does the
+  corpus release identity in `.axiom/toolchain.toml`, with or without a move
+  of `axiom_corpus_ref`: the workflow cannot yet derive the files that cite
+  changed provisions, so citing-file scoping is not done here.
 - The mode is protected configuration: `[workflow_toolchain] encoder_verifier
   = "main"` in `.axiom/workflow-toolchain.toml`. The `encoder-verifier` input
   must equal it (a pull request controls its own caller), and changing the key
@@ -295,7 +294,8 @@ behavior: `axiom_encode_ref` verifies every pull request. With `main`
   fingerprints for files that are already waived. This is one of the three
   cases where `known-validation-gaps.yaml` may ride with a dependency
   change. The others are the move of the held verifier and the corpus
-  release re-pin below, and every other pin change still refuses the ledger.
+  release re-pin below, with or without a corpus ref move. Every other pin
+  change still refuses the ledger.
   The change may contain only
   `.axiom/workflow-toolchain.toml`, the caller workflow, the ledger and the
   matching `validation_waiver_set_sha256`. Three checks apply, and each one
@@ -361,8 +361,10 @@ behavior: `axiom_encode_ref` verifies every pull request. With `main`
   base and at the head, and must be byte-identical apart from a different
   value on that line, so the verifier and every other pin stay as they are.
   The release identity (`axiom_corpus_release` and
-  `axiom_corpus_release_content_sha256`) must change, and the resolved
-  dependency change must be `axiom_corpus_ref` alone. Anything else, or a
+  `axiom_corpus_release_content_sha256`) must change, and no dependency
+  other than it and `axiom_corpus_ref` may change. When the pinned corpus ref
+  already contains the new release, the change instead contains exactly
+  `.axiom/toolchain.toml` and the ledger. Anything else, or a
   configuration that cannot be read, is refused as before. "Enforce
   validation waiver ratchet" then accepts the ledger only when each
   protected-base entry is kept exactly, removed, or replaced by exactly
@@ -950,7 +952,8 @@ encoder command requirement for older encoder pins.
 
 Content-free updates limited to the workflow-toolchain table, canonical
 caller and `.axiom/toolchain.toml` release/waiver metadata may supply either
-the base or proposed inputs. The shared validator
+the base or proposed inputs. A corpus release re-pin may also carry the waiver
+ledger, as described above. The shared validator
 reads the proposed configuration from the exact event commit's Git objects,
 checks the effective inputs, and passes the resolved proposed refs to dependency
 checkout and every later consumer. Content or helper changes retain exact
@@ -960,6 +963,15 @@ configuration paths are rejected even when they supply base inputs. A change
 to an encoder, engine, corpus, composer,
 RuleSpec dependency or shared-validator ref selects `full-toolchain-bump`,
 revalidating every module and companion at the proposed pins before merge.
+A change of the corpus release identity (`axiom_corpus_release` or
+`axiom_corpus_release_content_sha256`) is a dependency change too, also when no
+ref moves: every signed manifest attests the release, so an untouched manifest
+can go stale. It needs the same configuration-only pull request. Before this
+rule, a release-only change kept changed-file mode and skipped the manifest
+audit (#152 describes that route). It now also revalidates every module and
+audits the protected base, as a moved ref does. A protected
+base with no release identity has nothing to compare, so adopting
+`.axiom/toolchain.toml` is not such a change.
 A workflow edit with unchanged caller inputs and dependency pins keeps the
 ordinary target selector, including its full-target fallback when import-aware
 selection is enabled. Adding, removing, or changing an input to the
@@ -972,7 +984,7 @@ uses each revision's Git tree. The matrix step fails if it cannot determine eith
 root scope. The layout check uses the candidate configuration.
 The protected-base manifest ratchet and proposed-pin audits apply to dependency
 changes.
-Changes to the release or waiver-digest toolchain metadata may still require
+Changes to the waiver-digest toolchain metadata may still require
 full module validation without enabling the whole-repository manifest audit.
 The whole-repository generated-content audit is a ratchet: run supervised
 `guard-generated --all` against the protected base with its pins and the
