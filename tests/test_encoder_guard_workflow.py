@@ -524,6 +524,31 @@ class GuardDecisionTests(unittest.TestCase):
                 result = fixture.run(fixture.head())
                 (self.assert_pass if kind == "valid" else self.assert_fail)(result)
 
+    def test_retirement_receipt_is_read_in_each_form_that_the_encoder_writes(self):
+        module = "us/statutes/item.yaml"
+        manifest = ".axiom/encoding-manifests/us/statutes/item.json"
+        receipt = ".axiom/encoding-manifests/apply-receipt.json"
+        digest = "a" * 64
+        cases = (
+            ({"sha256": "deleted"}, True),
+            ({"deleted": True}, True),
+            ({"deleted": True, "sha256": digest}, True),
+            ({"deleted": False}, False),
+            ({"deleted": False, "sha256": "deleted"}, False),
+            ({"deleted": "true"}, False),
+            ({"deleted": 1}, False),
+            ({"sha256": digest}, False),
+        )
+        for fields, retired in cases:
+            for survives in (False, True):
+                with self.subTest(fields=fields, survives=survives), Fixture({module: "fixture: base\n", manifest: "{}\n"}) as fixture:
+                    if not survives:
+                        (fixture.root / module).unlink()
+                    (fixture.root / manifest).unlink()
+                    fixture.write(receipt, json.dumps({"applied_files": [{"path": module, **fields}]}))
+                    result = fixture.run(fixture.head())
+                    (self.assert_pass if retired and not survives else self.assert_fail)(result)
+
     def test_retirement_receipt_cannot_excuse_a_surviving_module(self):
         module = "us/statutes/item.yaml"
         manifest = ".axiom/encoding-manifests/us/statutes/item.json"
