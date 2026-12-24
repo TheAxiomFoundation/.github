@@ -4,15 +4,15 @@
 
 | Lane | Last main commit | Open PRs | Corpus release | Encoder ref | Repository Checks |
 | --- | --- | ---: | --- | --- | --- |
-| [us](https://github.com/TheAxiomFoundation/rulespec-us) | 2026-12-24 — Merge pull request #4060 from TheAxiomFoundation/claude/train-2026-12-23-promotion-5 | 99 | us-rulespec-2026-12-23-tier1-hhapi-gaps-stable-sources | ${{ | success |
-| [nz](https://github.com/TheAxiomFoundation/rulespec-nz) | 2026-12-23 — Merge pull request #236 from TheAxiomFoundation/nzhub/waivers-activate-2027-03 | 23 | nz-rulespec-2026-10-23-amendment-markers | fa0da5e834214052cc8d9d381e25ff409dd1062f | success |
+| [rw](https://github.com/TheAxiomFoundation/rulespec-rw) | 2026-12-24 — Merge pull request #29 from TheAxiomFoundation/hub/renew-waivers-2027-03 | 2 | rw-rulespec-2026-07-16 | ffa8f3f1d7fef9e26a3d4d2ab0ebe78a40b546cb | in_progress |
+| [us](https://github.com/TheAxiomFoundation/rulespec-us) | 2026-12-24 — Merge pull request #4075 from TheAxiomFoundation/hub/repin-student-loans | 88 | us-rulespec-2026-12-25-student-loans | ${{ | in_progress |
+| [nz](https://github.com/TheAxiomFoundation/rulespec-nz) | 2026-12-24 — Merge pull request #238 from TheAxiomFoundation/nzhub/nz-legislation-archive-paths | 23 | nz-rulespec-2026-10-23-amendment-markers | fa0da5e834214052cc8d9d381e25ff409dd1062f | success |
 | [be](https://github.com/TheAxiomFoundation/rulespec-be) | 2026-12-22 — Merge pull request #161 from TheAxiomFoundation/be/waivers-activate-2027-03 | 3 | be-rulespec-2026-07-10 | b9d376684cfb5e86202daa3451b8fc716703ed19 | success |
 | [ca](https://github.com/TheAxiomFoundation/rulespec-ca) | 2026-12-18 — Merge pull request #36 from TheAxiomFoundation/hub/ca-release-bucket | 7 | ca-rulespec-2026-07-21-oracle-complete-v2 | b9d376684cfb5e86202daa3451b8fc716703ed19 | success |
-| [uk](https://github.com/TheAxiomFoundation/rulespec-uk) | 2026-12-08 — Merge pull request #543 from TheAxiomFoundation/axiom/signed-backfill-uk-43062073363-1 | 39 | uk-rulespec-2026-11-02-uc-retirement-pension-income | fa0da5e834214052cc8d9d381e25ff409dd1062f | success |
+| [uk](https://github.com/TheAxiomFoundation/rulespec-uk) | 2026-12-08 — Merge pull request #543 from TheAxiomFoundation/axiom/signed-backfill-uk-43062073363-1 | 40 | uk-rulespec-2026-11-02-uc-retirement-pension-income | fa0da5e834214052cc8d9d381e25ff409dd1062f | success |
 | [de](https://github.com/TheAxiomFoundation/rulespec-de) | 2026-11-30 — Merge pull request #111 from TheAxiomFoundation/hub/oracle-claims-match-comparisons | 2 | de-rulespec-2026-09-15-kindergeld-priority-followup | 549458579b0b1868fc84ce3494bb150d89061b7c | success |
 | [dk](https://github.com/TheAxiomFoundation/rulespec-dk) | 2026-11-30 — Merge pull request #230 from TheAxiomFoundation/hub/euromod-dk-comparisons-readme | 180 | dk-rulespec-2026-08-07 | a4599841fa86d608236923c759558d1f21be9d09 | success |
 | [tz](https://github.com/TheAxiomFoundation/rulespec-tz) | 2026-11-25 — Relicense encodings under CC0 1.0 (#34) | 2 | tz-rulespec-2026-07-21 | ffa8f3f1d7fef9e26a3d4d2ab0ebe78a40b546cb | success |
-| [rw](https://github.com/TheAxiomFoundation/rulespec-rw) | 2026-11-25 — Relicense encodings under CC0 1.0 (#28) | 1 | rw-rulespec-2026-07-16 | ffa8f3f1d7fef9e26a3d4d2ab0ebe78a40b546cb | success |
 | [ng](https://github.com/TheAxiomFoundation/rulespec-ng) | 2026-11-25 — Relicense encodings under CC0 1.0 (#21) | 1 | ng-rulespec-2026-07-22 | ffa8f3f1d7fef9e26a3d4d2ab0ebe78a40b546cb | success |
 | [et](https://github.com/TheAxiomFoundation/rulespec-et) | 2026-11-25 — Relicense encodings under CC0 1.0 (#27) | 1 | et-rulespec-2026-07-12 | ffa8f3f1d7fef9e26a3d4d2ab0ebe78a40b546cb | success |
 | [ug](https://github.com/TheAxiomFoundation/rulespec-ug) | 2026-11-25 — Relicense encodings under CC0 1.0 (#29) | 2 | ug-rulespec-2026-07-12 | b9d376684cfb5e86202daa3451b8fc716703ed19 | success |
