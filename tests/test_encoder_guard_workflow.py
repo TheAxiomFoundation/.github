@@ -535,6 +535,8 @@ class GuardDecisionTests(unittest.TestCase):
             ({"deleted": True, "sha256": digest}, True),
             ({"deleted": False}, False),
             ({"deleted": False, "sha256": "deleted"}, False),
+            ({"deleted": None, "sha256": "deleted"}, False),
+            ({"deleted": "true", "sha256": "deleted"}, False),
             ({"deleted": "true"}, False),
             ({"deleted": 1}, False),
             ({"sha256": digest}, False),
