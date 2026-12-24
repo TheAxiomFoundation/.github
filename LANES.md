@@ -4,7 +4,7 @@
 
 | Lane | Last main commit | Open PRs | Corpus release | Encoder ref | Repository Checks |
 | --- | --- | ---: | --- | --- | --- |
-| [us](https://github.com/TheAxiomFoundation/rulespec-us) | 2026-12-24 — Merge pull request #3979 from TheAxiomFoundation/hub/snap-fy2027-cola-pages | 159 | us-rulespec-2026-12-23-tier1-hhapi-gaps-stable-sources | ${{ | in_progress |
+| [us](https://github.com/TheAxiomFoundation/rulespec-us) | 2026-12-24 — Merge pull request #4060 from TheAxiomFoundation/claude/train-2026-12-23-promotion-5 | 99 | us-rulespec-2026-12-23-tier1-hhapi-gaps-stable-sources | ${{ | success |
 | [nz](https://github.com/TheAxiomFoundation/rulespec-nz) | 2026-12-23 — Merge pull request #236 from TheAxiomFoundation/nzhub/waivers-activate-2027-03 | 23 | nz-rulespec-2026-10-23-amendment-markers | fa0da5e834214052cc8d9d381e25ff409dd1062f | success |
 | [be](https://github.com/TheAxiomFoundation/rulespec-be) | 2026-12-22 — Merge pull request #161 from TheAxiomFoundation/be/waivers-activate-2027-03 | 3 | be-rulespec-2026-07-10 | b9d376684cfb5e86202daa3451b8fc716703ed19 | success |
 | [ca](https://github.com/TheAxiomFoundation/rulespec-ca) | 2026-12-18 — Merge pull request #36 from TheAxiomFoundation/hub/ca-release-bucket | 7 | ca-rulespec-2026-07-21-oracle-complete-v2 | b9d376684cfb5e86202daa3451b8fc716703ed19 | success |
