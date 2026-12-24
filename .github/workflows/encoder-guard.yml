@@ -730,7 +730,11 @@ jobs:
                   if not isinstance(receipt, dict) or not isinstance(receipt.get("applied_files"), list):
                       continue
                   for entry in receipt["applied_files"]:
-                      if isinstance(entry, dict) and isinstance(entry.get("path"), str) and entry.get("sha256") == "deleted":
+                      if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+                          continue
+                      # The encoder writes `"deleted": true`. Older receipts hold the
+                      # marker in place of the digest. With both keys, `deleted` decides.
+                      if (entry["deleted"] is True) if "deleted" in entry else (entry.get("sha256") == "deleted"):
                           retired.add(prefix + entry["path"])
               removed = {
                   path for path, status in changes.items()
