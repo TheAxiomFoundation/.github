@@ -4,8 +4,8 @@
 
 | Lane | Last main commit | Open PRs | Corpus release | Encoder ref | Repository Checks |
 | --- | --- | ---: | --- | --- | --- |
-| [us](https://github.com/TheAxiomFoundation/rulespec-us) | 2026-12-25 — Merge pull request #4360 from TheAxiomFoundation/claude/pa-snap-train-1224c | 119 | us-rulespec-2026-12-25-student-loans | ${{ | in_progress |
-| [uk](https://github.com/TheAxiomFoundation/rulespec-uk) | 2026-12-25 — Merge pull request #563 from TheAxiomFoundation/claude/corpus-carry-key | 40 | uk-rulespec-2026-11-02-uc-retirement-pension-income | ${{ | success |
+| [us](https://github.com/TheAxiomFoundation/rulespec-us) | 2026-12-25 — Merge pull request #4360 from TheAxiomFoundation/claude/pa-snap-train-1224c | 119 | us-rulespec-2026-12-25-student-loans | ${{ | success |
+| [uk](https://github.com/TheAxiomFoundation/rulespec-uk) | 2026-12-25 — Merge pull request #563 from TheAxiomFoundation/claude/corpus-carry-key | 40 | uk-rulespec-2026-11-02-uc-retirement-pension-income | ${{ | failure |
 | [rw](https://github.com/TheAxiomFoundation/rulespec-rw) | 2026-12-24 — Merge pull request #30 from TheAxiomFoundation/hub/renew-waivers-2027-03-active | 1 | rw-rulespec-2026-07-16 | ffa8f3f1d7fef9e26a3d4d2ab0ebe78a40b546cb | success |
 | [nz](https://github.com/TheAxiomFoundation/rulespec-nz) | 2026-12-24 — Merge pull request #238 from TheAxiomFoundation/nzhub/nz-legislation-archive-paths | 23 | nz-rulespec-2026-10-23-amendment-markers | fa0da5e834214052cc8d9d381e25ff409dd1062f | success |
 | [be](https://github.com/TheAxiomFoundation/rulespec-be) | 2026-12-22 — Merge pull request #161 from TheAxiomFoundation/be/waivers-activate-2027-03 | 3 | be-rulespec-2026-07-10 | b9d376684cfb5e86202daa3451b8fc716703ed19 | success |
