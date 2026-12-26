@@ -9617,12 +9617,13 @@ jobs:
               match = TARGET.fullmatch(target.strip().strip("'\""))
               if match is None:
                   return None
-              path = match[2] if match[2].endswith(".yaml") else match[2] + ".yaml"
+              path = match[2]
               parts = PurePosixPath(path).parts
-              if (match[2] != match[2].strip() or "" in path.split("/") or ".." in parts
-                      or parts[0] not in CONTENT_ROOTS):
+              if (path != path.strip() or "" in path.split("/") or ".." in parts
+                      or not parts or parts[0] not in CONTENT_ROOTS):
                   return None
-              return "/".join((match[1], *parts))
+              file = PurePosixPath(match[1], path if path.endswith(".yaml") else path + ".yaml")
+              return file.as_posix()
 
 
           def scope_modules(spec):
@@ -9634,7 +9635,8 @@ jobs:
               prefixes = {"federal": jurisdiction.split("-", 1)[0], "state": jurisdiction}
               modules = []
               for name, entries in scope.items():
-                  if name in ("exclude", "include", "jurisdictions") or not isinstance(entries, list):
+                  if (not isinstance(name, str) or name in ("exclude", "include", "jurisdictions")
+                          or not isinstance(entries, list)):
                       continue
                   for entry in entries:
                       if isinstance(entry, str):

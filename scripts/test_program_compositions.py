@@ -38,6 +38,10 @@ def program(name, **scope):
     return yaml.safe_dump({'program': name, 'scope': scope}, sort_keys=False)
 
 
+def program_with_label(label):
+    return yaml.safe_dump({'program': 'us-ny/snap', 'scope': {label: ['us-ny:policies/benefit']}})
+
+
 NY, CA, CO = 'us-ny/policies/benefit.yaml', 'us-ca/policies/benefit.yaml', 'us-co/policies/benefit.yaml'
 NY_SPEC, CA_SPEC, CO_SPEC = (f'programs/us-{state}/snap/fy-2026.yaml' for state in ('ny', 'ca', 'co'))
 TAX_SPEC = 'programs/us-ny/tax/fy-2026.yaml'
@@ -94,7 +98,7 @@ class Repository:
                 (self.root / path).unlink()
             else:
                 (self.root / path).parent.mkdir(parents=True, exist_ok=True)
-                (self.root / path).write_text(content)
+                (self.root / path).write_bytes(content if isinstance(content, bytes) else content.encode())
         self.git('add', '-A')
         self.git('commit', '-q', '--allow-empty', '-m', 'commit')
         return self.git('rev-parse', 'HEAD')
@@ -239,34 +243,46 @@ class OldAndNewContent(unittest.TestCase):
 
 class SameRuleAsTheEncoder(unittest.TestCase):
     def test_what_reaches_nothing_in_the_encoder_reaches_nothing_here(self):
-        for name, content in {
+        specs = {
             'excluded': program('us-ny/snap', exclude=['policies/benefit'], include=['policies/benefit'],
                                 jurisdictions=['us-ny:policies/benefit']),
-            'a repeated key': FILES[NY_SPEC] + 'program: us-ny/snap\n',
-            'broken YAML': 'program: [\n',
-            'not UTF-8 text': None,
-            'no program': yaml.safe_dump({'scope': {'us-ny': ['policies/benefit']}}),
-            'a scope that is a list': yaml.safe_dump({'program': 'us-ny/snap', 'scope': ['us-ny:policies/benefit']}),
-            'a list': '- us-ny:policies/benefit\n',
-            'an empty file': '',
-            'another content root': program('us-ny/snap', state=['manual/benefit', '../us-ny/policies/benefit']),
-            'an unknown module': program('us-ny/snap', state=['policies/missing', 7]),
-        }.items():
-            with self.subTest(name):
-                files = {path: text for path, text in FILES.items() if path != NY_SPEC}
-                files['us-ny/manual/benefit.yaml'] = module('us-ny:policies/benefit')
-                with Repository({}, files) as repository:
-                    target = repository.root / NY_SPEC
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(b'program: us-ny/snap\nx: \xff\n' if content is None else content.encode())
-                    repository.head = repository.commit({})
-                    mode, modules, _, _ = repository.select()
-                    self.assertEqual((mode, modules), ('changed', []))
+            'a-repeated-key': FILES[NY_SPEC] + 'program: us-ny/snap\n',
+            'broken-yaml': 'program: [\n',
+            'not-utf-8': b'program: us-ny/snap\nscope:\n  us-ny: [policies/benefit]\nx: \xff\n',
+            'no-program': yaml.safe_dump({'scope': {'us-ny': ['policies/benefit']}}),
+            'a-scope-that-is-a-list': yaml.safe_dump({'program': 'us-ny/snap', 'scope': ['us-ny:policies/benefit']}),
+            'a-list': '- us-ny:policies/benefit\n',
+            'empty': '',
+            'another-content-root': program('us-ny/snap', state=['manual/benefit', '../us-ny/policies/benefit']),
+            'a-label-that-is-not-text': program_with_label(5),
+            'an-unknown-module': program('us-ny/snap', state=['policies/missing', 7]),
+        }
+        files = {**FILES, 'us-ny/manual/benefit.yaml': module('us-ny:policies/benefit')}
+        with Repository({f'programs/us-ny/{name}.yaml': content for name, content in specs.items()}, files) as repository:
+            mode, modules, _, log = repository.select()
+        self.assertEqual((mode, modules), ('changed', []), log)
+        self.assertIn('Changed ProgramSpecs: 11. ', log)
 
     def test_only_yaml_files_of_the_top_programs_folder_own_modules(self):
         for path in ('programs/us-ny/snap/more.yml', 'us-ny/programs/more.yaml', 'tools/programs/more.yaml'):
             with self.subTest(path):
                 self.assertEqual(selected({path: FILES[NY_SPEC]}), [])
+
+    def test_a_module_name_is_read_as_the_encoder_reads_it(self):
+        # The functions of the inline program, without its last part, which runs them.
+        text = SELECT['run'].split('# program-compositions-start\n')[1].split('\noutput, base, head, *programs = ')[0]
+        functions = {}
+        exec(compile(text, 'program-compositions', 'exec'), functions)
+        for name, path in {
+            'us-ny:policies/step': 'us-ny/policies/step.yaml', 'us-ny:policies/step.yaml#x': 'us-ny/policies/step.yaml',
+            ' "us-ny:policies/./step#x y" ': 'us-ny/policies/step.yaml', 'us-ny:policies/step.yml': 'us-ny/policies/step.yml.yaml',
+            'us-ny:policies': 'us-ny/policies.yaml', 'us-ny:policies/step/..': None, 'us-ny:policies/step/': None,
+            'us-ny: policies/step': None, 'us-ny:/policies/step': None, 'us-ny:policies//step': None,
+            'us-ny:policies/x/../step': None, 'us-ny:policies/step#a#b': None, 'US-NY:policies/step': None,
+            'us-ny:manual/step': None, 'policies/step': None, '': None,
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(functions['module_path'](name), path)
 
     def test_imports_that_form_a_circle_end(self):
         files = {**FILES, 'us/regulations/rate.yaml': module('us:regulations/bridge')}
