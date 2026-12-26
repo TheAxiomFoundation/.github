@@ -74,8 +74,17 @@ In other `pull_request` modes, the changed-file step checks the selected
 atomic modules for unmapped outputs and comparable outputs without tests.
 It also fails if a selected module defines executable outputs but has no
 report item. A changed companion test selects its module. Revalidating
-importers can select unchanged modules too. An empty selection passes, and
-Belgium skips this filter.
+importers and a changed ProgramSpec can select unchanged modules too. An empty
+selection passes, and Belgium skips this filter.
+
+A pull request that adds, edits, deletes or renames a `programs/` file also
+validates the composition modules that the program owned before the change or
+owns after it. The encoder compiles a composition module through the one
+ProgramSpec whose scope reaches it, so a changed scope can break a module that
+no changed path names
+([axiom-encode#3176](https://github.com/TheAxiomFoundation/axiom-encode/issues/3176)).
+Other modules in the scope do not join. If a leg cannot work out the list, it
+validates all its modules (`full-selection-fallback`).
 
 Set `validate-roots` to `auto` to discover jurisdictions. Surrounding ASCII
 whitespace, including a YAML block's final newline, does not affect `auto`.

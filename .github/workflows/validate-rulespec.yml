@@ -9565,9 +9565,146 @@ jobs:
               mode="full-dependencies"
               add_all_rulespec_targets
             else
+              changed_programs=()
               for path in ${all_changed_paths[@]+"${all_changed_paths[@]}"}; do
                 add_scoped_rulespec_target "$path"
+                case "$path" in
+                  programs/*.yaml) changed_programs+=("$path") ;;
+                esac
               done
+              # The encoder compiles a composition module through the
+              # ProgramSpec that owns it, so a changed ProgramSpec can break a
+              # module that no changed path names (axiom-encode#3176).
+              if [ "${#changed_programs[@]}" -gt 0 ]; then
+                program_compositions="$RUNNER_TEMP/program-compositions.txt"
+                if python -I - "$program_compositions" "$base_ref" "$GITHUB_SHA" "${changed_programs[@]}" <<'COMPOSITIONS'
+          # program-compositions-start
+          import re
+          import subprocess
+          import sys
+          from pathlib import PurePosixPath
+
+          import yaml
+
+          # The composition modules that the changed ProgramSpecs owned before
+          # the change or own after it, one repository path per line. The rule is
+          # the encoder's (ValidatorPipeline._owning_program_specs): a
+          # ProgramSpec owns the modules that its scope reaches, directly or
+          # through imports, and a file that cannot be read as YAML with unique
+          # keys reaches nothing. Read from Git objects of both commits, each
+          # with its own modules: a deleted or renamed ProgramSpec, or one that
+          # drops a module, still selects what it owned.
+          TARGET = re.compile(r"([a-z]{2}(?:-[a-z0-9]+)*):([^#]+)(?:#[^#]+)?")
+          CONTENT_ROOTS = ("legislation", "policies", "regulations", "statutes")
+
+
+          class UniqueKeyLoader(yaml.SafeLoader):
+              pass
+
+
+          def unique_mapping(loader, node, deep=False):
+              loader.flatten_mapping(node)
+              keys = [loader.construct_object(key, deep=deep) for key, _ in node.value]
+              if len(set(keys)) != len(keys):
+                  raise yaml.YAMLError("duplicate key")
+              return loader.construct_mapping(node, deep=deep)
+
+
+          UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, unique_mapping)
+
+
+          def module_path(target):
+              match = TARGET.fullmatch(target.strip().strip("'\""))
+              if match is None:
+                  return None
+              path = match[2] if match[2].endswith(".yaml") else match[2] + ".yaml"
+              parts = PurePosixPath(path).parts
+              if (match[2] != match[2].strip() or "" in path.split("/") or ".." in parts
+                      or parts[0] not in CONTENT_ROOTS):
+                  return None
+              return "/".join((match[1], *parts))
+
+
+          def scope_modules(spec):
+              program = spec.get("program") if isinstance(spec, dict) else None
+              scope = spec.get("scope") if isinstance(spec, dict) else None
+              if not isinstance(program, str) or not isinstance(scope, dict):
+                  return []
+              jurisdiction = program.strip().split("/", 1)[0]
+              prefixes = {"federal": jurisdiction.split("-", 1)[0], "state": jurisdiction}
+              modules = []
+              for name, entries in scope.items():
+                  if name in ("exclude", "include", "jurisdictions") or not isinstance(entries, list):
+                      continue
+                  for entry in entries:
+                      if isinstance(entry, str):
+                          prefix = "" if ":" in entry else f"{prefixes.get(name, name)}:"
+                          modules.append(module_path(prefix + entry.strip()))
+              return modules
+
+
+          def imported_modules(module):
+              imports = module.get("imports") if isinstance(module, dict) else None
+              if not isinstance(imports, list):
+                  return []
+              return [module_path(target) for target in imports if isinstance(target, str)]
+
+
+          def owned_compositions(commit, programs):
+              listing = subprocess.run(["git", "ls-tree", "-r", "-z", commit], check=True, stdout=subprocess.PIPE)
+              files = {}
+              for entry in listing.stdout.decode("utf-8", "surrogateescape").split("\0"):
+                  details, _, path = entry.partition("\t")
+                  if details.startswith("100"):
+                      files[path] = details.split()[2]
+
+              def read(path):
+                  blob = files[path]
+                  if blob not in documents:
+                      objects.stdin.write(blob.encode() + b"\n")
+                      objects.stdin.flush()
+                      size = int(objects.stdout.readline().split()[2])
+                      content = objects.stdout.read(size + 1)[:size]
+                      try:
+                          documents[blob] = yaml.load(content.decode(), Loader=UniqueKeyLoader)
+                      except (TypeError, ValueError, yaml.YAMLError):
+                          documents[blob] = None
+                  return documents[blob]
+
+              reached = set()
+              waiting = [path for program in programs if program in files for path in scope_modules(read(program))]
+              while waiting:
+                  path = waiting.pop()
+                  if path in files and path not in reached:
+                      reached.add(path)
+                      waiting.extend(imported_modules(read(path)))
+              for path in reached:
+                  module = read(path).get("module") if isinstance(read(path), dict) else None
+                  if isinstance(module, dict) and module.get("kind") == "composition":
+                      yield path
+
+
+          output, base, head, *programs = sys.argv[1:]
+          documents = {}
+          objects = subprocess.Popen(["git", "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+          owned = sorted({*owned_compositions(base, programs), *owned_compositions(head, programs)})
+          with open(output, "w", encoding="utf-8") as handle:
+              handle.write("".join(path + "\n" for path in owned))
+          print(f"Changed ProgramSpecs: {len(programs)}. Composition modules they own, before or after the change: {len(owned)}")
+          print("".join(f"- {path}\n" for path in owned), end="")
+          # program-compositions-end
+          COMPOSITIONS
+                then
+                  while IFS= read -r path; do
+                    add_scoped_rulespec_target "$path"
+                  done < "$program_compositions"
+                else
+                  # Unknown owners give a larger run, never a smaller one.
+                  echo "::warning::The composition modules of the changed ProgramSpecs could not be read; this leg validates all its modules."
+                  mode="full-selection-fallback"
+                  add_all_rulespec_targets
+                fi
+              fi
             fi
           elif { [ "${EVENT_NAME:-}" = "schedule" ] || [ "${EVENT_NAME:-}" = "workflow_dispatch" ]; } \
               && [ -n "${DRIFT_TARGETS:-}" ] \
