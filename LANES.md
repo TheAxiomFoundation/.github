@@ -4,10 +4,10 @@
 
 | Lane | Last main commit | Open PRs | Corpus release | Encoder ref | Repository Checks |
 | --- | --- | ---: | --- | --- | --- |
-| [us](https://github.com/TheAxiomFoundation/rulespec-us) | 2027-01-01 — Merge pull request #5231 from TheAxiomFoundation/claude/open-sections-reads | 185 | us-rulespec-2026-12-26-fourteen-states | ${{ | queued |
+| [nz](https://github.com/TheAxiomFoundation/rulespec-nz) | 2027-01-01 — Merge pull request #243 from TheAxiomFoundation/nzhub/tracks-registry-gaps | 23 | nz-rulespec-2026-10-23-amendment-markers | fa0da5e834214052cc8d9d381e25ff409dd1062f | success |
+| [us](https://github.com/TheAxiomFoundation/rulespec-us) | 2027-01-01 — Merge pull request #5231 from TheAxiomFoundation/claude/open-sections-reads | 188 | us-rulespec-2026-12-26-fourteen-states | ${{ | success |
 | [uk](https://github.com/TheAxiomFoundation/rulespec-uk) | 2026-12-25 — Merge pull request #565 from TheAxiomFoundation/claude/uk-fuel-duty-article-3 | 38 | uk-rulespec-2026-12-23-fuel-duty-continuation-order | ${{ | success |
 | [rw](https://github.com/TheAxiomFoundation/rulespec-rw) | 2026-12-24 — Merge pull request #30 from TheAxiomFoundation/hub/renew-waivers-2027-03-active | 1 | rw-rulespec-2026-07-16 | ffa8f3f1d7fef9e26a3d4d2ab0ebe78a40b546cb | success |
-| [nz](https://github.com/TheAxiomFoundation/rulespec-nz) | 2026-12-24 — Merge pull request #238 from TheAxiomFoundation/nzhub/nz-legislation-archive-paths | 24 | nz-rulespec-2026-10-23-amendment-markers | fa0da5e834214052cc8d9d381e25ff409dd1062f | success |
 | [be](https://github.com/TheAxiomFoundation/rulespec-be) | 2026-12-22 — Merge pull request #161 from TheAxiomFoundation/be/waivers-activate-2027-03 | 3 | be-rulespec-2026-07-10 | b9d376684cfb5e86202daa3451b8fc716703ed19 | success |
 | [ca](https://github.com/TheAxiomFoundation/rulespec-ca) | 2026-12-18 — Merge pull request #36 from TheAxiomFoundation/hub/ca-release-bucket | 7 | ca-rulespec-2026-07-21-oracle-complete-v2 | b9d376684cfb5e86202daa3451b8fc716703ed19 | success |
 | [de](https://github.com/TheAxiomFoundation/rulespec-de) | 2026-11-30 — Merge pull request #111 from TheAxiomFoundation/hub/oracle-claims-match-comparisons | 2 | de-rulespec-2026-09-15-kindergeld-priority-followup | 549458579b0b1868fc84ce3494bb150d89061b7c | success |
