@@ -1979,6 +1979,7 @@ jobs:
           IDENTIFIER_METADATA_KEYS = {"name", "entity", "dtype", "period", "unit"}
           IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
           DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+          DATE_KEYS = {"effective_from", "effective_to"}
           # Positive table bounds of table_lookup_with_extension; left to review.
           STRUCTURAL_INT_KEYS = {"arity", "minimum_index", "maximum_index"}
           SOURCE_RELATION = re.compile(r"[a-z]{2}(?:-[a-z0-9_]+)*:[A-Za-z0-9_./~-]+#[A-Za-z_][A-Za-z0-9_.]*")
@@ -2200,13 +2201,13 @@ jobs:
                   if field in IDENTIFIER_METADATA_KEYS:
                       if not isinstance(value, str) or IDENTIFIER.fullmatch(value) is None:
                           issues.append(f"{label} {field} {value!r} is not a plain identifier")
-                  elif field == "effective_from":
+                  elif field in DATE_KEYS:
                       try:
                           valid = DATE.fullmatch(str(value)) is not None and bool(date.fromisoformat(str(value)))
                       except ValueError:
                           valid = False
                       if not valid:
-                          issues.append(f"{label} effective_from {value!r} is not a date")
+                          issues.append(f"{label} {field} {value!r} is not a date")
                   elif field == "source":
                       if any(ord(character) < 32 for character in str(value)):
                           issues.append(f"{label} source contains control characters")

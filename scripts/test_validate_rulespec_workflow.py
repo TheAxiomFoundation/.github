@@ -8519,7 +8519,12 @@ def test_unmanifested_precheck_guards_programs_only_on_opt_in() -> None:
             "programs/us-xx/tanf/fy-2026.yaml": program_spec("us-xx/tanf", scope="us:statutes/7/2014/a"),
             # An unqualified `state` entry resolves under the program's
             # jurisdiction (us-xx), not the federal prefix.
-            "us-xx/programs/snap/fy-2027.yaml": program_spec("us-xx/snap", state="policies/manual/page-1"),
+            # A transformation may end: its last day is a date, not an amount.
+            "us-xx/programs/snap/fy-2027.yaml": program_spec(
+                "us-xx/snap",
+                state="policies/manual/page-1",
+                extra="  - pattern: sum_terms\n    name: ends\n    effective_from: 2026-10-01\n    effective_to: '2027-09-30'\n    terms:\n      - snap_benefit\n",
+            ),
         })
         for opt_out in ("false", None):
             result = precheck(root, base, program_edit, opt_out)
@@ -8599,6 +8604,19 @@ def test_unmanifested_precheck_guards_programs_only_on_opt_in() -> None:
                 {spec: program_spec("us-xx/snap", extra="  - pattern: sum_terms\n    name: dated\n    effective_from: '2026-02-30'\n    terms:\n      - snap_benefit\n")},
                 {},
                 ["(dated) effective_from '2026-02-30' is not a date"],
+            ),
+            *(
+                (
+                    f"last-day-{index}",
+                    {spec: program_spec("us-xx/snap", extra=f"  - pattern: sum_terms\n    name: dated\n    effective_to: {last}\n    terms:\n      - snap_benefit\n")},
+                    {},
+                    [f"(dated) effective_to {found} is not a date"],
+                )
+                for index, (last, found) in enumerate([
+                    ("'2027-02-29'", "'2027-02-29'"),
+                    ("2610", "2610"),
+                    ("2027-09-30 + 2610", "'2027-09-30 + 2610'"),
+                ])
             ),
             # A foreign prefix never falls back to the repo root, and the
             # engine's rulespec-<prefix>/ shadow is tried first and refused.
